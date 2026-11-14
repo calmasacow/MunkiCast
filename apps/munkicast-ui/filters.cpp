@@ -228,10 +228,6 @@ QVariantList Document::filterTypes(const QString& owner) const {
         (source && (source->type == "source.audio-input" || source->type == "source.audio-output"));
     const bool audio = !source || ldoc::has_audio(*source);
     for (const auto& info : lcomp::filter_catalog()) {
-#ifdef _WIN32
-        if (info.type == "filter.vst" || info.type == "filter.noise-suppression")
-            continue;
-#endif
         if ((info.audio && !audio) || (!info.audio && audioOnly))
             continue;
         result.push_back(QVariantMap{{"type", QString::fromStdString(info.type)},

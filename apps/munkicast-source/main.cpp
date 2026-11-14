@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
-#ifndef _WIN32
 #include "alpha_video.hpp"
+#ifndef _WIN32
 #include "decklink.hpp"
 #else
-// ponytail: Windows uses Qt decoders; add libvpx for transparent WebM alpha.
+#include "frame_win32.hpp"
+
 #include <QCamera>
 #include <QCameraDevice>
 #include <QCameraFormat>
@@ -55,12 +56,12 @@ class Content : public QObject {
     QSize size_;
     QImage image_;
     std::unique_ptr<QMediaPlayer> player_;
-#ifndef _WIN32
     std::unique_ptr<AlphaVideo> alpha_;
-#else
+#ifdef _WIN32
     std::unique_ptr<QMediaCaptureSession> capture_;
     std::unique_ptr<QCamera> camera_;
     std::unique_ptr<QWindowCapture> window_;
+    CaptureConversion capture_conversion_;
     QTimer camera_watchdog_;
     QElapsedTimer camera_arrival_;
 #endif
@@ -138,9 +139,8 @@ class Content : public QObject {
         valid_ = !image.isNull();
         if (valid_ && !active_ && flag("restartOnActivate", true)) {
             if (player_) player_->pause();
-#ifndef _WIN32
             if (alpha_) alpha_->pause();
-#endif
+
             if (movie_) movie_->setPaused(true);
         }
         if (valid_ &&
@@ -217,9 +217,8 @@ class Content : public QObject {
 
     void play_file() try {
         media_position_clock_.invalidate();
-#ifndef _WIN32
         alpha_.reset();
-#endif
+
         movie_.reset();
         if (player_)
             player_->stop();
@@ -273,7 +272,6 @@ class Content : public QObject {
             movie_->start();
             return;
         }
-#ifndef _WIN32
         if (suffix == "webm") {
             auto alpha = std::make_unique<AlphaVideo>();
             if (alpha->open(path))
@@ -292,9 +290,6 @@ class Content : public QObject {
                 [this](const QImage& image) { publish(image); }, finished);
             return;
         }
-#else
-        const double speed = std::clamp(number("speedPercent", 100), 25, 400) / 100.0;
-#endif
         if (!allow_player_) {
             waiting_for_player_ = true;
             return;
@@ -302,22 +297,19 @@ class Content : public QObject {
         waiting_for_player_ = false;
         ensure_player();
         player_->setPlaybackRate(speed);
-#ifndef _WIN32
         player_->setVideoSink(alpha_ ? nullptr : video_.get());
-#endif
+
         player_->setSource(QUrl::fromLocalFile(path));
         player_->play();
-#ifndef _WIN32
         if (alpha_)
             alpha_->start(
                 player_->playbackRate(), [this] { return media_position(); },
                 [this](const QImage& image) { publish(image); }, finished);
-#endif
+
     } catch (const std::exception& error) {
         qWarning("media source: %s", error.what());
-#ifndef _WIN32
         alpha_.reset();
-#endif
+
         movie_.reset();
         publish({});
     }
@@ -338,11 +330,7 @@ class Content : public QObject {
         audio_ = std::make_unique<QAudioBufferOutput>(format);
         player_->setAudioBufferOutput(audio_.get());
         connect(player_.get(), &QMediaPlayer::tracksChanged, this, [this] {
-#ifndef _WIN32
             const bool alpha = bool(alpha_);
-#else
-            const bool alpha = false;
-#endif
             player_->setActiveVideoTrack(alpha || player_->videoTracks().isEmpty() ? -1 : 0);
         });
         connect(
@@ -367,11 +355,7 @@ class Content : public QObject {
                     publish({});
                 });
         connect(player_.get(), &QMediaPlayer::mediaStatusChanged, this, [this](auto status) {
-#ifndef _WIN32
             const bool alpha = bool(alpha_);
-#else
-            const bool alpha = false;
-#endif
             if (status == QMediaPlayer::EndOfMedia && !alpha && !movie_)
                 media_finished();
         });
@@ -389,9 +373,8 @@ class Content : public QObject {
             [this, generation](const QVideoFrame& frame) {
                 if (camera_frame_pending_.exchange(true))
                     return;
-                // ponytail: one pending CPU conversion; use GPU conversion for sustained 4K/60.
-                // Bound conversion work before it reaches the GUI event queue. At 4K the
-                // converter can run slower than the camera; transport must still get serviced.
+                // ponytail: one pending CPU conversion; shared GPU surfaces remove the readback
+                // ceiling.
                 QMetaObject::invokeMethod(
                     this,
                     [this, generation, frame] {
@@ -399,7 +382,7 @@ class Content : public QObject {
                             ++received_;
                             camera_arrival_.restart();
                             error_.clear();
-                            publish(frame.toImage());
+                            publish(capture_conversion_.image(frame));
                         }
                         camera_frame_pending_ = false;
                     },
@@ -714,16 +697,14 @@ class Content : public QObject {
         if (active) {
             media_position_clock_.start();
             if (player_) player_->play();
-#ifndef _WIN32
             if (alpha_) alpha_->resume();
-#endif
+
             if (movie_) movie_->setPaused(false);
         } else {
             media_position_clock_.start();
             if (player_) { player_->pause(); player_->setPosition(0); }
-#ifndef _WIN32
             if (alpha_) alpha_->rewind();
-#endif
+
             if (movie_) { movie_->jumpToFrame(0); movie_->setPaused(true); }
         }
     }
@@ -747,10 +728,9 @@ class Content : public QObject {
             if (restarted) {
                 media_position_clock_.start();
                 if (player_) { player_->setPosition(0); if (active_) player_->play(); }
-#ifndef _WIN32
                 if (alpha_)
                     alpha_->rewind();
-#endif
+
                 if (movie_) { movie_->jumpToFrame(0); movie_->setPaused(!active_); }
             }
             return;
@@ -762,9 +742,8 @@ class Content : public QObject {
         countdown_last_.assign(1, '\0');
         countdown_epoch_ = QDateTime::currentMSecsSinceEpoch();
         countdown_clock_.start();
-#ifndef _WIN32
         alpha_.reset();
-#endif
+
         movie_.reset();
 #ifndef _WIN32
         decklink_.reset();

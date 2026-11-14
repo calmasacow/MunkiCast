@@ -17,10 +17,12 @@ extern "C" {
 }
 
 // WebM alpha lives in block side data. FFmpeg's native VP8/VP9 decoders discard
-// it; libvpx consumes it and returns YUVA, which must remain RGBA through IPC.
+// it; libvpx returns YUVA. Without libvpx, decode the auxiliary VP8/VP9 stream separately.
 class AlphaVideo {
     AVFormatContext* input_ = nullptr;
     AVCodecContext* decoder_ = nullptr;
+    AVCodecContext* alpha_decoder_ = nullptr;
+    AVFrame* alpha_frame_ = nullptr;
     AVPacket* packet_ = nullptr;
     AVFrame* frame_ = nullptr;
     SwsContext* convert_ = nullptr;
@@ -95,6 +97,21 @@ class AlphaVideo {
                     int stride[] = {static_cast<int>(converted.bytesPerLine())};
                     if (sws_scale(convert_, frame_->data, frame_->linesize, 0, h, dst, stride) != h)
                         throw std::runtime_error("alpha video conversion failed");
+                    if (alpha_decoder_ && alpha_frame_->data[0]) {
+                        if (alpha_frame_->width != w || alpha_frame_->height != h ||
+                            alpha_frame_->format != AV_PIX_FMT_YUV420P ||
+                            alpha_frame_->pts != frame_->pts)
+                            throw std::runtime_error(
+                                "alpha video planes do not match colour frame");
+                        for (int y = 0; y < h; ++y) {
+                            auto* row = converted.scanLine(y);
+                            const auto* alpha =
+                                alpha_frame_->data[0] + y * alpha_frame_->linesize[0];
+                            for (int x = 0; x < w; ++x)
+                                row[x * 4 + 3] = alpha[x];
+                        }
+                        av_frame_unref(alpha_frame_);
+                    }
                     pending_ = converted.width() == w ? converted : converted.copy(0, 0, w, h);
                     if (pending_.isNull())
                         throw std::runtime_error("alpha video allocation failed");
@@ -134,6 +151,23 @@ class AlphaVideo {
                 } else if (read < 0) {
                     throw std::runtime_error("alpha video read failed");
                 } else {
+                    if (alpha_decoder_ && packet_->stream_index == stream_) {
+                        std::size_t size = 0;
+                        const auto* data = av_packet_get_side_data(
+                            packet_, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, &size);
+                        // Matroska BlockAddID is an eight-byte big-endian integer; 1 is alpha.
+                        constexpr uint8_t alpha_id[] = {0, 0, 0, 0, 0, 0, 0, 1};
+                        if (data && size > 8 && std::memcmp(data, alpha_id, 8) == 0) {
+                            AVPacket auxiliary{};
+                            auxiliary.data = const_cast<uint8_t*>(data + 8);
+                            auxiliary.size = static_cast<int>(size - 8);
+                            auxiliary.pts = packet_->pts;
+                            auxiliary.dts = packet_->dts;
+                            if (avcodec_send_packet(alpha_decoder_, &auxiliary) < 0 ||
+                                avcodec_receive_frame(alpha_decoder_, alpha_frame_) < 0)
+                                throw std::runtime_error("alpha video auxiliary decode failed");
+                        }
+                    }
                     const int sent = packet_->stream_index == stream_
                                          ? avcodec_send_packet(decoder_, packet_)
                                          : 0;
@@ -165,6 +199,8 @@ class AlphaVideo {
         av_frame_free(&frame_);
         av_packet_free(&packet_);
         avcodec_free_context(&decoder_);
+        avcodec_free_context(&alpha_decoder_);
+        av_frame_free(&alpha_frame_);
         avformat_close_input(&input_);
         if (io_) av_freep(&io_->buffer);
         avio_context_free(&io_);
@@ -200,19 +236,31 @@ class AlphaVideo {
         if (!alpha || std::string_view(alpha->value) != "1")
             return false;
         const auto codec = stream->codecpar->codec_id;
-        const auto* implementation =
-            avcodec_find_decoder_by_name(codec == AV_CODEC_ID_VP9   ? "libvpx-vp9"
-                                         : codec == AV_CODEC_ID_VP8 ? "libvpx"
-                                                                    : "");
+        auto* implementation = avcodec_find_decoder_by_name(codec == AV_CODEC_ID_VP9 ? "libvpx-vp9"
+                                                            : codec == AV_CODEC_ID_VP8 ? "libvpx"
+                                                                                       : "");
+        const bool separate_alpha = !implementation;
+        if (separate_alpha && (codec == AV_CODEC_ID_VP8 || codec == AV_CODEC_ID_VP9))
+            implementation = avcodec_find_decoder(codec);
         if (!implementation)
-            throw std::runtime_error("WebM alpha requires FFmpeg libvpx decoder");
+            throw std::runtime_error("WebM alpha requires a VP8/VP9 decoder");
         decoder_ = avcodec_alloc_context3(implementation);
         if (!decoder_ || avcodec_parameters_to_context(decoder_, stream->codecpar) < 0)
             throw std::runtime_error("alpha video decoder allocation failed");
-        decoder_->thread_count = 2;
+        decoder_->thread_count = separate_alpha ? 1 : 2;
         decoder_->max_pixels = 128 * 1024 * 1024 / 4;
         if (avcodec_open2(decoder_, implementation, nullptr) < 0)
             throw std::runtime_error("alpha video decoder could not open");
+        if (separate_alpha) {
+            alpha_decoder_ = avcodec_alloc_context3(implementation);
+            alpha_frame_ = av_frame_alloc();
+            if (!alpha_decoder_ || !alpha_frame_)
+                throw std::runtime_error("alpha video auxiliary allocation failed");
+            alpha_decoder_->thread_count = 1;
+            alpha_decoder_->max_pixels = decoder_->max_pixels;
+            if (avcodec_open2(alpha_decoder_, implementation, nullptr) < 0)
+                throw std::runtime_error("alpha video auxiliary decoder could not open");
+        }
         packet_ = av_packet_alloc();
         frame_ = av_frame_alloc();
         if (!packet_ || !frame_)
@@ -230,6 +278,10 @@ class AlphaVideo {
         if (av_seek_frame(input_, stream_, start, AVSEEK_FLAG_BACKWARD) < 0)
             throw std::runtime_error("alpha video seek failed");
         avcodec_flush_buffers(decoder_);
+        if (alpha_decoder_) {
+            avcodec_flush_buffers(alpha_decoder_);
+            av_frame_unref(alpha_frame_);
+        }
         pending_ = {};
         draining_ = false;
         due_ = end_ = 0;

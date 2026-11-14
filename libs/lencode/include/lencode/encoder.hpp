@@ -18,9 +18,10 @@ namespace munkicast::encode {
 /// because the top rung is not available everywhere and failing to start a show is not an option.
 enum class VideoTier {
     None,
-    Vulkan, ///< h264_vulkan on OUR VkDevice - no interop in the hot path
-    Nvenc,  ///< h264_nvenc, software frames (costs an upload)
-    X264,   ///< libx264 - the floor, always present
+    MediaFoundation, ///< Native Windows encoder, negotiated at runtime.
+    Vulkan,          ///< h264_vulkan on OUR VkDevice - no interop in the hot path
+    Nvenc,           ///< h264_nvenc, software frames (costs an upload)
+    X264,            ///< libx264 - the floor, always present
 };
 
 const char* tier_name(VideoTier t);
@@ -61,6 +62,7 @@ struct EncoderStats {
     VideoTier tier = VideoTier::None;
     std::string video_encoder;
     std::string audio_encoder;
+    bool hardware = false; ///< Media Foundation hardware negotiation succeeded.
     std::uint64_t video_frames = 0;
     std::uint64_t audio_frames = 0;
     std::uint64_t video_bytes = 0;
@@ -120,7 +122,7 @@ bool encoder_video(Encoder& enc, const std::uint8_t* bgra, std::size_t stride, s
 bool encoder_audio(Encoder& enc, const float* interleaved, std::uint32_t frames,
                    std::int64_t pts_ns, std::string& error);
 
-/// Flushes both encoders and writes the trailer. A file is only playable after this.
+/// Flushes encoders and writes the trailer. Fragmented MP4 retains completed fragments on crash.
 bool encoder_finish(Encoder& enc, std::string& error);
 
 const EncoderStats& encoder_stats(Encoder& enc);

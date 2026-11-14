@@ -31,7 +31,13 @@
 #include <mutex>
 #include <sys/stat.h>
 #include <thread>
+#ifdef _WIN32
+#include <filesystem>
+#include <io.h>
+#include <share.h>
+#else
 #include <unistd.h>
+#endif
 
 // FFmpeg's dynamic CUDA loader: the driver is opened at runtime, so no CUDA toolkit is needed to
 // build and machines without NVIDIA still start. Included before hwcontext_cuda.h, whose cuda.h
@@ -57,6 +63,8 @@ namespace munkicast::encode {
 
 const char* tier_name(VideoTier t) {
     switch (t) {
+    case VideoTier::MediaFoundation:
+        return "h264_mf";
     case VideoTier::Vulkan:
         return "h264_vulkan";
     case VideoTier::Nvenc:
@@ -175,7 +183,11 @@ int file_write(void* opaque, const std::uint8_t* data, int size) {
     const int fd = static_cast<Encoder*>(opaque)->file_fd;
     int written = 0;
     while (written < size) {
+#ifdef _WIN32
+        const auto count = ::_write(fd, data + written, static_cast<unsigned>(size - written));
+#else
         const auto count = ::write(fd, data + written, static_cast<std::size_t>(size - written));
+#endif
         if (count < 0 && errno == EINTR)
             continue;
         if (count <= 0)
@@ -188,10 +200,19 @@ int file_write(void* opaque, const std::uint8_t* data, int size) {
 std::int64_t file_seek(void* opaque, std::int64_t offset, int whence) {
     const int fd = static_cast<Encoder*>(opaque)->file_fd;
     if (whence == AVSEEK_SIZE) {
+#ifdef _WIN32
+        struct _stati64 info{};
+        return ::_fstati64(fd, &info) == 0 ? info.st_size : AVERROR(errno);
+#else
         struct stat info{};
         return ::fstat(fd, &info) == 0 ? info.st_size : AVERROR(errno);
+#endif
     }
+#ifdef _WIN32
+    const auto result = ::_lseeki64(fd, offset, whence & ~AVSEEK_FORCE);
+#else
     const auto result = ::lseek(fd, offset, whence & ~AVSEEK_FORCE);
+#endif
     return result < 0 ? AVERROR(errno) : result;
 }
 
@@ -213,7 +234,11 @@ bool close_muxer(Encoder& output, std::string& error) {
         if (result >= 0 && output.fmt->pb->error < 0)
             result = output.fmt->pb->error;
     }
+#ifdef _WIN32
+    if (result >= 0 && output.file_fd >= 0 && ::_commit(output.file_fd) < 0)
+#else
     if (result >= 0 && output.file_fd >= 0 && ::fsync(output.file_fd) < 0)
+#endif
         result = AVERROR(errno);
     if (output.network) {
         const int closed = avio_closep(&output.fmt->pb);
@@ -224,7 +249,11 @@ bool close_muxer(Encoder& output, std::string& error) {
         avio_context_free(&output.fmt->pb);
     }
     if (output.file_fd >= 0) {
+#ifdef _WIN32
+        if (::_close(output.file_fd) < 0 && result >= 0)
+#else
         if (::close(output.file_fd) < 0 && result >= 0)
+#endif
             result = AVERROR(errno);
         output.file_fd = -1;
     }
@@ -317,7 +346,17 @@ bool open_muxer(Encoder* enc, std::string& error) {
         av_dict_set(&opts, "flvflags", "no_duration_filesize", 0);
     } else {
         // Create exclusively: neither an existing take nor a symlink may be overwritten.
+#ifdef _WIN32
+        const auto path = std::filesystem::path(
+            std::u8string(reinterpret_cast<const char8_t*>(cfg.path.data()), cfg.path.size()));
+        const auto opened = ::_wsopen_s(&enc->file_fd, path.c_str(),
+                                        _O_WRONLY | _O_CREAT | _O_EXCL | _O_NOINHERIT | _O_BINARY,
+                                        _SH_DENYWR, _S_IREAD | _S_IWRITE);
+        if (opened)
+            enc->file_fd = -1;
+#else
         enc->file_fd = ::open(cfg.path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+#endif
         if (enc->file_fd < 0) {
             error = std::format("Cannot create recording '{}': {}", cfg.path, std::strerror(errno));
             return false;
@@ -339,6 +378,7 @@ bool open_muxer(Encoder* enc, std::string& error) {
         // Fragmented containers remain playable after an interrupted recording.
         av_dict_set(&opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
     }
+    enc->fmt->flags |= AVFMT_FLAG_FLUSH_PACKETS;
     if ((r = avformat_write_header(enc->fmt, &opts)) < 0) {
         av_dict_free(&opts);
         error = std::format("avformat_write_header: {}", av_err(r));
@@ -668,18 +708,33 @@ EncoderPtr encoder_open(const RuntimeConfig& cfg, std::string& error) {
     };
 
     std::vector<Rung> ladder = {
+#ifdef _WIN32
+        {VideoTier::MediaFoundation, "h264_mf"},
+#endif
         {VideoTier::Nvenc, "h264_nvenc"},
         {VideoTier::X264, "libx264"},
     };
     if (!cfg.force_tier.empty()) {
-        const auto tier = cfg.force_tier.ends_with("_nvenc") ? VideoTier::Nvenc
-                          : cfg.force_tier == "libx264"      ? VideoTier::X264
-                                                             : VideoTier::None;
+        const auto tier = cfg.force_tier == "h264_mf"          ? VideoTier::MediaFoundation
+                          : cfg.force_tier.ends_with("_nvenc") ? VideoTier::Nvenc
+                          : cfg.force_tier == "libx264"        ? VideoTier::X264
+                                                               : VideoTier::None;
         ladder = {{tier, cfg.force_tier.c_str()}};
     }
     for (const Rung& rung : ladder) {
         std::string why;
-        enc->vctx = try_video(rung.name, cfg, enc->fmt, why);
+#ifdef _WIN32
+        if (std::strcmp(rung.name, "h264_mf") == 0 && !cfg.video_options.contains("hw_encoding")) {
+            auto hardware = cfg;
+            hardware.video_options["hw_encoding"] = "1";
+            enc->vctx = try_video(rung.name, hardware, enc->fmt, why);
+            enc->stats.hardware = enc->vctx != nullptr;
+            if (!enc->vctx)
+                lc::info("Media Foundation hardware encoder unavailable: {}; trying software", why);
+        }
+#endif
+        if (!enc->vctx)
+            enc->vctx = try_video(rung.name, cfg, enc->fmt, why);
         if (enc->vctx != nullptr) {
             enc->stats.tier = rung.tier;
             enc->stats.video_encoder = rung.name;
@@ -734,6 +789,20 @@ EncoderPtr encoder_open(const RuntimeConfig& cfg, std::string& error) {
         error = "cannot configure video color conversion";
         return nullptr;
     }
+#ifdef _WIN32
+    // Qt 6.8 ships FFmpeg 7.1: its frame scaler requires initialized geometry.
+    enc->sws = sws_getCachedContext(
+        enc->sws, static_cast<int>(enc->cfg.source_width), static_cast<int>(enc->cfg.source_height),
+        cfg.source_rgba ? AV_PIX_FMT_RGBA : AV_PIX_FMT_BGRA, enc->vframe->width,
+        enc->vframe->height, static_cast<AVPixelFormat>(enc->vframe->format), scale_flags, nullptr,
+        nullptr, nullptr);
+    if (!enc->sws ||
+        sws_setColorspaceDetails(enc->sws, sws_getCoefficients(SWS_CS_ITU709), 1,
+                                 sws_getCoefficients(SWS_CS_ITU709), 0, 0, 1 << 16, 1 << 16) < 0) {
+        error = "cannot initialize Windows video color conversion";
+        return nullptr;
+    }
+#endif
     enc->vframe->color_primaries = enc->vctx->color_primaries;
     enc->vframe->color_trc = enc->vctx->color_trc;
 
@@ -1017,7 +1086,12 @@ bool encoder_video(Encoder& enc, const std::uint8_t* bgra, std::size_t stride, s
     source.color_range = AVCOL_RANGE_JPEG;
     source.color_primaries = enc.vframe->color_primaries;
     source.color_trc = enc.vframe->color_trc;
+#ifdef _WIN32
+    const int converted = sws_scale(enc.sws, source.data, source.linesize, 0, source.height,
+                                    enc.vframe->data, enc.vframe->linesize);
+#else
     const int converted = sws_scale_frame(enc.sws, enc.vframe, &source);
+#endif
     if (converted < 0) {
         error = std::format("video color conversion: {}", av_err(converted));
         return false;
@@ -1357,7 +1431,11 @@ void encoder_close(Encoder* enc) {
         avformat_free_context(enc->fmt);
     }
     if (enc->file_fd >= 0)
+#ifdef _WIN32
+        ::_close(enc->file_fd);
+#else
         ::close(enc->file_fd);
+#endif
     delete enc;
 }
 

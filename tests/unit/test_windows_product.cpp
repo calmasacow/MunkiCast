@@ -1,14 +1,25 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../../apps/munkicast-render/scene_transitions.hpp"
+#include "../../apps/munkicast-ui/credentials_win32.hpp"
 #include "lcapture/audio.hpp"
 #include "lcapture/video.hpp"
 #include "lcomp/preview.hpp"
 #include "ldoc/project_io.hpp"
+#include "lencode/encoder.hpp"
 #include "lencode/native_recorder.hpp"
 #include "ltest.hpp"
 
 #include <QCoreApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTcpServer>
 #include <QTemporaryDir>
+#include <future>
+extern "C" {
+#include <libavformat/avformat.h>
+}
 #include <cmath>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -18,6 +29,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 std::filesystem::path renderer;
+unsigned capture_seconds = 3;
 
 lcomp::PreviewEvent until(lcomp::PreviewLink& link, lcomp::PreviewEvent::Kind kind) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -35,6 +47,159 @@ lcomp::PreviewEvent until(lcomp::PreviewLink& link, lcomp::PreviewEvent::Kind ki
     return {};
 }
 } // namespace
+
+LTEST_CASE(shared_transitions_keep_cut_timing_and_fade_opacity) {
+    auto project = ldoc::make_default_project("Transitions");
+    auto next = project.scenes.front();
+    next.id = ldoc::Id::generate();
+    next.name = "Next";
+    project.scenes.push_back(next);
+    auto& deck = project.decks.front();
+    deck.program_scene = project.scenes.front().id;
+    deck.transition = "transition.fade";
+    deck.transition_ms = 1000;
+    SceneTransitions transitions;
+    const auto now = std::chrono::steady_clock::now();
+    int restarts = 0;
+    const auto ready = [&](const auto&) {
+        ++restarts;
+        return true;
+    };
+    const auto warm = [](const auto&, const auto&) {};
+    transitions.prepare(project, ready, warm, now);
+    deck.program_scene = next.id;
+    transitions.prepare(project, ready, warm, now);
+    const auto& halfway =
+        transitions.prepare(project, ready, warm, now + std::chrono::milliseconds(500));
+    const auto* scene = halfway.scene(*halfway.decks.front().program_scene);
+    REQUIRE(scene);
+    REQUIRE(scene->roots.size() == 2);
+    CHECK(scene->roots.front().blend.opacity == 0.5);
+    CHECK(std::get<ldoc::PrecompData>(scene->roots.front().data).scene == next.id);
+    CHECK(transitions.prepare(project, ready, warm, now + std::chrono::seconds(1)) == project);
+    ldoc::Source stinger;
+    stinger.id = ldoc::Id::generate();
+    stinger.type = "source.media";
+    stinger.settings["transitionStinger"] = true;
+    stinger.settings["stingerCutMs"] = std::int64_t{500};
+    stinger.settings["stingerDurationMs"] = std::int64_t{1000};
+    project.sources.push_back(stinger);
+    deck.transition = "transition.stinger:" + stinger.id.to_string();
+    deck.program_scene = project.scenes.front().id;
+    const auto& before = transitions.prepare(project, ready, warm, now + std::chrono::seconds(2));
+    scene = before.scene(*before.decks.front().program_scene);
+    REQUIRE(scene && scene->roots.size() == 2);
+    CHECK(std::get<ldoc::PrecompData>(scene->roots.back().data).scene == next.id);
+    const auto& after =
+        transitions.prepare(project, ready, warm, now + std::chrono::milliseconds(2500));
+    scene = after.scene(*after.decks.front().program_scene);
+    REQUIRE(scene && scene->roots.size() == 2);
+    CHECK(std::get<ldoc::PrecompData>(scene->roots.back().data).scene == project.scenes.front().id);
+    CHECK(restarts == 1);
+}
+
+LTEST_CASE(windows_hardware_encoder_is_negotiated_or_reports_software_fallback) {
+    using namespace munkicast::encode;
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    RuntimeConfig config;
+    config.path = (directory.path() + "/Hardware.mp4").toUtf8().toStdString();
+    config.width = 1920;
+    config.height = 1080;
+    config.audio_channels = 0;
+    config.force_tier = "h264_mf";
+    std::string error;
+    auto encoder = encoder_open(config, error);
+    REQUIRE_MSG(encoder, "{}", error);
+    std::fprintf(stderr, "Media Foundation 1080p: %s\n",
+                 encoder_stats(*encoder).hardware ? "hardware" : "software fallback");
+    std::vector<std::uint8_t> pixels(1920 * 1080 * 4, 255);
+    for (int i = 0; i < 30; ++i)
+        REQUIRE_MSG(encoder_video(*encoder, pixels.data(), 1920 * 4, 1000000000ll * i / 60, error),
+                    "{}", error);
+    REQUIRE_MSG(encoder_finish(*encoder, error), "{}", error);
+    CHECK(encoder_stats(*encoder).video_frames == 30);
+}
+
+LTEST_CASE(windows_encoder_publishes_h264_to_local_rtmp_receiver) {
+    using namespace munkicast::encode;
+    QTcpServer reservation;
+    REQUIRE(reservation.listen(QHostAddress::LocalHost, 0));
+    const auto url = "rtmp://127.0.0.1:" + std::to_string(reservation.serverPort()) + "/live/test";
+    reservation.close();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    auto receiver = std::async(std::launch::async, [&] {
+        AVFormatContext* input = avformat_alloc_context();
+        if (!input)
+            return -1;
+        input->interrupt_callback = {
+            [](void* opaque) {
+                return std::chrono::steady_clock::now() >=
+                               *static_cast<const std::chrono::steady_clock::time_point*>(opaque)
+                           ? 1
+                           : 0;
+            },
+            const_cast<void*>(static_cast<const void*>(&deadline))};
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "listen", "1", 0);
+        av_dict_set(&options, "listen_timeout", "5", 0);
+        const int opened = avformat_open_input(&input, url.c_str(), nullptr, &options);
+        av_dict_free(&options);
+        if (opened < 0) {
+            avformat_close_input(&input);
+            return -2;
+        }
+        AVPacket* packet = av_packet_alloc();
+        int packets = 0;
+        if (packet) {
+            while (av_read_frame(input, packet) >= 0) {
+                if (input->streams[packet->stream_index]->codecpar->codec_id == AV_CODEC_ID_H264)
+                    ++packets;
+                av_packet_unref(packet);
+            }
+        }
+        av_packet_free(&packet);
+        avformat_close_input(&input);
+        return packets;
+    });
+    ::Sleep(250);
+    RuntimeConfig config;
+    config.path = url;
+    config.width = config.height = 64;
+    config.fps_num = 30;
+    config.audio_channels = 0;
+    config.force_tier = "h264_mf";
+    std::string error;
+    auto encoder = encoder_open(config, error);
+    REQUIRE_MSG(encoder, "{}", error);
+    std::vector<std::uint8_t> pixels(64 * 64 * 4, 255);
+    for (int i = 0; i < 60; ++i)
+        REQUIRE_MSG(encoder_video(*encoder, pixels.data(), 256, 1000000000ll * i / 30, error), "{}",
+                    error);
+    REQUIRE_MSG(encoder_finish(*encoder, error), "{}", error);
+    encoder.reset();
+    CHECK_MSG(receiver.get() >= 50, "Local RTMP receiver must receive actual H.264 packets");
+}
+
+LTEST_CASE(windows_credentials_roundtrip_and_invalid_input) {
+    using namespace munkicast::ui;
+    const auto ref = QString::fromStdString(ldoc::Id::generate().to_string());
+
+    struct Cleanup {
+        QString target;
+
+        ~Cleanup() { CredDeleteW(target.toStdWString().c_str(), CRED_TYPE_GENERIC, 0); }
+    } cleanup{stream_key_target(ref)};
+
+    QString error;
+    REQUIRE_MSG(store_stream_key(ref, QByteArray("test-secret"), error), "{}", error.toStdString());
+    CHECK(read_stream_key(ref, error) == QByteArray("test-secret"));
+    CHECK(!store_stream_key(ref, QByteArray("bad\0key", 7), error));
+    CHECK(read_stream_key(ref, error) == QByteArray("test-secret"));
+    CHECK(!store_stream_key({}, QByteArray("secret"), error));
+    CHECK(read_stream_key(ref + "-missing", error).isEmpty());
+    CHECK(!error.isEmpty());
+}
 
 LTEST_CASE(saved_project_renders_and_records_decodable_video_in_native_process) {
     QTemporaryDir temporary;
@@ -61,8 +226,16 @@ LTEST_CASE(saved_project_renders_and_records_decodable_video_in_native_process) 
     encode.name = "Native H264";
     encode.encoder.implementation = "mediafoundation";
     project.encodes.push_back(encode);
-    REQUIRE(ldoc::create_project(project, directory / L"show-ユニコード.munkicast"));
-    auto reopened = ldoc::open_project(directory / L"show-ユニコード.munkicast");
+    ldoc::Output file;
+    file.id = ldoc::Id::generate();
+    file.encode = encode.id;
+    file.destination.kind = ldoc::DestinationKind::File;
+    file.enabled = false; // An explicit Record command does not require an armed destination.
+    project.outputs.push_back(file);
+    REQUIRE(ldoc::create_project(project,
+                                 directory / L"show-ユニコード.munkicast"));
+    auto reopened =
+        ldoc::open_project(directory / L"show-ユニコード.munkicast");
     REQUIRE_MSG(reopened.has_value(), "{}", reopened ? "" : reopened.error());
     CHECK_EQ(reopened->project.sources.front().name, "Red");
     project = reopened->project;
@@ -85,6 +258,7 @@ LTEST_CASE(saved_project_renders_and_records_decodable_video_in_native_process) 
     lcomp::RecordRequest request;
     request.start = true;
     request.encode = encode.id;
+    request.output = file.id;
     request.path = std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
     REQUIRE(link.send_record(request));
     const auto started = until(link, lcomp::PreviewEvent::Kind::Record).record;
@@ -289,6 +463,88 @@ LTEST_CASE(browser_worker_pixels_reach_the_product_renderer) {
     CHECK(child->wait(5000));
 }
 
+LTEST_CASE(native_renderer_fades_and_plays_preloaded_alpha_stingers) {
+    auto project = ldoc::make_default_project("Native transitions");
+    project.canvases.front().width = 64;
+    project.canvases.front().height = 32;
+    for (const auto color :
+         {ldoc::Rgba::from_srgb8(255, 0, 0), ldoc::Rgba::from_srgb8(0, 0, 255)}) {
+        ldoc::Source source;
+        source.id = ldoc::Id::generate();
+        source.type = "source.color";
+        source.settings["color"] = color;
+        source.settings["width"] = std::int64_t{64};
+        source.settings["height"] = std::int64_t{32};
+        project.sources.push_back(source);
+        auto scene = project.scenes.front();
+        scene.id = ldoc::Id::generate();
+        scene.roots.clear();
+        auto node = ldoc::make_node(ldoc::NodeKind::Source, "Color");
+        std::get<ldoc::SourceData>(node.data).source = source.id;
+        scene.roots.push_back(node);
+        project.scenes.push_back(scene);
+    }
+    auto& deck = project.decks.front();
+    deck.program_scene = project.scenes[1].id;
+    deck.transition = "transition.fade";
+    deck.transition_ms = 1200;
+    ldoc::Source stinger;
+    stinger.id = ldoc::Id::generate();
+    stinger.type = "source.media";
+    stinger.settings["localFile"] = std::string(MUNKICAST_IMAGE_FIXTURES) + "/alpha.webm";
+    stinger.settings["transitionStinger"] = true;
+    stinger.settings["stingerCutMs"] = std::int64_t{700};
+    stinger.settings["stingerDurationMs"] = std::int64_t{1400};
+    stinger.settings["width"] = std::int64_t{64};
+    stinger.settings["height"] = std::int64_t{32};
+    project.sources.push_back(stinger);
+    auto pair = lipc::Channel::pair();
+    REQUIRE(pair);
+    auto child = lcomp::spawn_renderer(renderer, pair->second.take_socket());
+    REQUIRE(child);
+    pair->first.set_peer_process(child->id);
+    lcomp::PreviewLink link(std::move(pair->first));
+    REQUIRE(link.take_hello(5000));
+    const auto refresh = [&](bool send) {
+        if (send)
+            REQUIRE(link.send_project(project));
+        else
+            REQUIRE(link.refresh());
+        auto frame = until(link, lcomp::PreviewEvent::Kind::Frame).frame;
+        until(link, lcomp::PreviewEvent::Kind::Ack);
+        return frame;
+    };
+    auto frame = refresh(true);
+    REQUIRE(frame.bytes()[0] > 220 && frame.bytes()[2] < 30);
+    // Allow the inactive stinger to produce its first decoded frame.
+    ::Sleep(1000);
+    (void)refresh(false);
+    deck.program_scene = project.scenes[2].id;
+    (void)refresh(true);
+    ::Sleep(400);
+    frame = refresh(false);
+    CHECK(frame.bytes()[0] > 40 && frame.bytes()[2] > 40);
+    ::Sleep(900);
+    frame = refresh(false);
+    REQUIRE(frame.bytes()[0] < 30 && frame.bytes()[2] > 220);
+    deck.transition = "transition.stinger:" + stinger.id.to_string();
+    deck.program_scene = project.scenes[1].id;
+    frame = refresh(true);
+    // A clear pixel still exposes the outgoing blue scene before the cut.
+    bool outgoing = false, alpha = false;
+    for (std::size_t i = 0; i + 3 < frame.bytes().size(); i += 4) {
+        outgoing |= frame.bytes()[i] < 30 && frame.bytes()[i + 2] > 220;
+        alpha |= frame.bytes()[i] > 30 && frame.bytes()[i + 2] > 30;
+    }
+    CHECK(outgoing);
+    CHECK(alpha);
+    ::Sleep(1500);
+    frame = refresh(false);
+    CHECK(frame.bytes()[0] > 220 && frame.bytes()[2] < 30);
+    link.quit();
+    CHECK(child->wait(5000));
+}
+
 static void elgato_product_capture() {
     auto project = ldoc::make_default_project("Elgato acceptance");
     auto& canvas = project.canvases.front();
@@ -367,12 +623,13 @@ static void elgato_product_capture() {
     REQUIRE(link.send_record(request));
     const auto started = until(link, lcomp::PreviewEvent::Kind::Record).record;
     REQUIRE_MSG(started.running, "{}", started.error);
-    ::Sleep(3000);
+    ::Sleep(capture_seconds * 1000);
     request.start = false;
     REQUIRE(link.send_record(request));
     const auto stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
     REQUIRE_MSG(!stopped.running && stopped.error.empty(), "{}", stopped.error);
-    REQUIRE(stopped.frames >= 30);
+    REQUIRE_MSG(stopped.frames >= capture_seconds * 29,
+                "Expected at least 29 fps: frames={} seconds={}", stopped.frames, capture_seconds);
     link.quit();
     REQUIRE(child->wait(5000));
     ComPtr<IMFSourceReader> reader;
@@ -390,7 +647,7 @@ static void elgato_product_capture() {
             reader->SetCurrentMediaType(static_cast<DWORD>(stream), nullptr, type.Get())));
         std::size_t bytes_decoded = 0;
         float peak = 0;
-        for (int i = 0; i < 200; ++i) {
+        for (unsigned i = 0; i < capture_seconds * 100 + 200; ++i) {
             ComPtr<IMFSample> sample;
             DWORD flags = 0;
             LONGLONG timestamp = 0;
@@ -420,6 +677,250 @@ static void elgato_product_capture() {
                 static_cast<unsigned long long>(stopped.frames), path.string().c_str());
 }
 
+LTEST_CASE(shared_windows_encoder_writes_recoverable_mp4_and_replay) {
+    using namespace munkicast::encode;
+    QTemporaryDir temporary;
+    REQUIRE(temporary.isValid());
+    const auto path =
+        temporary.path() + QStringLiteral("/Shared-ユニコード.mp4");
+    RuntimeConfig config;
+    config.path = path.toUtf8().toStdString();
+    config.width = config.height = 64;
+    config.source_rgba = true;
+    config.fps_num = 30;
+    config.audio_channels = 0;
+    config.force_tier = "h264_mf";
+    config.keyframe_interval_ms = 500;
+    std::string error;
+    auto encoder = encoder_open(config, error);
+    REQUIRE_MSG(encoder, "{}", error);
+    REQUIRE_MSG(encoder_set_replay(*encoder, 2, 4 * 1024 * 1024, error), "{}", error);
+    std::vector<std::uint8_t> pixels(64 * 64 * 4, 255);
+    for (std::size_t i = 0; i < pixels.size(); i += 4)
+        pixels[i + 1] = pixels[i + 2] = 0;
+    for (int i = 0; i < 90; ++i)
+        REQUIRE_MSG(encoder_video(*encoder, pixels.data(), 256, 1000000000ll * i / 30, error), "{}",
+                    error);
+    const auto clip = temporary.path() + QStringLiteral("/Replay.mkv");
+    REQUIRE_MSG(encoder_save_replay(*encoder, clip.toUtf8().toStdString(), error), "{}", error);
+    std::optional<ReplayResult> saved;
+    for (int i = 0; i < 250 && !saved; ++i) {
+        ::Sleep(20);
+        saved = encoder_poll_replay(*encoder);
+    }
+    REQUIRE(saved);
+    REQUIRE_MSG(saved->error.empty(), "{}", saved->error);
+    REQUIRE_MSG(encoder_finish(*encoder, error), "{}", error);
+    CHECK(encoder_stats(*encoder).video_frames == 90);
+    encoder.reset();
+    for (const auto& file : {path, clip}) {
+        ComPtr<IMFSourceReader> reader;
+        REQUIRE(SUCCEEDED(MFCreateSourceReaderFromURL(
+            reinterpret_cast<const wchar_t*>(file.utf16()), nullptr, &reader)));
+        unsigned frames = 0;
+        for (int i = 0; i < 150; ++i) {
+            DWORD flags = 0;
+            ComPtr<IMFSample> sample;
+            REQUIRE(SUCCEEDED(
+                reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
+                                   nullptr, &flags, nullptr, &sample)));
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+                break;
+            frames += sample ? 1 : 0;
+        }
+        CHECK(frames >= 15);
+    }
+    // Existing takes remain untouched even through the shared Windows file writer.
+    CHECK(!encoder_open(config, error));
+}
+
+LTEST_CASE(renderer_replay_and_recording_survive_forced_process_termination) {
+    QTemporaryDir temporary;
+    REQUIRE(temporary.isValid());
+    auto project = ldoc::make_default_project("Interrupted recording");
+    project.canvases.front().width = project.canvases.front().height = 64;
+    project.canvases.front().fps = {30, 1};
+    ldoc::Source source;
+    source.id = ldoc::Id::generate();
+    source.type = "source.color";
+    source.settings["color"] = ldoc::Rgba::from_srgb8(255, 0, 0);
+    source.settings["width"] = source.settings["height"] = std::int64_t{64};
+    project.sources.push_back(source);
+    auto node = ldoc::make_node(ldoc::NodeKind::Source, "Red");
+    std::get<ldoc::SourceData>(node.data).source = source.id;
+    project.scenes.front().roots.push_back(node);
+    ldoc::Encode encode;
+    encode.id = ldoc::Id::generate();
+    encode.canvas = project.canvases.front().id;
+    encode.encoder.implementation = "mediafoundation";
+    encode.encoder.keyframe_interval_ms = 500;
+    project.encodes.push_back(encode);
+    ldoc::Output output;
+    output.id = ldoc::Id::generate();
+    output.encode = encode.id;
+    output.enabled = true;
+    output.destination.kind = ldoc::DestinationKind::Replay;
+    output.destination.replay_seconds = 2;
+    output.destination.replay_memory_mb = 4;
+    project.outputs.push_back(output);
+    auto ends = lipc::Channel::pair();
+    REQUIRE(ends);
+    auto child = lcomp::spawn_renderer(renderer, std::move(ends->second).take_socket());
+    REQUIRE(child);
+    ends->first.set_peer_process(child->id);
+    lcomp::PreviewLink link(std::move(ends->first));
+    REQUIRE(link.take_hello(5000));
+    REQUIRE(link.send_project(project));
+    until(link, lcomp::PreviewEvent::Kind::Ack);
+    lcomp::RecordRequest request{
+        true, encode.id, {}, output.id, lcomp::RecordOperation::ReplayStart};
+    REQUIRE(link.send_record(request));
+    auto state = until(link, lcomp::PreviewEvent::Kind::Record).record;
+    REQUIRE_MSG(state.replay && state.running, "{}", state.error);
+    const auto path = temporary.path() + QStringLiteral("/Interrupted.mp4");
+    request = {true, encode.id, path.toUtf8().toStdString()};
+    REQUIRE(link.send_record(request));
+    state = until(link, lcomp::PreviewEvent::Kind::Record).record;
+    REQUIRE_MSG(state.recording && state.replay, "{}", state.error);
+    ::Sleep(2800);
+    const auto clip = temporary.path() + QStringLiteral("/Saved.mkv");
+    request = {false, encode.id, clip.toUtf8().toStdString(), output.id,
+               lcomp::RecordOperation::ReplaySave};
+    REQUIRE(link.send_record(request));
+    do {
+        state = until(link, lcomp::PreviewEvent::Kind::Record).record;
+        REQUIRE_MSG(state.error.empty(), "{}", state.error);
+    } while (state.clip_path.empty());
+    CHECK(state.clip_path == clip.toUtf8().toStdString());
+    child->terminate();
+    REQUIRE(child->wait(5000));
+    link.close();
+    for (const auto& file : {path, clip}) {
+        ComPtr<IMFSourceReader> reader;
+        REQUIRE(SUCCEEDED(MFCreateSourceReaderFromURL(
+            reinterpret_cast<const wchar_t*>(file.utf16()), nullptr, &reader)));
+        ComPtr<IMFMediaType> type;
+        REQUIRE(SUCCEEDED(MFCreateMediaType(&type)));
+        REQUIRE(SUCCEEDED(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)));
+        REQUIRE(SUCCEEDED(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12)));
+        REQUIRE(SUCCEEDED(reader->SetCurrentMediaType(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, type.Get())));
+        unsigned frames = 0;
+        for (int attempt = 0; attempt < 150; ++attempt) {
+            DWORD flags = 0;
+            ComPtr<IMFSample> sample;
+            REQUIRE(SUCCEEDED(
+                reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
+                                   nullptr, &flags, nullptr, &sample)));
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+                break;
+            frames += sample ? 1 : 0;
+        }
+        CHECK(frames >= 15);
+    }
+}
+
+void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
+    auto project = ldoc::make_default_project("Native projector");
+    project.canvases.front().width = project.canvases.front().height = 64;
+    ldoc::Source source;
+    source.id = ldoc::Id::generate();
+    source.type = "source.color";
+    source.settings["color"] = ldoc::Rgba::from_srgb8(255, 0, 0);
+    source.settings["width"] = source.settings["height"] = std::int64_t{64};
+    project.sources.push_back(source);
+    auto node = ldoc::make_node(ldoc::NodeKind::Source, "Red");
+    std::get<ldoc::SourceData>(node.data).source = source.id;
+    project.scenes.front().roots.push_back(node);
+    auto ends = lipc::Channel::pair();
+    REQUIRE(ends);
+    auto child = lcomp::spawn_renderer(renderer, std::move(ends->second).take_socket());
+    REQUIRE(child);
+    ends->first.set_peer_process(child->id);
+    lcomp::PreviewLink link(std::move(ends->first));
+    REQUIRE(link.take_hello(5000));
+    REQUIRE(link.send_project(project));
+    until(link, lcomp::PreviewEvent::Kind::Ack);
+    const auto request =
+        QJsonDocument(
+            QJsonObject{{"id", 1},
+                        {"canvas", QString::fromStdString(project.canvases.front().id.to_string())},
+                        {"fullscreen", false},
+                        {"screen", ""}})
+            .toJson(QJsonDocument::Compact);
+    REQUIRE(link.send_projector(request.toStdString()));
+    auto state =
+        QJsonDocument::fromJson(
+            QByteArray::fromStdString(until(link, lcomp::PreviewEvent::Kind::Projector).projector))
+            .object();
+    REQUIRE_MSG(state["error"].toString().isEmpty(), "{}", state["error"].toString().toStdString());
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        ::Sleep(50);
+        REQUIRE(link.send_projector("{\"status\":true}"));
+        state = QJsonDocument::fromJson(
+                    QByteArray::fromStdString(
+                        until(link, lcomp::PreviewEvent::Kind::Projector).projector))
+                    .object();
+        REQUIRE_MSG(state["error"].toString().isEmpty(), "{}",
+                    state["error"].toString().toStdString());
+        if (state["windows"].toArray().first().toObject()["submitted"].toInt() >= 3)
+            break;
+    }
+    REQUIRE_MSG(state["windows"].toArray().first().toObject()["submitted"].toInt() >= 3, "{}",
+                QJsonDocument(state).toJson(QJsonDocument::Compact).toStdString());
+
+    struct Search {
+        DWORD pid;
+        HWND window = nullptr;
+    } search{child->id};
+
+    EnumWindows(
+        [](HWND window, LPARAM opaque) -> BOOL {
+            auto& found = *reinterpret_cast<Search*>(opaque);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            wchar_t title[64]{};
+            GetWindowTextW(window, title, 64);
+            if (pid == found.pid && std::wstring_view(title) == L"MunkiCast Projector")
+                found.window = window;
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&search));
+    REQUIRE(search.window);
+    REQUIRE(SetWindowPos(search.window, HWND_TOPMOST, 100, 100, 640, 480,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW));
+    REQUIRE(IsWindowVisible(search.window));
+    SetForegroundWindow(search.window);
+    ::Sleep(250);
+    RECT bounds{};
+    REQUIRE(GetClientRect(search.window, &bounds));
+    POINT centre{bounds.right / 2, bounds.bottom / 2};
+    REQUIRE(ClientToScreen(search.window, &centre));
+    const auto screen = GetDC(nullptr);
+    REQUIRE(screen);
+    const auto pixel = GetPixel(screen, centre.x, centre.y);
+    ReleaseDC(nullptr, screen);
+    REQUIRE(pixel != CLR_INVALID);
+    CHECK_MSG(GetRValue(pixel) > 220 && GetGValue(pixel) < 30 && GetBValue(pixel) < 30,
+              "Projector centre must contain red GPU output; pixel {}", pixel);
+    REQUIRE(link.send_projector("{\"status\":true}"));
+    state =
+        QJsonDocument::fromJson(
+            QByteArray::fromStdString(until(link, lcomp::PreviewEvent::Kind::Projector).projector))
+            .object();
+    CHECK(state["windows"].toArray().first().toObject()["width"].toInt() == bounds.right);
+    PostMessageW(search.window, WM_KEYDOWN, VK_ESCAPE, 0);
+    ::Sleep(100);
+    REQUIRE(link.send_projector("{\"status\":true}"));
+    state =
+        QJsonDocument::fromJson(
+            QByteArray::fromStdString(until(link, lcomp::PreviewEvent::Kind::Projector).projector))
+            .object();
+    CHECK(state["windows"].toArray().isEmpty());
+    link.quit();
+    REQUIRE(child->wait(5000));
+}
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     if (argc != 2 && argc != 3)
@@ -431,9 +932,17 @@ int main(int argc, char** argv) {
         CoUninitialize();
         return 2;
     }
-    if (argc == 3 && std::string_view(argv[2]) == "--capture-card") {
+    if (argc == 3 && (std::string_view(argv[2]) == "--capture-card" ||
+                      std::string_view(argv[2]) == "--capture-soak")) {
+        if (std::string_view(argv[2]) == "--capture-soak") capture_seconds = 120;
         ltest::registry().clear();
         ltest::registry().push_back({"elgato_product_capture", elgato_product_capture});
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--projector") {
+        ltest::registry().clear();
+        ltest::registry().push_back(
+            {"native_projector",
+             native_projector_presents_gpu_pixels_and_handles_resize_and_close});
     }
     const auto result = ltest::run_all("windows_product");
     MFShutdown();

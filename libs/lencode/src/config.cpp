@@ -48,6 +48,8 @@ RuntimeConfig runtime_config(const ldoc::Encode& encode, const ldoc::AudioEncode
     // H.264 for a selected HEVC/AV1 encode would make the graph describe a different file.
     if (encoder.implementation == "x264" && encoder.codec == "h264")
         cfg.force_tier = "libx264";
+    else if (encoder.implementation == "mediafoundation" && encoder.codec == "h264")
+        cfg.force_tier = "h264_mf";
     else if (encoder.implementation == "svt-av1" && encoder.codec == "av1")
         cfg.force_tier = "libsvtav1";
     else

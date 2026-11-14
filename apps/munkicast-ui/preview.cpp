@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "preview.hpp"
+
+#ifdef _WIN32
+#include "credentials_win32.hpp"
+#endif
 #include <cmath>
 
 #include "assetcache.hpp"
@@ -506,10 +510,6 @@ QVariantList Preview::projectorScreens() const {
 
 bool Preview::openProjector(const QString& canvasId, bool preview, bool fullscreen,
                             const QString& screen) {
-#ifdef _WIN32
-    emit notice(QStringLiteral("Unavailable in the Windows MVP."));
-    return false;
-#endif
     if (!link_ || !link_->alive) {
         report(QStringLiteral("The renderer is unavailable."));
         return false;
@@ -1209,10 +1209,6 @@ void Preview::startRecording(const QString& encodeId, const QString& path) {
 }
 
 void Preview::startStreaming(const QString& outputId) {
-#ifdef _WIN32
-    emit notice(QStringLiteral("Unavailable in the Windows MVP."));
-    return;
-#endif
     if (streaming_ || recording_pending_)
         return;
     const auto id = ldoc::Id::parse(outputId.toStdString());
@@ -1262,6 +1258,19 @@ void Preview::startStreaming(const QString& outputId) {
         start({}); // Local ingest servers may accept an anonymous publish URL.
         return;
     }
+#ifdef _WIN32
+    QString error;
+    auto secret = read_stream_key(QString::fromStdString(output.destination.credential_ref), error);
+    if (secret.isEmpty() ||
+        std::ranges::any_of(secret, [](unsigned char c) { return c <= 32 || c == 127; })) {
+        secret.fill('\0');
+        report(error.isEmpty() ? QStringLiteral("The saved stream key is invalid.") : error);
+        return;
+    }
+    start(QString::fromUtf8(secret));
+    secret.fill('\0');
+    return;
+#endif
     const QString helper = QStandardPaths::findExecutable(QStringLiteral("secret-tool"));
     if (helper.isEmpty()) {
         report(QStringLiteral("Install secret-tool to read the saved stream key."));
@@ -1338,10 +1347,6 @@ void Preview::syncReplay() {
 }
 
 void Preview::startReplay() {
-#ifdef _WIN32
-    emit notice(QStringLiteral("Unavailable in the Windows MVP."));
-    return;
-#endif
     if (replay_ || recording_pending_) return;
     const auto output = std::find_if(latest_.outputs.begin(), latest_.outputs.end(),
         [](const auto& o) { return o.destination.kind == ldoc::DestinationKind::Replay && o.enabled; });

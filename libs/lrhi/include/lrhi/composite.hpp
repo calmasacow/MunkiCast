@@ -14,6 +14,7 @@ namespace munkicast::rhi {
 struct PresentationTarget {
     const capture::DmabufImage* image = nullptr;
     bool foreign = false;
+    bool swapchain = false; ///< Native presentation image; finish in PRESENT_SRC_KHR.
 };
 
 /// Executes the shared plan on one device. With `nv12_output`, `full_output` comes back as a
@@ -25,8 +26,8 @@ class GpuCompositor {
     ~GpuCompositor();
     [[nodiscard]] std::optional<lcomp::Picture>
     render(const lcomp::DrawPlan& plan, std::uint32_t max_edge, std::string& error,
-           lcomp::Picture* full_output = nullptr,
-           std::span<const PresentationTarget> displays = {}, bool nv12_output = false);
+           lcomp::Picture* full_output = nullptr, std::span<const PresentationTarget> displays = {},
+           bool nv12_output = false);
 
   private:
     GpuCompositor();

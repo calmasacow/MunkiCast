@@ -1,20 +1,25 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../apps/munkicast-render/source_worker.hpp"
+#include "../../apps/munkicast-source/frame_win32.hpp"
 #include "lcapture/audio.hpp"
 #include "lcapture/desktop_win32.hpp"
 #include "lcapture/screen.hpp"
 #include "ltest.hpp"
 
+#include <QCamera>
 #include <QCameraDevice>
 #include <QCameraFormat>
 #include <QCoreApplication>
 #include <QImage>
+#include <QMediaCaptureSession>
 #include <QMediaDevices>
 #include <QVideoFrameFormat>
+#include <QVideoSink>
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <windows.h>
 
 namespace {
@@ -78,6 +83,30 @@ Result capture(const ldoc::Source& source, int count = 1, bool audio = false,
 }
 } // namespace
 
+LTEST_CASE(windows_native_yuv_conversion_obeys_range_and_stride) {
+    CaptureConversion conversion;
+    for (auto range : {QVideoFrameFormat::ColorRange_Full, QVideoFrameFormat::ColorRange_Video}) {
+        QVideoFrameFormat format(QSize(66, 34), QVideoFrameFormat::Format_NV12);
+        format.setColorSpace(QVideoFrameFormat::ColorSpace_BT709);
+        format.setColorRange(range);
+        QVideoFrame frame(format);
+        REQUIRE(frame.map(QVideoFrame::WriteOnly));
+        for (int y = 0; y < 34; ++y) {
+            auto* row = frame.bits(0) + y * frame.bytesPerLine(0);
+            std::memset(row, range == QVideoFrameFormat::ColorRange_Full ? 0 : 16, 33);
+            std::memset(row + 33, range == QVideoFrameFormat::ColorRange_Full ? 255 : 235, 33);
+        }
+        for (int y = 0; y < 17; ++y)
+            std::memset(frame.bits(1) + y * frame.bytesPerLine(1), 128, 66);
+        frame.unmap();
+        const auto image = conversion.image(frame);
+        REQUIRE(image.size() == QSize(66, 34));
+        CHECK(image.pixelColor(1, 33).red() <= 2);
+        CHECK(image.pixelColor(64, 33).red() >= 253);
+        CHECK(image.pixelColor(64, 33).alpha() == 255);
+    }
+}
+
 LTEST_CASE(windows_text_worker_draws_glyphs_and_transparency) {
     auto source = make_source("source.text");
     source.settings["text"] = std::string("Hi");
@@ -108,6 +137,22 @@ LTEST_CASE(windows_media_and_playlist_decode_changing_video) {
             std::string(MUNKICAST_IMAGE_FIXTURES) + "/motion.mkv";
         const auto result = capture(source, 2);
         REQUIRE_MSG(result.frames.size() >= 2, "{}: {}", type, result.status.error);
+    }
+}
+
+LTEST_CASE(windows_webm_retains_alpha_plane_through_worker_transport) {
+    for (const auto* file : {"alpha.webm", "alpha-portrait.webm", "alpha-60.webm"}) {
+        auto source = make_source("source.media");
+        source.settings["localFile"] = std::string(MUNKICAST_IMAGE_FIXTURES) + "/" + file;
+        const auto result = capture(source, 2);
+        REQUIRE_MSG(!result.frames.empty(), "{}: {}", file, result.status.error);
+        bool transparent = false, translucent = false;
+        for (const auto& frame : result.frames)
+            for (std::size_t i = 3; i < frame.size(); i += 4) {
+                transparent |= frame[i] < 32;
+                translucent |= frame[i] > 100 && frame[i] < 160;
+            }
+        CHECK_MSG(transparent && translucent, "{} lost alpha range", file);
     }
 }
 
@@ -258,6 +303,114 @@ int main(int argc, char** argv) {
         DeleteObject(type.hbrBackground);
         UnregisterClassW(title, type.hInstance);
         return result;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--cursor-check") {
+        const auto dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        POINT original{};
+        GetCursorPos(&original);
+        const wchar_t* title = L"MunkiCast cursor fixture";
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = DefWindowProcW;
+        cls.hInstance = GetModuleHandleW(nullptr);
+        cls.lpszClassName = title;
+        cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        cls.hbrBackground = CreateSolidBrush(RGB(220, 30, 40));
+        if (!RegisterClassW(&cls))
+            return 1;
+        const auto window = CreateWindowExW(0, title, title, WS_POPUP, 40, 40, 300, 200, nullptr,
+                                            nullptr, cls.hInstance, nullptr);
+        ShowWindow(window, SW_SHOW);
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetCursorPos(100, 100);
+        MSG message;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        UpdateWindow(window);
+        ::Sleep(150);
+        int changed = 0;
+        std::string error;
+        for (const auto& screen : munkicast::capture::list_screens(error)) {
+            const auto sample = [&](bool show_cursor) {
+                auto capture = munkicast::capture::DesktopCapture::open(screen.name, show_cursor);
+                std::shared_ptr<const munkicast::capture::VideoFrame> frame;
+                if (!capture) {
+                    error = capture.error();
+                    return frame;
+                }
+                for (int attempt = 0; attempt < 50 && !frame; ++attempt) {
+                    frame = (*capture)->frame(error);
+                    ::Sleep(10);
+                }
+                return frame;
+            };
+            const auto a = sample(false), b = sample(true);
+            if (!a || !b || a->width < 160 || a->height < 160 || a->width != b->width ||
+                a->height != b->height)
+                continue;
+            for (int y = 100; y < 150; ++y)
+                for (int x = 100; x < 150; ++x) {
+                    const auto index = (std::size_t(y) * a->width + x) * 4;
+                    changed +=
+                        std::memcmp(a->pixels.data() + index, b->pixels.data() + index, 3) != 0;
+                }
+            if (changed)
+                break;
+        }
+        SetCursorPos(original.x, original.y);
+        DestroyWindow(window);
+        DeleteObject(cls.hbrBackground);
+        UnregisterClassW(title, cls.hInstance);
+        SetThreadDpiAwarenessContext(dpi);
+        std::printf("Desktop cursor: changed_pixels=%d error=%s\n", changed, error.c_str());
+        return changed >= 10 ? 0 : 1;
+    }
+    if (argc == 2 && (std::string_view(argv[1]) == "--conversion-benchmark" ||
+                      std::string_view(argv[1]) == "--camera-benchmark")) {
+        const bool convert = std::string_view(argv[1]) == "--conversion-benchmark";
+        for (const auto& device : QMediaDevices::videoInputs()) {
+            if (!device.description().contains("4K60", Qt::CaseInsensitive))
+                continue;
+            QCamera camera(device);
+            if (device.videoFormats().empty())
+                return 1;
+            camera.setCameraFormat(device.videoFormats().front());
+            QMediaCaptureSession session;
+            QVideoSink sink;
+            session.setCamera(&camera);
+            session.setVideoSink(&sink);
+            CaptureConversion conversion;
+            int frames = 0;
+            double total_ms = 0;
+            auto started = std::chrono::steady_clock::now();
+            auto first = started;
+            QObject::connect(&sink, &QVideoSink::videoFrameChanged, &app,
+                             [&](const QVideoFrame& frame) {
+                                 const auto before = std::chrono::steady_clock::now();
+                                 if (!frames)
+                                     first = before;
+                                 if (convert && conversion.image(frame).isNull())
+                                     return;
+                                 total_ms += std::chrono::duration<double, std::milli>(
+                                                 std::chrono::steady_clock::now() - before)
+                                                 .count();
+                                 ++frames;
+                             });
+            camera.start();
+            while (frames < 180 &&
+                   std::chrono::steady_clock::now() - started < std::chrono::seconds(15)) {
+                QCoreApplication::processEvents();
+                ::Sleep(1);
+            }
+            camera.stop();
+            const auto elapsed =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - first).count();
+            std::printf("Native camera convert=%d: frames=%d fps=%.3f conversion_ms=%.3f\n",
+                        convert, frames, frames / elapsed, total_ms / std::max(1, frames));
+            return frames >= 120 ? 0 : 1;
+        }
+        return 1;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--list-devices") {
         for (const auto& camera : QMediaDevices::videoInputs()) {

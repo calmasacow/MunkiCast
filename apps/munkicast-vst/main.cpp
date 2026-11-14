@@ -9,15 +9,31 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#include "../../libs/lcomp/src/vst_channel_win32.hpp"
+
+#include <QString>
+#include <charconv>
+#include <filesystem>
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #include <signal.h>
 #include <string>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 #include <vector>
 
 namespace {
+#ifdef _WIN32
+lipc::Channel worker_channel;
+
+bool transfer(void* data, std::size_t size, bool sending) {
+    return lcomp::vst::transfer(worker_channel, data, size, sending, 30000);
+}
+#else
 bool transfer(void* data, std::size_t size, bool sending) {
     auto* p = static_cast<char*>(data);
     while (size) {
@@ -32,6 +48,7 @@ bool transfer(void* data, std::size_t size, bool sending) {
     return true;
 }
 
+#endif
 std::intptr_t host(vst2::Effect*, std::int32_t opcode, std::int32_t, std::intptr_t, void* pointer,
                    float) {
     switch (opcode) {
@@ -97,6 +114,39 @@ std::string encode(const unsigned char* data, std::size_t size) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc != 2 || !std::string_view(argv[1]).starts_with("--channel-handle="))
+        return 2;
+    const auto spec = std::string_view(argv[1]).substr(17);
+    std::uintptr_t handle_value = 0;
+    const auto parsed = std::from_chars(spec.data(), spec.data() + spec.size(), handle_value);
+    if (parsed.ec != std::errc{} || parsed.ptr != spec.data() + spec.size() || !handle_value)
+        return 2;
+    const auto handle = reinterpret_cast<HANDLE>(handle_value);
+    if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0))
+        return 2;
+    worker_channel = lipc::Channel(lipc::Resource(handle));
+    std::uint32_t path_size = 0;
+    std::int32_t program = 0;
+    if (!transfer(&path_size, sizeof(path_size), false) || !path_size || path_size > 32768)
+        return 2;
+    std::string path(path_size, '\0');
+    if (!transfer(path.data(), path.size(), false) || path.find('\0') != std::string::npos ||
+        !transfer(&program, sizeof(program), false))
+        return 2;
+    const auto file = std::filesystem::path(QString::fromUtf8(path).toStdWString());
+    if (!file.is_absolute() || QString::fromStdWString(file.extension().wstring())
+                                       .compare(QStringLiteral(".dll"), Qt::CaseInsensitive) != 0)
+        return 3;
+    const auto library = LoadLibraryExW(
+        file.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!library)
+        return 3;
+    using Entry = vst2::Effect* (*)(vst2::Callback);
+    auto entry = reinterpret_cast<Entry>(GetProcAddress(library, "VSTPluginMain"));
+    if (!entry)
+        entry = reinterpret_cast<Entry>(GetProcAddress(library, "main"));
+#else
     if (argc != 3)
         return 2;
     ::prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -108,6 +158,7 @@ int main(int argc, char** argv) {
     auto entry = reinterpret_cast<Entry>(::dlsym(library, "VSTPluginMain"));
     if (!entry)
         entry = reinterpret_cast<Entry>(::dlsym(library, "main"));
+#endif
     if (!entry)
         return 4;
     auto* e = entry(host);
@@ -221,6 +272,10 @@ int main(int argc, char** argv) {
     e->dispatcher(e, 72, 0, 0, nullptr, 0);
     e->dispatcher(e, 12, 0, 0, nullptr, 0);
     e->dispatcher(e, 1, 0, 0, nullptr, 0);
+#ifdef _WIN32
+    FreeLibrary(library);
+#else
     ::dlclose(library);
+#endif
     return 0;
 }

@@ -16,14 +16,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#ifndef _WIN32
 #include <drm_fourcc.h>
+#endif
 #include <format>
 #include <lcomp/filters.hpp>
 #include <lrhi/composite.hpp>
 #include <map>
+#ifndef _WIN32
 #include <poll.h>
+#endif
 #include <stdexcept>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <utility>
 
 namespace munkicast::rhi {
@@ -183,8 +189,10 @@ struct Nv12Slot {
     int width = 0, height = 0;
 
     ~Nv12Slot() {
+#ifndef _WIN32
         if (frame && frame->fd >= 0)
             ::close(frame->fd);
+#endif
         if (buffer)
             vkDestroyBuffer(c.device, buffer, nullptr);
         if (memory)
@@ -671,6 +679,9 @@ struct GpuCompositor::Impl {
 
     Image& source(const lcomp::DrawOp& op) {
         if (op.device_image) {
+#ifdef _WIN32
+            throw std::runtime_error("Native GPU capture import is not implemented");
+#else
             const auto& dmabuf = *static_cast<const capture::DmabufImage*>(op.device_image);
             const auto handle = static_cast<VkImage>(dmabuf.image);
             auto& entry = foreign[handle];
@@ -698,6 +709,7 @@ struct GpuCompositor::Impl {
                 acquired.push_back(entry.get());
             }
             return *entry;
+#endif
         }
         const auto& pic = op.image;
         if (pic.owner) {
@@ -802,6 +814,11 @@ struct GpuCompositor::Impl {
     // ponytail: fixed cap of 32; size it from the encoder's surface count if a deeper NVENC
     // config ever exhausts it (the warning below says when).
     Nv12Slot* nv12_slot(int width, int height) {
+#ifdef _WIN32
+        (void)width;
+        (void)height;
+        return nullptr; // Linux's opaque-fd NVENC export is never used by the Windows recorder.
+#else
         const auto idle = [](const auto& slot) { return slot->frame.use_count() == 1; };
         std::erase_if(nv12_slots, [&](const auto& slot) {
             return (slot->width != width || slot->height != height) && idle(slot);
@@ -867,6 +884,7 @@ struct GpuCompositor::Impl {
             nv12_broken = true;
             return nullptr;
         }
+#endif
     }
 
     // Straight RGBA8 canvas to NV12 in `slot`. The caller's fence wait completes the write before
@@ -1281,10 +1299,12 @@ struct GpuCompositor::Impl {
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
                 b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.newLayout =
+                    display.swapchain ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_GENERAL;
                 b.dstAccessMask = 0;
-                b.srcQueueFamilyIndex = c->queue_family;
-                b.dstQueueFamilyIndex = external;
+                b.srcQueueFamilyIndex =
+                    display.swapchain ? VK_QUEUE_FAMILY_IGNORED : c->queue_family;
+                b.dstQueueFamilyIndex = display.swapchain ? VK_QUEUE_FAMILY_IGNORED : external;
                 vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
                                      nullptr, 1, &b);

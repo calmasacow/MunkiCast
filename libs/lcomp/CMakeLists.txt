@@ -9,13 +9,15 @@
 # own a device.
 
 if(WIN32)
+    include(WindowsAudioEffects)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Gui)
     add_library(lcomp STATIC src/composite.cpp src/filters.cpp src/lut.cpp src/image.cpp
-        src/preview.cpp src/process_win32.cpp src/vst_unavailable.cpp src/audio_filters.cpp)
+        src/preview.cpp src/process_win32.cpp src/vst.cpp src/audio_filters.cpp)
     add_library(munkicast::lcomp ALIAS lcomp)
     target_include_directories(lcomp PUBLIC include)
     target_link_libraries(lcomp PUBLIC munkicast::flags munkicast::ldoc munkicast::lipc
-        PRIVATE Qt6::Gui)
+        PRIVATE Qt6::Gui Qt6::Core windows_rnnoise windows_speexdsp)
+    add_dependencies(lcomp munkicast-vst)
     return()
 endif()
 

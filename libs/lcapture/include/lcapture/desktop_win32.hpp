@@ -9,7 +9,7 @@ namespace munkicast::capture {
 class DesktopCapture {
   public:
     static std::expected<std::unique_ptr<DesktopCapture>, std::string>
-    open(const std::string& output);
+    open(const std::string& output, bool cursor = false);
     ~DesktopCapture();
     std::shared_ptr<const VideoFrame> frame(std::string& error);
 

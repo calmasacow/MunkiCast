@@ -13,11 +13,16 @@
 # that spike's dependency rather than its dependent.
 
 find_package(Vulkan REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
+if(WIN32)
+    set(vulkan_platform src/vulkan_win32.cpp)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
+    set(vulkan_platform src/vulkan.cpp)
+endif()
 
 add_library(lrhi STATIC
-    src/vulkan.cpp
+    ${vulkan_platform}
     src/composite.cpp
 )
 include(CompileShader)
@@ -36,5 +41,11 @@ target_include_directories(lrhi
 )
 target_link_libraries(lrhi
     PUBLIC munkicast::flags munkicast::lcapture munkicast::lcomp
-    PRIVATE munkicast::lcore Vulkan::Vulkan PkgConfig::LIBDRM
+    PRIVATE munkicast::lcore Vulkan::Vulkan $<TARGET_NAME_IF_EXISTS:PkgConfig::LIBDRM>
 )
+
+if(WIN32)
+    target_compile_definitions(lrhi PRIVATE VK_USE_PLATFORM_WIN32_KHR)
+    target_link_options(lrhi INTERFACE /DELAYLOAD:vulkan-1.dll)
+    target_link_libraries(lrhi INTERFACE delayimp)
+endif()

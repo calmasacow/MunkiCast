@@ -72,10 +72,14 @@ class Recorder {
         }
         if (!request.start) {
             std::string error;
-            auto& target = request.output.is_nil() ? recording_output_ : streaming_output_;
+            const bool file = request.output.is_nil() || request.output == recording_id_;
+            if (!request.output.is_nil() && request.output != recording_id_ &&
+                request.output != streaming_id_)
+                return status(running(), "That destination is not running.");
+            auto& target = file ? recording_output_ : streaming_output_;
             if ((request.encode.is_nil() && request.output.is_nil()) ||
                 (target && !replay_output_ &&
-                 !(request.output.is_nil() ? streaming_output_ : recording_output_))) {
+                 !(file ? streaming_output_ : recording_output_))) {
                 error = stop();
             } else if (target && encoder_) {
                 munkicast::encode::encoder_remove_output(*encoder_, *target, error);
@@ -106,7 +110,11 @@ class Recorder {
             (!destination || destination->destination.kind != ldoc::DestinationKind::Replay ||
              !destination->enabled || destination->encode != encode->id))
             return status(running(), "Enable a connected Replay destination first.");
-        const bool streaming = !replay && !request.output.is_nil();
+        const bool file =
+            destination && destination->destination.kind == ldoc::DestinationKind::File;
+        if (file && destination->encode != encode->id)
+            return status(running(), "Connect the File destination to this encode first.");
+        const bool streaming = !replay && !file && !request.output.is_nil();
         if (streaming &&
             (!destination || !destination->enabled || destination->encode != encode->id ||
              (destination->destination.kind != ldoc::DestinationKind::Rtmp &&

@@ -13,6 +13,12 @@ FetchContent_Declare(tomlplusplus
     URL https://codeload.github.com/marzer/tomlplusplus/tar.gz/refs/tags/v3.4.0
     URL_HASH SHA256=8517f65938a4faae9ccf8ebb36631a38c1cadfb5efa85d9a72e15b9e97d25155)
 FetchContent_MakeAvailable(jsoncpp tomlplusplus)
+set(MSGPACK_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(MSGPACK_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(windows_msgpack
+    URL https://codeload.github.com/msgpack/msgpack-c/tar.gz/refs/tags/c-6.1.0
+    URL_HASH SHA256=c23c4070dbe01f46044bf70c5349f29453d655935b6dc710714c008bca0825a7)
+FetchContent_MakeAvailable(windows_msgpack)
 if(NOT TARGET JsonCpp::JsonCpp)
     add_library(JsonCpp::JsonCpp ALIAS jsoncpp_static)
 endif()

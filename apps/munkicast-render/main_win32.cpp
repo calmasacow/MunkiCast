@@ -4,12 +4,16 @@
 #include "lcapture/desktop_win32.hpp"
 #include "lcomp/countdown.hpp"
 #include "lcomp/preview.hpp"
-#include "lencode/native_recorder.hpp"
+#include "projectors_win32.hpp"
+#include "recorder.hpp"
+#include "scene_transitions.hpp"
 #include "source_worker.hpp"
 
 #include <QCoreApplication>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <lrhi/composite.hpp>
 #include <map>
 #include <mfapi.h>
 #include <set>
@@ -40,6 +44,7 @@ int main(int argc, char** argv) {
 
         struct Capture {
             std::string output, error;
+            bool cursor = false;
             std::unique_ptr<munkicast::capture::DesktopCapture> device;
             std::chrono::steady_clock::time_point retry;
         };
@@ -57,28 +62,35 @@ int main(int argc, char** argv) {
         std::map<ldoc::Id, std::unique_ptr<Worker>> workers;
         std::set<std::string> touched;
         std::set<ldoc::Id> touched_workers;
+        const auto worker_session = [&](const ldoc::Source& source) -> Worker& {
+            auto& worker = workers[source.id];
+            if (worker &&
+                (worker->source.settings != source.settings || worker->source.type != source.type))
+                worker.reset();
+            if (!worker) {
+                worker = std::make_unique<Worker>();
+                worker->source = source;
+                auto* state = worker.get();
+                worker->process = std::make_unique<SourceWorker>(
+                    source,
+                    [state](auto frame) {
+                        std::lock_guard lock(state->mu);
+                        state->frame = std::move(frame);
+                    },
+                    [&, id = source.id](auto pcm) { audio.ingest(id, pcm); },
+                    !lcomp::timer_flag(source.settings, "transitionStinger"));
+            }
+            return *worker;
+        };
+        SceneTransitions transitions;
         const lcomp::FrameSource frames =
             [&](const ldoc::Source& source) -> lcomp::CapturedPicture {
             if (source.type != "source.screen") {
                 if (source.type == "source.audio-input" || source.type == "source.audio-output")
                     return {};
                 touched_workers.insert(source.id);
-                auto& worker = workers[source.id];
-                if (worker && (worker->source.settings != source.settings ||
-                               worker->source.type != source.type))
-                    worker.reset();
-                if (!worker) {
-                    worker = std::make_unique<Worker>();
-                    worker->source = source;
-                    auto* state = worker.get();
-                    worker->process = std::make_unique<SourceWorker>(
-                        source,
-                        [state](auto frame) {
-                            std::lock_guard lock(state->mu);
-                            state->frame = std::move(frame);
-                        },
-                        [&, id = source.id](auto pcm) { audio.ingest(id, pcm); });
-                }
+                auto& session = worker_session(source);
+                auto* worker = &session;
                 worker->process->set_active(true);
                 std::lock_guard lock(worker->mu);
                 if (!worker->frame)
@@ -101,21 +113,18 @@ int main(int argc, char** argv) {
                 capture.error = "Screen capture requires consent in source settings";
                 return {};
             }
-            if (lcomp::timer_flag(source.settings, "showCursor")) {
-                capture.device.reset();
-                capture.error = "Cursor composition is unavailable in the Windows MVP";
-                return {};
-            }
-            if (output != capture.output) {
+            const bool cursor = lcomp::timer_flag(source.settings, "showCursor");
+            if (output != capture.output || cursor != capture.cursor) {
                 capture.device.reset();
                 capture.output = output;
+                capture.cursor = cursor;
                 capture.retry = {};
             }
             if (!capture.device) {
                 if (std::chrono::steady_clock::now() < capture.retry)
                     return {};
                 capture.retry = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-                auto opened = munkicast::capture::DesktopCapture::open(output);
+                auto opened = munkicast::capture::DesktopCapture::open(output, cursor);
                 if (!opened) {
                     capture.error = opened.error();
                     return {};
@@ -136,14 +145,64 @@ int main(int argc, char** argv) {
             picture.owner = std::move(frame);
             return picture;
         };
-        lencode::NativeRecorder recorder([&](const auto& bus) { audio.tap(bus); },
-                                         [&] { return audio.drain_tap(); });
+        const char* backend = std::getenv("MUNKICAST_RENDER_BACKEND");
+        const bool require_gpu = backend && std::string_view(backend) == "gpu";
+        const bool cpu = (backend && std::string_view(backend) == "cpu") ||
+                         (!require_gpu && qEnvironmentVariable("QT_QPA_PLATFORM") == "offscreen");
+        munkicast::rhi::VkCtxPtr device;
+        std::unique_ptr<munkicast::rhi::GpuCompositor> gpu;
+        if (!cpu) {
+            std::string error;
+            const char* selected = std::getenv("MUNKICAST_RENDER_DEVICE");
+            device = munkicast::rhi::vk_init(selected ? selected : "", error);
+            if (device)
+                gpu = munkicast::rhi::GpuCompositor::create(*device, error);
+            if (!gpu && require_gpu)
+                throw std::runtime_error(error);
+            std::fprintf(stderr, "Windows compositor: %s\n",
+                         gpu ? munkicast::rhi::vk_device_name(*device).c_str() : error.c_str());
+        }
+        WindowsProjectors displays(device.get());
+        const lcomp::CanvasRenderer render_canvas = [&](const auto& project, const auto& canvas,
+                                                        std::uint32_t edge, lcomp::Picture* output,
+                                                        bool display_output, auto) {
+            const auto plan = lcomp::plan_canvas(transitions.project(project), canvas, frames);
+            if (gpu) {
+                std::string error;
+                const auto targets = display_output
+                                         ? displays.acquire(canvas)
+                                         : std::vector<munkicast::rhi::PresentationTarget>{};
+                auto picture = gpu->render(plan, edge, error, output, targets);
+                if (picture) {
+                    displays.present(canvas);
+                    return std::move(*picture);
+                }
+                (void)displays.control("{\"closeAll\":true}", project);
+                if (require_gpu)
+                    throw std::runtime_error(error);
+                std::fprintf(stderr, "GPU composition failed; CPU fallback: %s\n", error.c_str());
+                gpu.reset();
+            }
+            auto picture = lcomp::execute_cpu(plan);
+            if (output)
+                *output = picture;
+            return lcomp::preview_size(std::move(picture), edge);
+        };
+        Recorder recorder(audio);
         lcomp::RecordHooks recording;
         recording.control = [&](const auto& r, const auto& p) { return recorder.control(r, p); };
-        recording.wants = [&](const auto& id) { return recorder.wants(id); };
+        recording.wants = [&](const auto& id) {
+            return recorder.running() && recorder.canvas() == id;
+        };
         recording.frame = [&](const auto& id, const auto& p, auto time) {
             return recorder.frame(id, p, time);
         };
+        lcomp::ProjectorHooks projectors;
+        projectors.control = [&](const auto& request, const auto& project) {
+            return displays.control(request, project);
+        };
+        projectors.pump = [&](const auto& project) { return displays.pump(project); };
+        projectors.wants = [&](const auto& canvas) { return displays.wants(canvas); };
         const auto served = lcomp::serve_preview(
             std::move(channel), frames,
             [&] {
@@ -164,11 +223,57 @@ int main(int argc, char** argv) {
                 });
                 touched_workers.clear();
             },
-            {}, {},
+            {}, render_canvas,
             [&](const auto& project) {
                 std::erase_if(workers,
                               [&](const auto& item) { return !project.source(item.first); });
-                return audio.meters(project);
+                for (const auto& source : project.sources)
+                    if (source.type == "source.media" &&
+                        lcomp::timer_flag(source.settings, "transitionStinger"))
+                        (void)worker_session(source);
+                const auto& effective = transitions.prepare(
+                    project,
+                    [&](const auto& source) {
+                        auto& worker = worker_session(source);
+                        std::lock_guard lock(worker.mu);
+                        if (!worker.frame)
+                            return false;
+                        worker.process->restart();
+                        return true;
+                    },
+                    [&](const auto& p, const auto& scene_id) {
+                        const auto warm = [&](auto&& self, const ldoc::Id& id, int depth) -> void {
+                            if (depth > 8)
+                                return;
+                            const auto* scene = p.scene(id);
+                            if (!scene)
+                                return;
+                            const auto walk = [&](auto&& walk_nodes,
+                                                  const std::vector<ldoc::Node>& nodes) -> void {
+                                for (const auto& node : nodes) {
+                                    if (!node.visible)
+                                        continue;
+                                    if (const auto* children = node.children())
+                                        walk_nodes(walk_nodes, *children);
+                                    else if (const auto* pre =
+                                                 std::get_if<ldoc::PrecompData>(&node.data))
+                                        self(self, pre->scene, depth + 1);
+                                    else if (const auto* data =
+                                                 std::get_if<ldoc::SourceData>(&node.data);
+                                             data && data->source)
+                                        if (const auto* source = p.source(*data->source);
+                                            source && (source->type == "source.media" ||
+                                                       source->type == "source.playlist")) {
+                                            worker_session(*source).process->set_active(true);
+                                            touched_workers.insert(source->id);
+                                        }
+                                }
+                            };
+                            walk(walk, scene->roots);
+                        };
+                        warm(warm, scene_id, 0);
+                    });
+                return audio.meters(effective);
             },
             {}, recording,
             [&] {
@@ -188,7 +293,8 @@ int main(int argc, char** argv) {
                     if (!workers.contains(state.source))
                         states.push_back(state);
                 return states;
-            });
+            },
+            projectors);
         if (!served) {
             std::fprintf(stderr, "renderer: %s\n", served.error().c_str());
             result = 1;

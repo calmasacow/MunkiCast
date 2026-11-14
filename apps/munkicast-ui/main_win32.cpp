@@ -22,10 +22,12 @@
 #include <QJSValue>
 #include <QJsonDocument>
 #include <QMouseEvent>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QStandardPaths>
+#include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QtWebEngineQuick/qquickwebengineprofile.h>
@@ -83,6 +85,9 @@ int main(int argc, char** argv) {
                                       "file");
     const QCommandLineOption capture_opt("check-capture-card",
                                          "Verify live Elgato pixels during --check-native.");
+    const QCommandLineOption websocket_opt(
+        "check-websocket", "Validate Windows OBS WebSocket transport with --check.");
+    parser.addOption(websocket_opt);
     parser.addOptions({check_opt, native_opt, project_opt, layout_opt, shot_opt, capture_opt});
     parser.process(app);
     if (parser.isSet(capture_opt) && !native_check)
@@ -274,6 +279,37 @@ int main(int argc, char** argv) {
     if (!mcp->error().isEmpty())
         say(mcp->error());
 
+#ifdef MUNKICAST_WINDOWS_CHECK_PYTHON
+    if (check && parser.isSet(websocket_opt)) {
+        QTcpServer reservation;
+        if (!reservation.listen(QHostAddress::LocalHost, 0))
+            return fail("No local test port");
+        const int port = reservation.serverPort();
+        reservation.close();
+        const auto password = QString::fromStdString(ldoc::Id::generate().to_string());
+        if (!websocket->applyMode(true, port, password, "munkicast"))
+            return fail(qPrintable(websocket->error()));
+        auto* client = new QProcess(&app);
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("MUNKICAST_WEBSOCKET_PASSWORD", password);
+        client->setProcessEnvironment(environment);
+        client->setProcessChannelMode(QProcess::ForwardedChannels);
+        QObject::connect(client, &QProcess::errorOccurred, &app, [&app] { app.exit(1); });
+        QObject::connect(client, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), &app,
+                         [&app](int code, QProcess::ExitStatus status) {
+                             app.exit(status == QProcess::NormalExit ? code : 1);
+                         });
+        QTimer::singleShot(25000, &app, [client, &app] {
+            client->kill();
+            app.exit(1);
+        });
+        client->start(QStringLiteral(MUNKICAST_WINDOWS_CHECK_PYTHON),
+                      {QStringLiteral(MUNKICAST_REPLAY_CHECK_SCRIPT), QString::number(port),
+                       checkCollections.path(), "windows"});
+        return app.exec();
+    }
+#endif
+
     if (check) {
         auto imported = document.projectForBindings();
         ldoc::Source screen;
@@ -294,7 +330,7 @@ int main(int argc, char** argv) {
         const auto screenId = QString::fromStdString(screen.id.to_string());
         document.applySourceSettings(screenId, QStringLiteral("Imported screen"), {});
         const auto* applied = document.projectForBindings().source(screen.id);
-        if (!applied || std::get<bool>(applied->settings.at("showCursor")) ||
+        if (!applied || !std::get<bool>(applied->settings.at("showCursor")) ||
             !std::get<bool>(applied->settings.at("pauseWhenHidden")))
             return fail("Windows screen settings were not applied");
         document.removeSource(screenId);

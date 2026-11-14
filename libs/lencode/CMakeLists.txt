@@ -5,10 +5,13 @@
 # this walks; ADR-0005 puts it in the render process, which is where the GPU already is.
 
 if(WIN32)
-    add_library(lencode STATIC src/native_recorder.cpp)
+    include(WindowsFFmpeg)
+    add_library(lencode STATIC src/native_recorder.cpp src/encoder.cpp src/config.cpp)
     add_library(munkicast::lencode ALIAS lencode)
     target_include_directories(lencode PUBLIC include)
-    target_link_libraries(lencode PUBLIC munkicast::lcomp PRIVATE mfplat mfreadwrite mfuuid ole32)
+    target_link_libraries(lencode PUBLIC munkicast::lcomp PRIVATE mfplat mfreadwrite mfuuid ole32
+        munkicast::windows_ffmpeg)
+    target_compile_definitions(lencode PRIVATE MUNKICAST_HAVE_FFNVCODEC=0)
     return()
 endif()
 find_package(PkgConfig REQUIRED)

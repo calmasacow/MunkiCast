@@ -3,6 +3,10 @@
 
 #include "document.hpp"
 
+#ifdef _WIN32
+#include "credentials_win32.hpp"
+#endif
+
 #include "assetcache.hpp"
 #include "lcomp/composite.hpp"
 #include "ldoc/command.hpp"
@@ -2095,12 +2099,12 @@ constexpr FieldSpec kColour[] = {
 #ifdef _WIN32
 constexpr FieldSpec kScreen[] = {
     {"",
-     "Windows Desktop Duplication: select an SDR, unrotated display. Cursor composition is "
-     "unavailable. Applying these settings turns off the cursor and always stops capture while "
-     "hidden.",
+     "Windows Desktop Duplication: select an SDR display. Rotation and cursor composition are "
+     "supported. Capture stops while this source is hidden.",
      "note"},
     {"output", "Screen", "choice"},
     {"captureConsent", "Allow this project to capture the selected screen", "bool", "", false},
+    {"showCursor", "Show the cursor", "bool", "", true},
 };
 #else
 constexpr FieldSpec kScreen[] = {
@@ -2973,7 +2977,6 @@ void Document::applySourceSettings(const QString& id, const QString& name,
 
 #ifdef _WIN32
     if (copy.type == "source.screen") {
-        copy.settings.insert_or_assign("showCursor", false);
         copy.settings.insert_or_assign("pauseWhenHidden", true);
     }
 #endif
@@ -3722,10 +3725,6 @@ void Document::setStingerTiming(const QString& deckId, int cutMs, int durationMs
 
 bool Document::saveStinger(const QString& deckId, const QString& name, const QString& path,
                             int cutMs, int durationMs, const QString& sourceId) {
-#ifdef _WIN32
-    emit notice(QStringLiteral("Stinger media is unavailable in the Windows MVP."));
-    return false;
-#endif
 
     const auto id = parse_id(deckId);
     const auto& project = session_->project();
@@ -4584,7 +4583,8 @@ QString Document::replayPath() const {
     for (const auto& output : session_->project().outputs) {
         if (output.destination.kind != ldoc::DestinationKind::Replay) continue;
         auto path = recordingPathFor(id_str(output.encode));
-        if (!path.isEmpty()) path.insert(path.size() - 4, QStringLiteral("_clip"));
+        if (!path.isEmpty())
+            path = path.chopped(4) + QStringLiteral("_clip.mkv");
         return path;
     }
     return {};
@@ -4965,6 +4965,17 @@ void Document::saveOutputKey(const QString& id, const QString& key) {
     }
     if (ref.isEmpty())
         ref = QStringLiteral("munkicast-output-%1").arg(id_str(ldoc::Id::generate()));
+#ifdef _WIN32
+    QString error;
+    auto secret = key.toUtf8();
+    const bool stored = store_stream_key(ref, secret, error);
+    secret.fill('\0');
+    if (stored)
+        setOutputCredentialRef(id, ref);
+    emit notice(stored ? QStringLiteral("Stream key saved in Windows Credential Manager.") : error);
+    emit outputKeySaveFinished(id, stored);
+    return;
+#endif
     const auto helper = QStandardPaths::findExecutable(QStringLiteral("secret-tool"));
     if (helper.isEmpty()) {
         emit notice(QStringLiteral("Install secret-tool and unlock a Secret Service keyring to save keys."));

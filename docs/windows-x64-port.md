@@ -7,26 +7,25 @@ SPDX-License-Identifier: GPL-3.0-or-later
 Branch: `feat/windows-x64-port`, based on
 `16158603e233d7880a15a3d16ba99b2bd8d395af` (verified against origin/main).
 Work stays on the feature branch; no merge, tags or release. Linux remains the primary platform
-under ADR-0001. This is an SDR, CPU-composited Windows port with H.264/AAC recording; full Linux feature parity remains outside this phase.
+under ADR-0001. Native Windows source/output parity is implemented below; release qualification and the remaining GPU transport/HDR work are tracked separately.
 
 ## End-to-end scope and implementation
 
 The existing QML workspace launches with a real supervised `munkicast-render.exe` process.
 Native projects save/reopen, including Unicode paths. Colours, PNG/JPEG/WebP images, source
-clones, groups and nested scenes use the shared scene plan and CPU compositor. Media Foundation
-encodes H.264/AAC MP4, or video-only MP4 when audio is disconnected. Encoder availability is negotiated at recording start; no GPU
+clones, groups and nested scenes use the shared scene plan with a native Vulkan compositor and CPU fallback. The shared FFmpeg output backend uses Media Foundation H.264 and native AAC for recording, RTMP streaming and replay, or video only when audio is disconnected. Encoder availability is negotiated at recording start; no GPU
 encoder capability is assumed. Screen capture uses Windows Desktop Duplication. A shared, supervised Qt source worker now
 handles text/countdowns, media, playlists, slideshows, browsers, cameras/capture cards and
 Windows Graphics Capture windows. Game Capture uses that same window path; it does not inject
 into an exclusive-fullscreen game. Blackmagic sources use a device exposed by its Windows
 capture driver, not the Linux DeckLink SDK backend; Blackmagic hardware is not available here.
 
-The original plan proposed MKV and later fragmented MP4. The implemented output uses the
-system Media Foundation MP4 sink, avoiding a separately downloaded FFmpeg distribution.
-Successful stop/finalization is required for a playable file; crash/power-loss recovery of
-an unfinished MP4 is not qualified. Existing recording files are never overwritten. Rejected
-start requests preserve an already running recording. Encoder, sink and finalize failures
-are reported; partial files remain available for diagnosis.
+Output now reuses the existing shared recorder/encoder with Qt's installed FFmpeg 7.1 DLLs.
+Runtime negotiation tries the hardware H.264 MFT, then software; an explicit hardware option
+remains strict. This machine selected the NVIDIA H.264 Encoder MFT at 1080p60. Fragmented MP4
+and saved MKV replay clips decode after forcibly terminating the renderer. That proves process
+interruption recovery, not power-loss durability. Existing files are never overwritten.
+Rejected starts preserve active output; errors retain partial files for diagnosis.
 
 | Area | Windows MVP implementation / limits |
 | --- | --- |
@@ -36,32 +35,34 @@ are reported; partial files remain available for diagnosis.
 | IPC | Overlapped message-mode local named pipes, owner/system ACL, remote clients rejected; authenticated peer PID, bounded queues, receiver-side DuplicateHandle and sender retention until ACK |
 | Shared frames | Real HANDLE ownership, fixed-size file mappings, checked map bounds; Linux Resource remains its original Fd/memfd with original sealing and prefault behavior |
 | Supervision | CreateProcessW, explicit inherited handle allowlist, suspended creation, kill-on-close Job Object, bounded shutdown |
-| Render | Shared CPU compositor in separate process; Qt displays previews; Linux Vulkan/DRM backend untouched |
-| Screen | D3D11/DXGI Desktop Duplication; exact chosen SDR/unrotated display, explicit source capture consent; cursor composition unavailable; retries without display fallback; actual fixture pixels verified |
+| Render | Shared Vulkan shaders/compositor through native Vulkan 1.3; CPU fallback when unavailable; exact runtime device name/UUID selection |
+| Screen | D3D11/DXGI Desktop Duplication; exact chosen SDR display, rotation handling, cursor composition including RDP; explicit consent; retries without display fallback; real cursor/fixture pixels verified |
 | Window/game | Qt Windows Graphics Capture; exact HWND/process identity checked before matching a unique public Qt window title; duplicate titles refused, closed windows require reselection; actual pixels verified |
 | Camera/card | Qt camera driver; exact symbolic-link identity, runtime format enumeration, driver-preferred Auto mode or strict supported explicit mode; stalled capture restarts its worker; Elgato 4K60 Pro MK.2 tested |
 | Worker sources | Existing shared text/countdown, slideshow, media, playlist and WebEngine rendering; real frame/PCM transport; hidden lifecycle controls retained |
 | Audio | WASAPI input/output loopback and monitoring; DirectShow card audio available even in RDP; exact hardware/name pairing, never microphone fallback; existing shared routing/mixer and supported DSP |
 | Browser audio | Windows process-tree loopback (build 20348+), verified non-silent PCM; browser playback also uses the system output, so avoid monitoring it twice |
-| Recording | System H.264/AAC encoder, MP4, mixed 48 kHz stereo bus audio or video only; Rec.709 limited-range NV12 video; CBR/VBR and GOP parameters; even canvas size, no rescale, default preset, no extra encoder options; decoder checks actual frames/timestamps |
+| Recording/output | Shared fragmented MP4/MKV recorder, RTMP, bounded replay; H.264 MFT hardware negotiation and software fallback, AAC, mixed stereo audio; Unicode exclusive files and forced-process recovery tested |
 | UI services | Qt native file chooser; GetProcessTimes/GetSystemTimes/GetProcessMemoryInfo/QStorageInfo telemetry; native UTF-8/long-path application manifest |
-| Unavailable | VST/noise suppression, streaming, replay, projectors, GPU telemetry, hardware encode selection, HDR, stinger media, transparent WebM alpha with the installed Qt decoder |
-| Integrations | Existing MCP bridge retained; OBS WebSocket explicitly unavailable; Linux secret-tool integration not a Windows credential store |
+| Effects/transitions | Native isolated VST2 DLL worker, RNNoise/SpeexDSP, shared fades/stingers, auxiliary VP8/VP9 WebM alpha decoder |
+| Projectors | Renderer-owned Win32/Vulkan swapchains, fullscreen/windowed, resize, Escape, backpressure; visible GPU pixels tested |
+| Remaining implementation | HDR desktop color handling, shared GPU capture/encoder surfaces, GPU telemetry, sustained 4K60 throughput |
+| Integrations | Existing MCP bridge; shared OBS/native WebSocket request/auth/event/batch handlers over Qt JSON/MessagePack; per-user Windows Credential Manager stream keys |
 
 All existing source kinds are offered on Windows; hardware sources require their installed
 Windows driver. Device identities and user settings are retained across project save/reopen.
-Unsupported output/filter features still disclose their limits. New Windows projects include
+Unavailable codecs and hardware report their runtime errors. New Windows projects include
 a Program AAC encode connected to their Recording output. Imported encodes must explicitly
 select Media Foundation and supported settings. Audio inputs, mixer controls and monitoring
 are active; a missing exact audio device produces an error rather than choosing a microphone.
 An imported screen requires consent and an exact display choice; no automatic display fallback.
-Applying Windows screen settings explicitly turns off cursor composition and enables stopping
+Applying Windows screen settings preserves the cursor choice and enables stopping
 capture while hidden, as disclosed in the dialog. Loading a project preserves its original values.
 
 Desktop capture uses CPU readback, not a GPU zero-copy pipeline. Software composition and
 RGBA-to-NV12 conversion may miss deadlines at large canvas sizes; existing missed-frame counters
 remain authoritative. The Elgato driver preferred 3840x2160 at 60 fps on this machine. The bounded
-CPU conversion/transport path delivered roughly 18 fps at that mode during acceptance; this is
+CPU conversion/transport path initially delivered roughly 18 fps, now roughly 33 fps after parallel conversion; this is
 not full-rate 4K/60 support. Its event queue drops excess input before conversion instead of
 starving transport and restarting. Choose a lower supported mode for higher throughput; GPU
 conversion/transport remains follow-up work. No 4K/60 or gaming performance claim is made.
@@ -71,7 +72,7 @@ conversion/transport remains follow-up work. No 4K/60 or gaming performance clai
 Validated baseline on Windows 11 x64: CMake 4.4.4, Ninja 1.13.2, MSVC toolset 14.44.35207
 (compiler 19.44.35230.0), Qt 6.8.3 `msvc2022_64`. Windows SDK supplies D3D11, DXGI and Media
 Foundation. Qt requires Core, Gui, Network, Qml, Quick, QuickControls2, Widgets, Multimedia,
-WebEngineQuick, WebEngineWidgets and WebEngine's Positioning dependency. Include Qt ImageFormats for WebP.
+WebEngineQuick, WebEngineWidgets, WebSockets and WebEngine's Positioning dependency. Include Qt ImageFormats for WebP.
 Qt 6.8 exposes Shapes through its QML plugin; its C++ QuickShapes target is private in this version.
 
 `cmake/WindowsDependencies.cmake` downloads source-only archives, verified by SHA256:
@@ -82,7 +83,7 @@ Qt 6.8 exposes Shapes through its QML plugin; its C++ QuickShapes target is priv
 | tomlplusplus | 3.4.0 | `8517f65938a4faae9ccf8ebb36631a38c1cadfb5efa85d9a72e15b9e97d25155` |
 
 No downloaded binaries are committed. Qt's Multimedia deployment may include Qt's own FFmpeg
-backend; MunkiCast's Windows recorder uses Media Foundation. Linux retains its existing FFmpeg
+backend; MunkiCast now also links its public libraries for the shared recorder and uses Media Foundation for H.264. Linux retains its existing FFmpeg
 selection and dependencies. WebP decoding has a narrow Qt 6.8 workaround: its scanner demands
 40 header bytes even for a valid smaller RIFF file. Only the in-memory decoder view is padded;
 the original file and RIFF length remain unchanged. The existing tiny-WebP regression verifies it.
@@ -175,7 +176,7 @@ with a 0.02-amplitude tone. These are explicit hardware/desktop gates, not uncon
 ./tools/package-windows.ps1 -QtDirectory E:/Development/Qt/6.8.3/msvc2022_64
 ```
 
-This creates `build/windows-x64/package` using windeployqt, with UI, renderer and source-worker executables,
+This creates `build/windows-x64/package` using windeployqt, with UI, renderer, source-worker and VST-worker executables,
 Qt/QML/plugins/resources, the MSVC redistributable installer and dependency license notices.
 An existing staging directory is refused rather than deleted. The unused serial NMEA position
 plugin is excluded because it requires QtSerialPort, which the product does not use.
@@ -190,7 +191,7 @@ build-tree path. This is an unsigned local portable stage, not an installer or a
 | Gate | Result / remaining acceptance |
 | --- | --- |
 | Native configure and full product build | Passed, MSVC warnings as errors |
-| Root Windows CTest | 22/22 passed |
+| Root Windows CTest | 25/25 passed after output/effects/projector expansion |
 | Real QML app / project save-reopen / renderer pixels | Passed headless integration |
 | Native recorded output / decode / collision preservation | Passed H.264 and AAC, known-tone decode and real HDMI recording |
 | Portable dependency staging | Passed windeployqt |
@@ -198,7 +199,7 @@ build-tree path. This is an unsigned local portable stage, not an installer or a
 | Elgato video + HDMI audio | Passed simultaneous worker capture and real renderer/mixer/recording/decode |
 | Native text/media/playlist/slideshow/browser | Passed real worker pixels; browser process audio passed |
 | Desktop/window/game capture | Passed native known-fixture pixels with consent |
-| Hotplug / HDR / rotation / driver matrix | Not qualified; HDR/rotated desktop capture remains unavailable |
+| Hotplug / HDR / rotation / driver matrix | Rotation implemented; physical rotated/HDR displays and driver matrix not qualified; HDR capture remains unavailable |
 | Blackmagic hardware | Windows capture-driver path implemented; no Blackmagic device available to qualify |
 | Source dialog selection/creation | All 15 source types passed real pointer clicks and settings opening in the delivered package; `delivered-source-check.log` |
 | Settings first-frame refresh | Fixed the QML binding's missing initial generation dependency; generated slideshow regression passes without hardware |
@@ -214,6 +215,67 @@ this machine's Windows 11 local volume. Power-loss transactions, alternate data 
 network filesystems remain unqualified. Windows has no general unprivileged POSIX directory
 fsync equivalent; native project directory flushing is explicitly best effort.
 
-Follow-up phases: GPU compositor/conversion/transport and hardware encoding, transparent WebM alpha,
-projectors, recording crash recovery, longer device/performance qualification, then installer and
-signing. These require independent feature work and acceptance tests, not empty success stubs.
+## Expanded parity acceptance
+
+Native Vulkan composition on the Quadro P1000 matches shared CPU pixels within two channel
+values for alpha/opacity fixtures. `MUNKICAST_RENDER_BACKEND=cpu` forces CPU; `gpu` requires
+Vulkan rather than silently falling back; `MUNKICAST_RENDER_DEVICE` selects an exact name/UUID.
+The optional system Vulkan loader is delayed, so a missing loader does not prevent CPU startup.
+Capture still uploads CPU frames and recording still reads back; this is not zero-copy.
+
+Additional checks:
+
+```powershell
+ctest --preset windows-x64 --output-on-failure -j 8
+$env:MUNKICAST_RENDER_BACKEND='gpu'
+./build/windows-x64/bin/test_windows_product.exe E:/Development/munkicast/build/windows-x64/bin/munkicast-render.exe --projector
+./build/windows-x64/bin/test_windows_sources.exe --cursor-check
+./build/windows-x64/bin/test_windows_sources.exe --camera-benchmark
+./build/windows-x64/bin/test_windows_sources.exe --conversion-benchmark
+```
+
+`parity-ctest.log` records 25/25 passing tests. SDK-free-path portable acceptance passed UI
+save/reopen/render/recording, all ten product cases, five filter cases and the visible projector:
+`parity-portable-ui.log`, `parity-portable-product.log`, `parity-portable-filters.log`,
+`parity-portable-projector.log`. All existing `package`, `package-final`, `package-sources`
+folders were refreshed and executable hashes verified. `parity-delivered-native.log` records
+the actual stable launch folder's native desktop/QML checks.
+
+`parity-elgato-soak.log` records two minutes of live 4K input feeding the GPU compositor and a
+640x360/30 H.264/AAC recording: 3601 encoded frames, 1272161280 decoded video bytes,
+46039040 decoded float PCM bytes, audio peak 0.567145. This is a bounded local stability test;
+longer reconnect/hotplug and 4K60 qualification remain open. Run it with:
+
+```powershell
+./build/windows-x64/bin/test_windows_product.exe E:/Development/munkicast/build/windows-x64/bin/munkicast-render.exe --capture-soak
+```
+
+The manual projector test reads actual red pixels from the desktop, resizes the native window
+and closes it with Escape. The cursor check compares real desktop pixels with cursor off/on.
+Camera-only arrival measured 57.9 fps; parallel 4K conversion averaged 10.5 ms versus 38.9 ms
+initially. End-to-end capture remains about 33 fps, despite negotiating 60 fps. No full-rate
+4K60 claim is made. Native renderer tests exercise fades, preloaded transparent stingers,
+RTMP H.264 packets, replay, and interrupted recordings. Native VST tests cover parameter
+processing, state restore and deliberate worker crash. WebSocket tests cover authenticated
+JSON/MessagePack requests, batching and malformed-envelope rejection, bound to loopback in tests.
+
+Pinned source dependencies now also include FFmpeg n7.1 public headers, RNNoise v0.2 plus its
+0b50c45 model archive, SpeexDSP 1.2.1 and msgpack-c 6.1.0. Their SHA256 values live in CMake;
+only sources are fetched. Codec DLLs come from the installed Qt SDK. Portable staging includes
+these DLLs, VST worker and added license notices. Redistribution review remains a release gate.
+
+## Remaining port work (active)
+
+- [x] Runtime hardware H.264 negotiation, shared native streaming/replay, Windows credential storage.
+- [x] Recording recovery after forced renderer termination, with actual video decoding.
+- [x] Vulkan compositor and native projectors with visible-pixel acceptance.
+- [x] Native stingers/fades, OBS JSON/MessagePack, VST2, RNNoise/SpeexDSP, transparent WebM.
+- [x] Desktop cursor including RDP; rotated SDR frame handling implemented.
+- [ ] Shared GPU capture/encoder transport and sustained 4K60; current native delivery is about 33 fps.
+- [ ] HDR with explicit color handling; physical rotation/HDR acceptance.
+- [ ] Sustained capture/recording, reconnect and hotplug qualification.
+- [ ] Clean Windows, additional hardware/driver qualification, Linux regressions/sanitizers.
+- [ ] Installer, signing and dependency redistribution review.
+
+External acceptance requires the relevant hardware, clean machine, Linux runner and signing certificate.
+Implementation and local evidence are tracked separately from those release gates.
