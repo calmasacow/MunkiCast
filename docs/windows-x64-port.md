@@ -43,10 +43,10 @@ Rejected starts preserve active output; errors retain partial files for diagnosi
 | Audio | WASAPI input/output loopback and monitoring; DirectShow card audio available even in RDP; exact hardware/name pairing, never microphone fallback; existing shared routing/mixer and supported DSP |
 | Browser audio | Windows process-tree loopback (build 20348+), verified non-silent PCM; browser playback also uses the system output, so avoid monitoring it twice |
 | Recording/output | Shared fragmented MP4/MKV recorder, RTMP, bounded replay; H.264 MFT hardware negotiation and software fallback, AAC, mixed stereo audio; Unicode exclusive files and forced-process recovery tested |
-| UI services | Qt native file chooser; GetProcessTimes/GetSystemTimes/GetProcessMemoryInfo/QStorageInfo telemetry; native UTF-8/long-path application manifest |
+| UI services | Qt native file chooser; native CPU/memory/disk statistics plus runtime NVIDIA GPU/encoder/VRAM telemetry; native UTF-8/long-path application manifest |
 | Effects/transitions | Native isolated VST2 DLL worker, RNNoise/SpeexDSP, shared fades/stingers, auxiliary VP8/VP9 WebM alpha decoder |
 | Projectors | Renderer-owned Win32/Vulkan swapchains, fullscreen/windowed, resize, Escape, backpressure; visible GPU pixels tested |
-| Remaining implementation | HDR desktop color handling, shared GPU capture/encoder surfaces, GPU telemetry, sustained 4K60 throughput |
+| Remaining implementation | HDR desktop color handling and shared GPU capture/encoder surfaces; this machine targets 1080p60 |
 | Integrations | Existing MCP bridge; shared OBS/native WebSocket request/auth/event/batch handlers over Qt JSON/MessagePack; per-user Windows Credential Manager stream keys |
 
 All existing source kinds are offered on Windows; hardware sources require their installed
@@ -191,7 +191,7 @@ build-tree path. This is an unsigned local portable stage, not an installer or a
 | Gate | Result / remaining acceptance |
 | --- | --- |
 | Native configure and full product build | Passed, MSVC warnings as errors |
-| Root Windows CTest | 25/25 passed after output/effects/projector expansion |
+| Root Windows CTest | 26/26 passed after SDR telemetry/recovery follow-up; includes native telemetry and worker restart checks |
 | Real QML app / project save-reopen / renderer pixels | Passed headless integration |
 | Native recorded output / decode / collision preservation | Passed H.264 and AAC, known-tone decode and real HDMI recording |
 | Portable dependency staging | Passed windeployqt |
@@ -205,7 +205,7 @@ build-tree path. This is an unsigned local portable stage, not an installer or a
 | Settings first-frame refresh | Fixed the QML binding's missing initial generation dependency; generated slideshow regression passes without hardware |
 | Elgato through actual UI | Passed `package-final/munkicast-ui.exe --check-native --check-capture-card`; exact card selection, Apply, reopen, live settings picture, detected mode; `delivered-source-dialog.png-capture.png` |
 | Native Windows window/graphics screenshot | Passed packaged `--check-native`; `delivered-source-dialog.png` |
-| 1080p60 live-output soak | Passed 120 seconds on Elgato/Quadro P1000: 7169 frames, 59.74 fps, 32 missed; full H.264/AAC decode; longer reconnect/hotplug/driver qualification remains open |
+| 1080p60 live-output soak | Passed 120 seconds with active previews on Elgato/Quadro P1000: 7099 frames, 59.16 fps, 102 missed; full H.264/AAC decode; longer physical reconnect/hotplug/driver qualification remains open |
 | Clean Windows machine / N edition Media Feature Pack / driver matrix | Outstanding |
 | Installer, signing, redistribution review | Outstanding; no release performed |
 | Linux runtime/sanitizers | No Linux runner/WSL available locally; original graph/presets retained, source review only |
@@ -272,10 +272,12 @@ these DLLs, VST worker and added license notices. Redistribution review remains 
 - [x] Vulkan compositor and native projectors with visible-pixel acceptance.
 - [x] Native stingers/fades, OBS JSON/MessagePack, VST2, RNNoise/SpeexDSP, transparent WebM.
 - [x] Desktop cursor including RDP; rotated SDR frame handling implemented.
+- [x] Runtime NVIDIA GPU/encoder utilization and VRAM telemetry; generic native telemetry self-check.
 - [ ] Shared GPU capture/encoder transport (optional optimization; 4K60 is outside this machine's target).
-- [ ] HDR with explicit color handling; physical rotation/HDR acceptance.
+- [ ] HDR with explicit color handling; deferred because this system has no HDR hardware. Physical rotated-display acceptance needs a suitable display setup.
 - [x] Sustained 1920x1080/60 capture/recording: 120-second real HDMI acceptance, fully decoded video/audio.
-- [ ] Longer reconnect and hotplug qualification.
+- [x] Source-worker crash/restart and real Elgato reacquisition: three forced restarts at 1080p60.
+- [ ] Longer reconnect and physical hotplug qualification.
 - [ ] Clean Windows, additional hardware/driver qualification, Linux regressions/sanitizers.
 - [ ] Installer, signing and dependency redistribution review.
 
@@ -326,3 +328,62 @@ from remaining inaccessible through the delivered UI.
 `1080p-delivered-controls.log` verifies these UI controls and live 1080p60 Elgato capture again
 from the refreshed stable launch folder, with the SDK removed from PATH. Final Windows CTest
 still passes 25/25 after the QML availability fixes.
+
+## SDR follow-up: telemetry and recovery
+
+HDR work is deferred on this system. The Windows telemetry placeholder is replaced by the
+existing NVML implementation shared with Linux through Qt's runtime library loader. Windows
+loads only the installed System32 driver DLL; no NVIDIA SDK, bundled driver or new dependency
+is required. GPU and encoder availability reset on every sample, so a failed query cannot leave
+stale success values visible. Missing/unsupported drivers report why statistics are unavailable.
+Statistics describe the named first NVIDIA adapter; CUDA device selectors are not offered for
+Media Foundation. AMD/Intel GPU statistics and per-renderer adapter selection remain future work.
+Windows process CPU intervals now use the monotonic uptime clock.
+
+```powershell
+./build/windows-x64/bin/munkicast-ui.exe --check-telemetry
+./build/windows-x64/bin/munkicast-ui.exe --check-gpu-telemetry
+./build/windows-x64/bin/test_windows_sources.exe --capture-reconnect
+```
+
+The generic telemetry check validates CPU, memory, disk and GPU values/availability without
+requiring NVIDIA hardware. It is registered in Windows CTest. The explicit GPU check requires
+real GPU and encoder statistics. `sdr-loaded-telemetry.log` reported Quadro P1000 GPU load 29%,
+encoder load 23%, VRAM 1148387328/4294967296 bytes while recording. An adjacent `nvidia-smi`
+query reported 31% GPU and 22% encoder load; the queries sample different intervals.
+
+`sdr-reconnect.log` records three test-owned worker terminations followed by automatic
+recreation and reacquisition of real 1920x1080 video at a negotiated 60 fps. The normal source
+suite exercises the same supervision with generated slideshow frames. These checks terminate
+only an exact sibling worker whose parent is the test process. They do not claim physical HDMI
+unplug/replug or PCI device hotplug acceptance. Malformed explicit resolution/frame-rate settings
+now fail visibly instead of silently using Auto. Invalid converted frames report an error and do
+not reset the valid-frame watchdog or inflate received FPS.
+
+Hardware recording acceptance now keeps 960-pixel previews and recording-status traffic active
+at approximately 30 previews/second, in addition to 1920x1080/60 encoded output. It distinguishes
+asynchronous recording updates from the stop-control response. Mutable preview slots retain
+their writable mappings between frames; immutable source frames release the writable view before
+sealing. This avoids repeatedly faulting shared preview pages on the output clock.
+
+`sdr-mapped-soak.log` records the strengthened 120-second live-preview test: 7099 encoded
+frames (59.16 fps), 3551 preview updates, 102 missed output slots, 22244290560 decoded video
+bytes and 46096384 decoded float PCM bytes; non-silent audio peak 0.021246. Every encoded
+frame decoded at 1920x1080 and both streams reached end of stream. This meets the unchanged
+59 fps minimum with active preview traffic, with no zero-drop guarantee. The earlier
+`sdr-live-soak.log` failed that minimum before mutable preview mappings were retained.
+
+`sdr-ctest.log` records 26/26 tests passing. Additional regressions cover mutable preview pixel
+changes and resizing, malformed explicit capture settings, and three source-worker restarts.
+Capture setup exceptions now survive as the actual device/mode error in CaptureState instead of
+being lost when a worker exits. Source supervision still retries those failures automatically.
+
+SDK-free PATH acceptance passed in the final portable stage: `sdr-portable-telemetry.log`,
+`sdr-portable-product.log` (10 product cases), `sdr-portable-sources.log` (10 source cases),
+`sdr-portable-reconnect.log` (three real Elgato worker restarts), `sdr-portable-projector.log`
+(visible native GPU pixels/resize/Escape), and `sdr-portable-ui.log` (all 15 source types,
+restored output/stinger/projector controls, live Elgato at 1080p60, save/reopen/AAC recording).
+`sdr-native-ui.png` and its capture/source-dialog companion images remain local evidence.
+The three existing launch folders were refreshed and all four product executable hashes checked.
+This remains an unsigned portable stage; physical hotplug, other GPU vendors, clean machines,
+Linux runtime/sanitizers and installer/signing/redistribution gates remain explicitly unqualified.

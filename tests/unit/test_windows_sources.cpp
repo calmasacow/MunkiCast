@@ -11,16 +11,20 @@
 #include <QCameraDevice>
 #include <QCameraFormat>
 #include <QCoreApplication>
+#include <QDir>
 #include <QImage>
 #include <QMediaCaptureSession>
 #include <QMediaDevices>
 #include <QVideoFrameFormat>
 #include <QVideoSink>
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <windows.h>
+
+#include <tlhelp32.h>
 
 namespace {
 ldoc::Source make_source(const char* type) {
@@ -83,8 +87,113 @@ Result capture(const ldoc::Source& source, int count = 1, bool audio = false,
 }
 } // namespace
 
+namespace {
+void check_worker_recovery(const ldoc::Source& source, int width, int height,
+                           int minimum_frames = 30) {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::size_t frames = 0, faults = 0;
+    bool correct_size = true;
+    SourceWorker worker(source, [&](auto frame) {
+        std::lock_guard lock(mutex);
+        if (frame) {
+            ++frames;
+            correct_size &= frame->width == width && frame->height == height;
+        } else {
+            ++faults;
+        }
+        changed.notify_all();
+    });
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        std::unique_lock lock(mutex);
+        const auto target = frames + minimum_frames;
+        REQUIRE_MSG(
+            changed.wait_for(lock, std::chrono::seconds(25), [&] { return frames >= target; }),
+            "Capture failed before restart {}: {}", cycle, worker.status().error);
+        REQUIRE(correct_size);
+        const auto previous_faults = faults;
+        lock.unlock();
+
+        // Terminate only this test's direct source-worker child, with its exact sibling path.
+        lipc::Resource snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)};
+        REQUIRE(snapshot.valid());
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof entry;
+        lipc::Resource child;
+        const auto expected = QCoreApplication::applicationDirPath() + "/munkicast-source.exe";
+        for (BOOL found = Process32FirstW(snapshot.get(), &entry); found;
+             found = Process32NextW(snapshot.get(), &entry)) {
+            if (entry.th32ParentProcessID != GetCurrentProcessId() ||
+                _wcsicmp(entry.szExeFile, L"munkicast-source.exe") != 0)
+                continue;
+            lipc::Resource candidate{
+                OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                            FALSE, entry.th32ProcessID)};
+            std::array<wchar_t, 32768> path{};
+            DWORD size = static_cast<DWORD>(path.size());
+            if (candidate.valid() &&
+                QueryFullProcessImageNameW(candidate.get(), 0, path.data(), &size) &&
+                QDir::fromNativeSeparators(QString::fromWCharArray(path.data(), size))
+                        .compare(expected, Qt::CaseInsensitive) == 0) {
+                child = std::move(candidate);
+                break;
+            }
+        }
+        REQUIRE(child.valid());
+        REQUIRE(TerminateProcess(child.get(), 77));
+        REQUIRE(WaitForSingleObject(child.get(), 5000) == WAIT_OBJECT_0);
+        lock.lock();
+        REQUIRE(changed.wait_for(lock, std::chrono::seconds(5),
+                                 [&] { return faults > previous_faults; }));
+        const auto recovered = frames + minimum_frames;
+        REQUIRE_MSG(
+            changed.wait_for(lock, std::chrono::seconds(25), [&] { return frames >= recovered; }),
+            "Capture failed to recover after restart {}: {}", cycle, worker.status().error);
+        REQUIRE(correct_size);
+        const auto status = worker.status();
+        REQUIRE_MSG(status.error.empty(), "{}", status.error);
+        std::printf("Source recovery %d/3: %dx%d frames=%zu negotiated=%.3f\n", cycle + 1, width,
+                    height, frames, status.negotiated / 1000.0);
+    }
+}
+} // namespace
+
+LTEST_CASE(windows_source_supervisor_recovers_after_worker_termination) {
+    auto source = make_source("source.slideshow");
+    source.settings["files"] = std::string(MUNKICAST_IMAGE_FIXTURES) + "/two.png\n" +
+                               MUNKICAST_IMAGE_FIXTURES + "/red.jpg";
+    source.settings["intervalMs"] = std::int64_t{100};
+    check_worker_recovery(source, 64, 32, 2);
+}
+
+LTEST_CASE(windows_capture_rejects_malformed_modes_without_using_auto) {
+    for (const auto& [field, value] : {std::pair{"resolution", "garbage"},
+                                       {"resolution", "0x1080"},
+                                       {"frameRate", "garbage"},
+                                       {"frameRate", "nan"},
+                                       {"frameRate", "0"}}) {
+        auto source = make_source("source.v4l2");
+        source.settings[field] = std::string(value);
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool got_frame = false;
+        SourceWorker worker(source, [&](auto frame) {
+            std::lock_guard lock(mutex);
+            got_frame |= bool(frame);
+            changed.notify_all();
+        });
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, std::chrono::seconds(10),
+                                 [&] { return !worker.status().error.empty(); }));
+        CHECK(!got_frame);
+        CHECK_MSG(worker.status().error.starts_with("Invalid requested capture"), "{}",
+                  worker.status().error);
+    }
+}
+
 LTEST_CASE(windows_native_yuv_conversion_obeys_range_and_stride) {
     CaptureConversion conversion;
+    CHECK(conversion.image(QVideoFrame{}).isNull());
     for (auto range : {QVideoFrameFormat::ColorRange_Full, QVideoFrameFormat::ColorRange_Video}) {
         QVideoFrameFormat format(QSize(66, 34), QVideoFrameFormat::Format_NV12);
         format.setColorSpace(QVideoFrameFormat::ColorSpace_BT709);
@@ -434,6 +543,21 @@ int main(int argc, char** argv) {
             std::printf("AUDIO %s %s\nID %s\n", device.monitor ? "OUTPUT" : "INPUT",
                         device.name.c_str(), device.id.c_str());
         return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--capture-reconnect") {
+        ltest::registry().clear();
+        ltest::registry().push_back(
+            {"elgato_worker_recovery", [] {
+                 auto source = make_source("source.v4l2");
+                 for (const auto& camera : QMediaDevices::videoInputs())
+                     if (camera.description().contains("4K60", Qt::CaseInsensitive))
+                         source.settings["device"] = camera.id().toStdString();
+                 REQUIRE(source.settings.contains("device"));
+                 source.settings["resolution"] = std::string("1920x1080");
+                 source.settings["frameRate"] = std::string("60");
+                 check_worker_recovery(source, 1920, 1080);
+             }});
+        return ltest::run_all("windows_capture_reconnect");
     }
     if (argc == 2 && std::string_view(argv[1]) == "--capture-card") {
         for (const auto& camera : QMediaDevices::videoInputs()) {

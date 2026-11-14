@@ -41,6 +41,7 @@
 #include <QWebEngineView>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <lcapture/audio.hpp>
 #include <lcomp/preview.hpp>
@@ -379,11 +380,17 @@ class Content : public QObject {
                     this,
                     [this, generation, frame] {
                         if (generation == generation_) {
-                            if (++received_ == 1)
-                                received_clock_.start();
-                            camera_arrival_.restart();
-                            error_.clear();
-                            publish(capture_conversion_.image(frame));
+                            auto image = capture_conversion_.image(frame);
+                            if (image.isNull()) {
+                                error_ = "Capture device delivered an invalid or unsupported frame";
+                                publish({});
+                            } else {
+                                if (++received_ == 1)
+                                    received_clock_.start();
+                                camera_arrival_.restart();
+                                error_.clear();
+                                publish(image);
+                            }
                         }
                         camera_frame_pending_ = false;
                     },
@@ -428,6 +435,20 @@ class Content : public QObject {
             }
             throw std::runtime_error("Selected window is unavailable; choose it again");
         }
+        const auto resolution = QString::fromStdString(text("resolution", "Auto"));
+        const auto parts = resolution.split('x');
+        const bool explicit_size = resolution != QLatin1String("Auto");
+        bool width_ok = false, height_ok = false;
+        const QSize requested(parts.value(0).toInt(&width_ok), parts.value(1).toInt(&height_ok));
+        if (explicit_size && (parts.size() != 2 || !width_ok || !height_ok ||
+                              requested.width() <= 0 || requested.height() <= 0))
+            throw std::runtime_error("Invalid requested capture resolution");
+        const auto rate_text = QString::fromStdString(text("frameRate", "Auto"));
+        bool explicit_rate = false;
+        const double rate = rate_text.toDouble(&explicit_rate);
+        if (rate_text != QLatin1String("Auto") &&
+            (!explicit_rate || !std::isfinite(rate) || rate <= 0))
+            throw std::runtime_error("Invalid requested capture frame rate");
         const auto identity = QByteArray::fromStdString(text("device"));
         for (const auto& device : QMediaDevices::videoInputs()) {
             if (device.id() != identity)
@@ -437,16 +458,9 @@ class Content : public QObject {
                 !device.description().contains("DeckLink", Qt::CaseInsensitive))
                 throw std::runtime_error("Select a Blackmagic Windows capture driver");
             QCameraFormat selected;
-            const auto resolution = QString::fromStdString(text("resolution", "Auto"));
-            const auto parts = resolution.split('x');
-            const bool explicit_size = parts.size() == 2;
-            const auto rate_text = QString::fromStdString(text("frameRate", "Auto"));
-            bool explicit_rate = false;
-            const double rate = rate_text.toDouble(&explicit_rate);
             const auto format_name = text("videoFormat", "Auto");
             for (const auto& format : device.videoFormats()) {
-                if (explicit_size &&
-                    format.resolution() != QSize(parts[0].toInt(), parts[1].toInt()))
+                if (explicit_size && format.resolution() != requested)
                     continue;
                 if (explicit_rate &&
                     (rate < format.minFrameRate() - 0.01 || rate > format.maxFrameRate() + 0.01))
@@ -805,7 +819,14 @@ class Content : public QObject {
 #else
         } else if (source.type == "source.v4l2" || source.type == "source.blackmagic" ||
                    source.type == "source.window" || source.type == "source.game") {
-            configure_capture();
+            try {
+                configure_capture();
+            } catch (const std::exception& e) {
+                // Send the actual device/mode failure through CaptureState before supervision
+                // retries; exiting here would replace it with the generic "worker exited".
+                error_ = e.what();
+                publish({});
+            }
 #endif
         } else if (source.type == "source.browser") {
             const QUrl url(QString::fromStdString(text("url")));

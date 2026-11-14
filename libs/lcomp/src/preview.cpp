@@ -126,18 +126,6 @@ void append_u64(std::vector<std::byte>& out, std::uint64_t v) {
     return std::move(*fd);
 }
 
-[[nodiscard]] std::expected<void, std::string> write_memfd(const lipc::Resource& fd,
-                                                           std::span<const std::uint8_t> bytes) {
-    if (bytes.empty())
-        return {};
-    auto view = lipc::map_memory(fd, bytes.size(), true);
-    if (!view)
-        return std::unexpected(view.error());
-    std::memcpy(*view, bytes.data(), bytes.size());
-    lipc::unmap_memory(*view, bytes.size());
-    return {};
-}
-
 [[nodiscard]] const lipc::Resource* only_fd(const lipc::Message& message) {
     return message.fds.size() == 1 ? &message.fds.front() : nullptr;
 }
@@ -170,6 +158,7 @@ struct Assembly {
 
 struct Slot {
     lipc::Resource fd;
+    std::shared_ptr<void> view;
     std::int32_t width = 0;
     std::int32_t height = 0;
     bool immutable = false;
@@ -198,8 +187,8 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
                 break;
             }
         }
-        if (immutable || slot == nullptr || slot->immutable || slot->width != picture.width ||
-            slot->height != picture.height) {
+        if (immutable || slot == nullptr || slot->immutable || !slot->view ||
+            slot->width != picture.width || slot->height != picture.height) {
             const std::string name = "preview-" + id;
             auto created = lipc::make_shared_memory(name.c_str(), pixels.size());
             if (!created)
@@ -208,15 +197,25 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
                 slots.push_back({canvas, Slot{}});
                 slot = &slots.back().second;
             }
+            slot->view.reset();
             slot->fd = std::move(*created);
+            auto view = lipc::map_memory(slot->fd, pixels.size(), true);
+            if (!view)
+                return std::unexpected(view.error());
+            slot->view = std::shared_ptr<void>(*view, [size = pixels.size()](void* pointer) {
+                lipc::unmap_memory(pointer, size);
+            });
             slot->width = picture.width;
             slot->height = picture.height;
             slot->immutable = immutable;
             fresh = true;
         }
-        if (auto wrote = write_memfd(slot->fd, pixels); !wrote)
-            return std::unexpected(wrote.error());
+        // Mutable previews reuse their mapping as well as their allocation. Remapping every
+        // tick puts thousands of shared-page faults back on the output clock on Windows.
+        std::memcpy(slot->view.get(), pixels.data(), pixels.size());
         if (immutable) {
+            // No writable view may survive sealing an immutable worker frame.
+            slot->view.reset();
             if (auto sealed = lipc::seal_memory(slot->fd); !sealed)
                 return std::unexpected(sealed.error());
         }

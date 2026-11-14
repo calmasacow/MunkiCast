@@ -92,23 +92,34 @@ LTEST_CASE(a_supervised_native_renderer_returns_real_scene_pixels) {
     std::get<ldoc::SourceData>(node.data).source = colour.id;
     project.sources.push_back(colour);
     project.scenes.front().roots.push_back(node);
-    REQUIRE(link.send_project(project));
-    bool saw_red = false, ack = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!ack && std::chrono::steady_clock::now() < deadline) {
-        auto event = link.receive(100);
-        REQUIRE(event);
-        if (!*event)
-            continue;
-        REQUIRE((**event).kind != lcomp::PreviewEvent::Kind::PeerGone);
-        if ((**event).kind == lcomp::PreviewEvent::Kind::Frame) {
-            const auto pixels = (**event).frame.bytes();
-            saw_red = pixels.size() == 32 * 32 * 4 && pixels[0] == 255 && pixels[1] == 0;
+    for (int channel = 0; channel < 3; ++channel) {
+        // Change pixels in the same mutable slot, then resize it; both mappings must stay valid.
+        const int edge = channel == 2 ? 64 : 32;
+        project.canvases.front().width = project.canvases.front().height = edge;
+        project.sources.front().settings["width"] = std::int64_t{edge};
+        project.sources.front().settings["height"] = std::int64_t{edge};
+        project.sources.front().settings["color"] = ldoc::Rgba::from_srgb8(
+            channel == 0 ? 255 : 0, channel == 1 ? 255 : 0, channel == 2 ? 255 : 0);
+        REQUIRE(link.send_project(project));
+        bool saw_pixels = false, ack = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!ack && std::chrono::steady_clock::now() < deadline) {
+            auto event = link.receive(100);
+            REQUIRE(event);
+            if (!*event)
+                continue;
+            REQUIRE((**event).kind != lcomp::PreviewEvent::Kind::PeerGone);
+            if ((**event).kind == lcomp::PreviewEvent::Kind::Frame) {
+                const auto pixels = (**event).frame.bytes();
+                REQUIRE(pixels.size() == static_cast<std::size_t>(edge * edge * 4));
+                saw_pixels = pixels[channel] == 255 && pixels[(channel + 1) % 3] == 0 &&
+                             pixels[(channel + 2) % 3] == 0;
+            }
+            ack = (**event).kind == lcomp::PreviewEvent::Kind::Ack;
         }
-        ack = (**event).kind == lcomp::PreviewEvent::Kind::Ack;
+        CHECK(saw_pixels);
+        CHECK(ack);
     }
-    CHECK(saw_red);
-    CHECK(ack);
     link.quit();
     CHECK(child->wait(2000));
     link.close();

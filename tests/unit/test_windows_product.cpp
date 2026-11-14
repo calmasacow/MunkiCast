@@ -592,7 +592,7 @@ static void elgato_product_capture() {
     pair->first.set_peer_process(child->id);
     lcomp::PreviewLink link{std::move(pair->first)};
     REQUIRE(link.take_hello(5000));
-    REQUIRE(link.send_project(project));
+    REQUIRE(link.send_project(project, 960));
     bool frame = false, signal = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (std::chrono::steady_clock::now() < deadline && (!frame || !signal)) {
@@ -609,7 +609,7 @@ static void elgato_product_capture() {
                 signal |= level.available && (level.left > 0.00001f || level.right > 0.00001f);
         if ((**event).kind == lcomp::PreviewEvent::Kind::Ack) {
             ::Sleep(20);
-            REQUIRE(link.refresh());
+            REQUIRE(link.refresh(960));
         }
     }
     REQUIRE_MSG(frame && signal, "Elgato renderer video={} audio={}", frame, signal);
@@ -629,10 +629,41 @@ static void elgato_product_capture() {
     REQUIRE_MSG(started.running, "{}", started.error);
     std::printf("Elgato 1920x1080@60: recording for %u seconds\n", capture_seconds);
     std::fflush(stdout);
-    ::Sleep(capture_seconds * 1000);
+    // Keep preview/status traffic active as in the real workspace, alongside full-rate output.
+    REQUIRE(link.refresh(960));
+    std::size_t previews = 0;
+    const auto record_until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(capture_seconds);
+    auto preview_after = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() < record_until) {
+        const auto event = link.receive(100);
+        REQUIRE(event);
+        if (!*event)
+            continue;
+        const auto& value = **event;
+        REQUIRE(value.kind != lcomp::PreviewEvent::Kind::Fault);
+        REQUIRE(value.kind != lcomp::PreviewEvent::Kind::PeerGone);
+        if (value.kind == lcomp::PreviewEvent::Kind::Frame) {
+            REQUIRE(value.frame.status == lcomp::PictureStatus::Complete);
+            ++previews;
+        }
+        if (value.kind == lcomp::PreviewEvent::Kind::Record)
+            REQUIRE_MSG(value.record.error.empty(), "{}", value.record.error);
+        if (value.kind == lcomp::PreviewEvent::Kind::Ack) {
+            preview_after = std::max(preview_after + std::chrono::milliseconds(33),
+                                     std::chrono::steady_clock::now());
+            std::this_thread::sleep_until(preview_after);
+            if (std::chrono::steady_clock::now() < record_until)
+                REQUIRE(link.refresh(960));
+        }
+    }
+    REQUIRE(previews >= capture_seconds * 20);
+    std::printf("Elgato live previews=%zu\n", previews);
     request.start = false;
     REQUIRE(link.send_record(request));
-    const auto stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
+    auto stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
+    while (!stopped.control_reply)
+        stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
     REQUIRE_MSG(!stopped.running && stopped.error.empty(), "{}", stopped.error);
     std::printf("Elgato output frames=%llu missed=%llu encode_lag=%llu\n",
                 static_cast<unsigned long long>(stopped.frames),
