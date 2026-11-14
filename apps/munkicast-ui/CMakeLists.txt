@@ -62,6 +62,7 @@ qt_add_executable(munkicast-ui
 if(APPLE)
     set_target_properties(munkicast-ui PROPERTIES
         MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/cmake/MunkiCastMacOS.plist.in"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.munkicast.Studio"
         MACOSX_BUNDLE_BUNDLE_NAME "MunkiCast"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"

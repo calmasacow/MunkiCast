@@ -46,6 +46,8 @@ if(APPLE)
         MUNKICAST_RENDER="$<TARGET_FILE:munkicast-render>"
         MUNKICAST_IMAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/images")
     add_dependencies(test_macos_media munkicast-render)
+    target_link_options(test_macos_media PRIVATE
+        "LINKER:-sectcreate,__TEXT,__info_plist,${PROJECT_SOURCE_DIR}/cmake/CaptureMacOS.plist")
     set_tests_properties(test_macos_media PROPERTIES ENVIRONMENT
         "QT_QPA_PLATFORM=offscreen;QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
     munkicast_unit_test(test_composite munkicast::lcomp)

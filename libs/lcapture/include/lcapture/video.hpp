@@ -49,6 +49,9 @@ class VideoCapture {
     void start(Callback callback);
     void stop();
     [[nodiscard]] double negotiated_fps() const;
+#ifdef __APPLE__
+    [[nodiscard]] std::string last_error() const;
+#endif
     /// Poll incoming timing at most once per second for automatic modes. Explicit modes stay fixed.
     [[nodiscard]] bool signal_changed();
   private:

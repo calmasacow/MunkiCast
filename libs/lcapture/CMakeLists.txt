@@ -13,13 +13,15 @@
 # goes.
 
 if(APPLE)
-    add_library(lcapture STATIC src/screen_macos.mm src/unsupported_macos.cpp)
+    add_library(lcapture STATIC src/screen_macos.mm src/device_macos.mm src/unsupported_macos.cpp)
     add_library(munkicast::lcapture ALIAS lcapture)
     target_include_directories(lcapture PUBLIC include)
     target_link_libraries(lcapture PUBLIC munkicast::flags munkicast::lcore
         PRIVATE "-framework ScreenCaptureKit" "-framework CoreGraphics"
-                "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation")
-    set_source_files_properties(src/screen_macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+                "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation"
+                "-framework AVFoundation" "-framework AudioToolbox")
+    set_source_files_properties(src/screen_macos.mm src/device_macos.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     return()
 endif()
 

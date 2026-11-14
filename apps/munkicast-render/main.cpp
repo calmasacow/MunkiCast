@@ -410,6 +410,9 @@ class Renderer {
         for (const auto& [id, session] : videos_) {
             std::lock_guard lock(session->mu);
             auto error = session->error;
+#ifdef __APPLE__
+            if (session->capture) error = session->capture->last_error();
+#endif
             if (session->capture && (!session->last ||
                 now - session->arrival > std::chrono::seconds(1)))
                 error = "No capture frames arriving";

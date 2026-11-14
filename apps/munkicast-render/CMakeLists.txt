@@ -25,6 +25,8 @@ target_link_libraries(munkicast-render PRIVATE
 )
 
 if(APPLE)
+    target_link_options(munkicast-render PRIVATE
+        "LINKER:-sectcreate,__TEXT,__info_plist,${PROJECT_SOURCE_DIR}/cmake/CaptureMacOS.plist")
     return()
 endif()
 

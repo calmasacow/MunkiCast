@@ -3,6 +3,10 @@
 #include "ltest.hpp"
 #include <lcomp/preview.hpp>
 #include <lcapture/screen.hpp>
+#include <lcapture/video.hpp>
+#include <lcapture/audio.hpp>
+#include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <mutex>
 #include <cstdlib>
@@ -207,6 +211,114 @@ LTEST_CASE(screen_capture_delivers_native_pixels_when_acceptance_is_requested) {
     }
     capture->stop();
     REQUIRE_MSG(received, "{}", capture->last_error());
+}
+
+LTEST_CASE(native_devices_reject_missing_inputs_without_falling_back) {
+    std::string error;
+    CHECK(!munkicast::capture::VideoCapture::open("munkicast-missing-device", "1920x1080", "60",
+        "Default", error));
+    CHECK(!error.empty());
+    CHECK(munkicast::capture::video_audio_device("munkicast-missing-device", error).empty());
+    CHECK(!error.empty());
+    CHECK(!munkicast::capture::AudioCapture::open("munkicast-missing-device", false,
+        [](auto) {}, error, true));
+    CHECK(!error.empty());
+    CHECK(munkicast::capture::list_video_formats("munkicast-missing-device").empty());
+    const auto devices = munkicast::capture::list_video_devices();
+    if (!devices.empty()) {
+        const auto& id = devices.front().path;
+        CHECK(!munkicast::capture::VideoCapture::open(id, "1920x1080junk", "60", "Default", error));
+        CHECK(error == "Invalid capture resolution.");
+        CHECK(!munkicast::capture::VideoCapture::open(id, "Leave unchanged", "nan", "Default", error));
+        CHECK(error == "Invalid capture frame rate.");
+        CHECK(!munkicast::capture::VideoCapture::open(id, "Match incoming signal", "60", "Default", error));
+        CHECK(error.find("does not report HDMI input timing") != std::string::npos);
+    }
+}
+
+LTEST_CASE(native_capture_card_delivers_video_audio_and_renderer_preview_when_requested) {
+    using namespace munkicast::capture;
+    const auto* requested = std::getenv("MUNKICAST_TEST_VIDEO_DEVICE");
+    if (!requested) return;
+    const auto devices = list_video_devices();
+    const auto selected = std::ranges::find_if(devices, [&](const auto& device) {
+        return device.path == requested || device.name == requested;
+    });
+    REQUIRE_MSG(selected != devices.end(), "Capture device {} was not found", requested);
+    std::string error;
+    const auto audio_id = video_audio_device(selected->path, error);
+    REQUIRE_MSG(!audio_id.empty(), "{}", error);
+    std::fprintf(stderr, "       video=%s audio=%s\n", selected->path.c_str(), audio_id.c_str());
+    REQUIRE(!list_video_formats(selected->path).empty());
+    auto video = VideoCapture::open(selected->path, "1920x1080", "60", "Default", error);
+    const auto video_error = error;
+    std::mutex mutex;
+    std::condition_variable ready;
+    int frames = 0;
+    std::size_t audio_samples = 0;
+    double peak = 0;
+    bool valid = true;
+    std::chrono::steady_clock::time_point first_frame{}, last_frame{};
+    std::shared_ptr<const VideoFrame> retained;
+    std::vector<std::uint8_t> retained_pixels;
+    // Request both privacy permissions even when the first is still pending.
+    auto audio = AudioCapture::open(audio_id, false, [&](auto samples) {
+        std::lock_guard lock(mutex);
+        audio_samples += samples.size();
+        for (const auto sample : samples) {
+            valid = valid && std::isfinite(sample);
+            peak = std::max(peak, static_cast<double>(std::abs(sample)));
+        }
+        ready.notify_one();
+    }, error, true);
+    REQUIRE_MSG(video != nullptr, "{}", video_error);
+    REQUIRE_MSG(audio != nullptr, "{}", error);
+    CHECK_NEAR(video->negotiated_fps(), 60, .01);
+    video->start([&](auto frame) {
+        std::lock_guard lock(mutex);
+        last_frame = std::chrono::steady_clock::now();
+        if (frames == 0) first_frame = last_frame;
+        valid = valid && frame->width == 1920 && frame->height == 1080 &&
+            frame->pixels.size() == 1920 * 1080 * 4 && frame->captured_at !=
+                std::chrono::steady_clock::time_point{};
+        if (!retained) { retained = frame; retained_pixels = frame->pixels; }
+        ++frames;
+        ready.notify_one();
+    });
+    {
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, std::chrono::seconds(10), [&] {
+            return frames >= 60 && audio_samples >= 48000 * 2;
+        });
+    }
+    video->stop();
+    audio.reset();
+    REQUIRE_MSG(frames >= 60, "received {} frames: {}", frames, video->last_error());
+    const auto received_fps = (frames - 1) / std::chrono::duration<double>(last_frame - first_frame).count();
+    CHECK_MSG(received_fps >= 45, "60 fps mode delivered only {:.2f} fps", received_fps);
+    REQUIRE_MSG(audio_samples >= 48000 * 2, "received {} audio samples", audio_samples);
+    CHECK(valid);
+    CHECK(retained && retained->pixels == retained_pixels);
+    std::fprintf(stderr, "       %d frames, %zu audio samples, peak=%.4f\n", frames, audio_samples, peak);
+    video.reset();
+    auto project = red_project();
+    project.canvases[0].width = 256; project.canvases[0].height = 144;
+    project.sources[0].type = "source.v4l2";
+    project.sources[0].settings = {{"device", selected->path}, {"audioDevice", audio_id},
+        {"resolution", std::string{"1920x1080"}}, {"frameRate", std::string{"60"}},
+        {"colourRange", std::string{"Default"}}};
+    auto& node = project.scenes[0].roots[0];
+    node.layout.size = {256, 144};
+    std::get<ldoc::SourceData>(node.data).audio.bus = project.buses[0].id;
+    Renderer renderer;
+    bool complete = false;
+    for (int i = 0; i < 100 && !complete; ++i) {
+        const auto frame = renderer.commit(project);
+        complete = frame.status == lcomp::PictureStatus::Complete && frame.width == 256 &&
+            frame.height == 144 && !frame.pixels.empty();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    CHECK(complete);
 }
 
 LTEST_MAIN("macos_media")

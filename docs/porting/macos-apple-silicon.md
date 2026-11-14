@@ -20,6 +20,10 @@ Implemented paths:
   Worker frames are copied on receipt because Darwin cannot seal their contents against writes.
 - Native open/save/folder dialogs and CoreGraphics display enumeration.
 - ScreenCaptureKit display capture with a visible permission error in Broadcast Stats.
+- AVFoundation camera/UVC capture, including Elgato HDMI capture cards, and stereo float audio
+  input at 48 kHz. Stable device IDs persist in projects; automatic capture-card audio matching
+  uses linked devices or an unambiguous identical device name, never the system microphone.
+  Capture runs on serial queues with bounded frame leases and the existing audio/video buffer.
 - Colours, images, text, browser pictures and FFmpeg file/playlist video and audio. Qt's macOS
   media backend lacks audio buffer output; native media uses FFmpeg and a shared playback clock.
 - Software H.264 recording, replay and existing network controls. Encoders remain probed at
@@ -27,7 +31,7 @@ Implemented paths:
 - A relocatable app/DMG packaging target that includes the workers, Qt, media dependencies,
   FFmpeg and FFprobe. Signing is local ad hoc signing, not Developer ID/notarization.
 
-Window/game capture, camera and hardware capture, device audio capture/monitoring, browser audio,
+Window/game capture, Blackmagic SDK capture, device audio monitoring, system/browser audio,
 VST selection and projectors remain unavailable in this macOS build. Existing projects retain
 those sources/settings and report unsupported paths. A native GPU compositor, hardware media
 acceptance and release signing remain later gates; the Qt UI's Metal backend does not imply
@@ -102,6 +106,40 @@ The real capture attempt was denied by macOS. Enable screen recording for the ap
 host under **System Settings > Privacy & Security > Screen & System Audio Recording**, restart
 it, then repeat acceptance. The error names that action instead of claiming a working capture.
 Permission changes require the user; the agent did not alter OS privacy settings.
+
+## HDMI capture cards and cameras
+
+Add **Video Capture**, select **Elgato 4K X**, then select a mode supported by the device, such as
+1920x1080 at 60 fps. New macOS sources keep the current device mode. AVFoundation does not
+expose HDMI input timing, so automatic signal matching is unavailable; unsupported explicit
+modes fail rather than silently selecting another. Colour conversion uses device metadata.
+**Default (matching capture device)** captures the card's audio. **None** disables it; Audio
+Input can also select a device explicitly. Local audio monitoring remains unavailable.
+
+Camera and Microphone permission descriptions are included in the app and capture executable.
+Allow both under **System Settings > Privacy & Security**, then restart MunkiCast if its initial
+capture attempt was denied. Disconnection, startup and capture errors appear in Broadcast Stats.
+Ad hoc signed development builds can require fresh privacy approval after rebuilding; macOS
+checks the app's code signature against the one approved earlier.
+
+Hardware acceptance is opt-in:
+
+```sh
+MUNKICAST_TEST_VIDEO_DEVICE='Elgato 4K X' QT_QPA_PLATFORM=offscreen \
+  MUNKICAST_RENDER_BACKEND=cpu build/macos/tests/unit/test_macos_media
+```
+
+This checks 1080p60 video, retained-frame integrity, stereo audio samples and renderer preview.
+The attached 4K X delivers a visible, changing picture and active audio meters in the packaged
+app after privacy approval and restart. The user confirmed the picture fills its bounds with
+resolution and frame rate set to **Leave unchanged**. Explicit-mode startup exposed the card's
+exact nominal rate (120.00048 fps), plus AVFoundation resetting the mode during startup. The
+backend uses the advertised frame-duration rational and keeps configuration locked until the
+session starts. The configuration-lock fix builds, passes media checks and is packaged
+separately in `build/macos/package-next/MunkiCast.app` and `build/macos/MunkiCast-arm64-next.dmg`;
+explicit-mode hardware acceptance remains pending. The working Auto session was left running
+while recording. The standalone acceptance executable also needs its own privacy approval.
+A silent audio input is valid; the check reports its peak level.
 
 Linux tests require a Linux host or a working daemon and remain unrun here. Hardware power-loss
 storage durability, native device paths and Developer ID/notarization remain unvalidated.

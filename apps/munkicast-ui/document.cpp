@@ -2086,7 +2086,12 @@ constexpr FieldSpec kWindow[] = {
 };
 
 constexpr FieldSpec kCamera[] = {
+#ifdef __APPLE__
+    {"", "Capture video from a camera or HDMI capture device. Allow Camera and Microphone "
+         "access in macOS Privacy & Security, then restart MunkiCast if access was denied.", "note"},
+#else
     {"", "V4L2 video capture. Video reconnect after unplugging is not available yet.", "note"},
+#endif
     {"deactivateWhenHidden", "Deactivate when not showing", "bool", "", false},
     {"device", "Video device", "choice", ""},
     {"audioDevice", "Audio input", "choice", "default"},
@@ -2354,8 +2359,13 @@ ldoc::ParamMap default_settings(std::string_view type) {
         else
             out.emplace(f.key, std::string{f.text});
     }
-    if (type == "source.v4l2" && !videos_now().empty())
-        out["device"] = videos_now().front().path;
+    if (type == "source.v4l2") {
+        if (!videos_now().empty()) out["device"] = videos_now().front().path;
+#ifdef __APPLE__
+        out["resolution"] = std::string{"Leave unchanged"};
+        out["frameRate"] = std::string{"Leave unchanged"};
+#endif
+    }
     return out;
 }
 
@@ -2407,8 +2417,8 @@ QVariantList Document::sourceTypes() const {
     for (const Entry& e : kTypes) {
 #ifdef __APPLE__
         const std::string_view type{e.id};
-        if (type == "source.window" || type == "source.game" || type == "source.v4l2" ||
-            type == "source.blackmagic" || type == "source.audio-input" ||
+        if (type == "source.window" || type == "source.game" ||
+            type == "source.blackmagic" ||
             type == "source.audio-output")
             continue;
 #endif
@@ -2679,6 +2689,20 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
         }
         const QString choices = QString::fromLatin1(f.choices);
         QStringList options = choices.isEmpty() ? QStringList{} : choices.split(QLatin1Char('|'));
+#ifdef __APPLE__
+        if (type == QLatin1String("source.v4l2")) {
+            const std::string_view key{f.key};
+            if (key == "resolution" || key == "frameRate") {
+                options.removeAll(QStringLiteral("Match incoming signal"));
+                m["value"] = QStringLiteral("Leave unchanged");
+            }
+            if (key == "colourRange") options = {QStringLiteral("Default")};
+            if (is_note(f) && std::string_view{f.label}.starts_with("Match incoming signal"))
+                m["label"] = QStringLiteral("macOS does not report HDMI input timing. Select a supported "
+                    "resolution and frame rate, or keep the current device mode. Colour conversion "
+                    "uses the device's range metadata.");
+        }
+#endif
         if (type == QLatin1String("source.v4l2") &&
             (std::string_view{f.key} == "resolution" || std::string_view{f.key} == "frameRate"))
             m["choiceLabels"] = QVariantMap{{"Leave unchanged", QStringLiteral("Use current device mode")}};
@@ -2711,7 +2735,13 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
         }
         if (std::string_view{f.key} == "device" && type == QLatin1String("source.v4l2")) {
             options.clear();
-            for (const auto& device : videos_now()) options.append(QString::fromStdString(device.path));
+            QVariantMap labels;
+            for (const auto& device : videos_now()) {
+                const auto id = QString::fromStdString(device.path);
+                options.append(id);
+                labels[id] = QString::fromStdString(device.name);
+            }
+            m["choiceLabels"] = labels;
             m["value"] = options.isEmpty() ? QString{} : options.front();
         }
         if (std::string_view{f.key} == "window") {

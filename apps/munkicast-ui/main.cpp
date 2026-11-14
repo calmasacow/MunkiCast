@@ -3494,11 +3494,16 @@ int main(int argc, char** argv) {
         {
             document.addSource(QStringLiteral("Capture settings check"), QStringLiteral("source.v4l2"));
             const auto camera = document.recentSources(1).front().toMap().value("id").toString();
+#ifdef __APPLE__
+            const auto captureModeDefault = "Leave unchanged";
+#else
+            const auto captureModeDefault = "Match incoming signal";
+#endif
             report(document.sourceDetails(camera).value("settings").toMap().value("resolution") ==
-                       "Match incoming signal" &&
+                       captureModeDefault &&
                    document.sourceDetails(camera).value("settings").toMap().value("frameRate") ==
-                       "Match incoming signal",
-                   "new video sources default to matching incoming resolution and frame rate");
+                       captureModeDefault,
+                   "new video sources use the platform's supported capture defaults");
             const auto defaults = document.sourceDetails(camera).value("settings").toMap();
             report(defaults.value("videoFormat") == "Auto" && defaults.value("buffering").toBool() &&
                        !defaults.value("autoReset").toBool() && defaults.value("timeoutFrames").toInt() == 5,
