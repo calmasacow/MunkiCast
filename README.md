@@ -168,9 +168,15 @@ cmake --build --preset linux
 ctest --preset linux
 ```
 
-Presets use Unix Makefiles: `linux`, `linux-debug`, `linux-ci` (warnings are errors),
+Linux presets use Unix Makefiles: `linux`, `linux-debug`, `linux-ci` (warnings are errors),
 `linux-asan`, `linux-tsan`. `linux-system-ffmpeg` builds separately against system FFmpeg
 for rollback; `linux-ffmpeg-9.1` remains a compatibility alias.
+
+Apple Silicon builds use the Ninja-based `macos` preset; `macos-core` builds only portable
+libraries and their tests. The macOS app uses native Qt windows, CPU composition, FFmpeg media
+and recording, and ScreenCaptureKit display capture. See the
+[macOS port notes](docs/porting/macos-apple-silicon.md) for dependencies, packaging, permission
+requirements and features that remain unavailable.
 
 ## Running it
 

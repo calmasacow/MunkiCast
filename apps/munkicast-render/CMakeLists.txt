@@ -10,7 +10,7 @@
 add_executable(munkicast-render
     main.cpp
     source_worker.cpp
-    projectors.cpp
+    $<$<NOT:$<BOOL:${APPLE}>>:projectors.cpp>
 )
 add_dependencies(munkicast-render munkicast-source)
 target_compile_definitions(munkicast-render PRIVATE MUNKICAST_SOURCE_EXE="$<TARGET_FILE:munkicast-source>")
@@ -20,9 +20,13 @@ target_link_libraries(munkicast-render PRIVATE
     munkicast::lencode
     munkicast::lcomp
     munkicast::lcapture
-    munkicast::lrhi
+    $<$<NOT:$<BOOL:${APPLE}>>:munkicast::lrhi>
     munkicast::lcore
 )
+
+if(APPLE)
+    return()
+endif()
 
 # linux-dmabuf glue is already linked through lcapture. Share its generated header,
 # rather than compiling a second definition of the protocol's interface symbols.

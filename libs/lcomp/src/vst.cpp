@@ -9,8 +9,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <fcntl.h>
 #include <lcomp/filters.hpp>
 #include <lcomp/vst.hpp>
+#include <lcomp/preview.hpp>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -74,7 +76,11 @@ struct VstWorker::Impl {
                     return false;
                 if (!ready)
                     continue;
-                const auto n = send ? ::send(fd, cursor, bytes, MSG_NOSIGNAL | MSG_DONTWAIT)
+                const auto n = send ? ::send(fd, cursor, bytes, MSG_DONTWAIT
+#ifndef __APPLE__
+                                        | MSG_NOSIGNAL
+#endif
+                                    )
                                     : ::recv(fd, cursor, bytes, MSG_DONTWAIT);
                 if (n < 0 && (errno == EINTR || errno == EAGAIN))
                     continue;
@@ -85,10 +91,26 @@ struct VstWorker::Impl {
             }
             return bytes == 0;
         };
-        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) {
+        if (::socketpair(AF_UNIX, SOCK_STREAM
+#ifndef __APPLE__
+                         | SOCK_CLOEXEC
+#endif
+                         , 0, sockets) != 0) {
             fail("Cannot create VST worker channel");
             return;
         }
+#ifdef __APPLE__
+        const int yes = 1;
+        for (const int socket : sockets) {
+            if (::fcntl(socket, F_SETFD, FD_CLOEXEC) != 0 ||
+                ::setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) != 0) {
+                ::close(sockets[0]);
+                ::close(sockets[1]);
+                fail("Cannot configure VST worker channel");
+                return;
+            }
+        }
+#endif
         const auto path = filter_text(effect, "path"),
                    program = std::to_string(static_cast<int>(filter_number(effect, "program")));
         posix_spawn_file_actions_t actions;
@@ -97,11 +119,12 @@ struct VstWorker::Impl {
         ::posix_spawn_file_actions_adddup2(&actions, sockets[1], 3);
         if (sockets[1] != 3)
             ::posix_spawn_file_actions_addclose(&actions, sockets[1]);
-        std::array<char*, 4> argv{const_cast<char*>(MUNKICAST_VST_EXE),
+        const auto executable = worker_executable(MUNKICAST_VST_EXE).string();
+        std::array<char*, 4> argv{const_cast<char*>(executable.c_str()),
                                   const_cast<char*>(path.c_str()),
                                   const_cast<char*>(program.c_str()), nullptr};
         const int status =
-            ::posix_spawn(&child, MUNKICAST_VST_EXE, &actions, nullptr, argv.data(), environ);
+            ::posix_spawn(&child, executable.c_str(), &actions, nullptr, argv.data(), environ);
         ::posix_spawn_file_actions_destroy(&actions);
         ::close(sockets[1]);
         fd = sockets[0];

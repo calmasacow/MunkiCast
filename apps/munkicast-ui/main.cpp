@@ -106,7 +106,11 @@ void insist_on_wayland(bool check_mode) {
         if (v.find(';') == std::string_view::npos && v != "xcb")
             return;
     }
+#ifdef __APPLE__
+    qputenv("QT_QPA_PLATFORM", "cocoa");
+#else
     qputenv("QT_QPA_PLATFORM", "wayland");
+#endif
 }
 
 int fail(const char* msg) {
@@ -130,14 +134,24 @@ int main(int argc, char** argv) {
     insist_on_wayland(check);
     // The renderer composites in Vulkan; Qt's Linux default is OpenGL, which the project avoids.
     if (!check)
+#ifdef __APPLE__
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Metal);
+#else
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+#endif
 
     // Chromium GPU interop with the Vulkan scene graph triggers NVIDIA Xid 31 faults.
     // Match browser-source workers: software Chromium, with the studio renderer unchanged.
     qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
             qgetenv("QTWEBENGINE_CHROMIUM_FLAGS") + " --disable-gpu");
+#ifdef __APPLE__
+    qputenv("QT_QUICK_CONTROLS_STYLE", "Basic");
+#endif
     QtWebEngineQuick::initialize();
     QApplication app(argc, argv);
+#ifdef __APPLE__
+    qputenv("PATH", QCoreApplication::applicationDirPath().toUtf8() + ":" + qgetenv("PATH"));
+#endif
     QGuiApplication::setApplicationName(QStringLiteral("munkicast"));
     QGuiApplication::setOrganizationName(QStringLiteral("MunkiCast"));
     QGuiApplication::setApplicationVersion(QStringLiteral("0.0.1"));
@@ -748,7 +762,7 @@ int main(int argc, char** argv) {
                 const bool opened = QMetaObject::invokeMethod(overlay, "openMenu",
                     Q_ARG(QVariant, -1000), Q_ARG(QVariant, -1000));
                 pump(20);
-                bool program = false, staged = false, modes = false;
+                bool program = false, staged = false, modes = false, unavailable = false;
                 for (auto* menu : collect(window->contentItem(), "canvasMenu")) {
                     if (!menu->isVisible()) continue;
                     auto data = menu->property("items");
@@ -756,6 +770,9 @@ int main(int argc, char** argv) {
                         data = data.value<QJSValue>().toVariant();
                     for (const auto& item : data.toList()) {
                         const auto row = item.toMap();
+                        unavailable = unavailable ||
+                            (row.value("text") == "Projectors unavailable on macOS" &&
+                             !row.value("enabled").toBool());
                         if (row.value("text") == "Program Projector") {
                             program = true;
                             const auto children = row.value("children").toList();
@@ -767,7 +784,14 @@ int main(int argc, char** argv) {
                     }
                     QMetaObject::invokeMethod(menu, "close");
                 }
-                report(opened && program && modes && staged == studio,
+#ifdef Q_OS_MACOS
+                constexpr bool projectorsSupported = false;
+#else
+                constexpr bool projectorsSupported = true;
+#endif
+                report(opened && (projectorsSupported ? program && modes && staged == studio
+                                                     : unavailable && !program && !staged),
+                       !projectorsSupported ? "native menus explain that projectors are unavailable" :
                        studio ? "blank Studio monitors offer Program/Preview windowed/fullscreen projectors"
                               : "blank Program offers a projector with Studio Mode off, without Preview");
             };
@@ -1060,7 +1084,7 @@ int main(int argc, char** argv) {
                    "Native mode can be restored");
             report(websocket->apply(false, port, QStringLiteral("local-replay-check-password")) &&
                        !websocket->running(), "Apply disables the WebSocket listener immediately");
-            report(portReservation.listen(QHostAddress::LocalHost, port),
+            report(portReservation.listen(QHostAddress::AnyIPv4, port),
                    "Disabling WebSocket releases its port");
             report(!websocket->apply(true, port, QStringLiteral("local-replay-check-password")) &&
                        !websocket->running() && !websocket->error().isEmpty(),
@@ -2594,8 +2618,9 @@ int main(int argc, char** argv) {
                         pump(17);
                         continuous = sampleRed() && continuous;
                     }
-                    report(metering && preview.generation() > firstGeneration,
-                           "a real media clip drives Encode frames and active audio meters");
+                    report(metering, "a real media clip drives active audio meters");
+                    report(preview.generation() > firstGeneration,
+                           "a real media clip drives Encode frames");
                     report(continuous, "the Encode thumbnail stays painted throughout live meter updates");
                     if (parser.isSet(shot_opt))
                         grab().save(parser.value(shot_opt) + QStringLiteral("/encode-live.png"));
@@ -3186,8 +3211,14 @@ int main(int argc, char** argv) {
                 const auto previews = collect(dialog, QStringLiteral("filterSourcePreview"));
                 report(previews.size() == 1 && !previews.front()->isVisible(),
                        "audio filter editor does not show video preview");
-                report(document.filterTypes(audioOwner).size() == 10,
-                       "audio source offers all ten audio filters only");
+                const auto audioFilterCount =
+#ifdef __APPLE__
+                    9;
+#else
+                    10;
+#endif
+                report(document.filterTypes(audioOwner).size() == audioFilterCount,
+                       "audio source offers the supported audio filters only");
                 dialog->setVisible(false);
                 document.removeSourceAndUses(audioOwner);
                 document.addNewSourceToScene(QStringLiteral("Combined filter check"),
@@ -3208,7 +3239,7 @@ int main(int argc, char** argv) {
                         if (available.metaType() == QMetaType::fromType<QJSValue>())
                             available = available.value<QJSValue>().toVariant();
                         const auto names = available.toStringList();
-                        report(names.size() == (audio ? 10 : 14) &&
+                        report(names.size() == (audio ? audioFilterCount : 14) &&
                                    names.contains(audio ? "filter.gain" : "filter.crop") &&
                                    !names.contains(audio ? "filter.crop" : "filter.gain"),
                                "each pane offers only its own filter domain");
@@ -6818,7 +6849,7 @@ int main(int argc, char** argv) {
                             const auto live_buttons =
                                 collect(window->contentItem(), "goLiveButton");
                             const int listener_socket =
-                                ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                                ::socket(AF_INET, SOCK_STREAM, 0);
                             sockaddr_in local{};
                             local.sin_family = AF_INET;
                             local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -8616,11 +8647,12 @@ int main(int argc, char** argv) {
             //    pixels for the show it is in. A 64x48 fixture against a 32x24 canvas, so the
             //    check costs one tiny transcode rather than a 4K one.
             {
-                const auto clip = (std::filesystem::path(__FILE__).parent_path() /
-                                   "../../tests/unit/fixtures/images/oversize.mp4")
-                                      .lexically_normal();
-                const auto clipPath = QString::fromStdString(clip.string());
-                report(QFileInfo::exists(clipPath), "the oversized clip fixture is present");
+                const auto clipPath = assetDir.filePath(QStringLiteral("oversize.mp4"));
+                QProcess fixture;
+                fixture.start(QStringLiteral("ffmpeg"), {"-v", "error", "-f", "lavfi", "-i",
+                    "color=red:size=64x48:rate=30", "-t", "0.2", "-c:v", "libx264", "-y", clipPath});
+                const bool made = fixture.waitForFinished(10000) && fixture.exitCode() == 0;
+                report(made && QFileInfo::exists(clipPath), "the oversized clip fixture is generated");
                 document.setCanvasSize(document.canvasIds().front(), 32, 24);
                 document.addNewSourceToScene(QStringLiteral("Oversized clip"),
                                              QStringLiteral("source.media"));

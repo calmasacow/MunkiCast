@@ -2405,6 +2405,13 @@ QVariantList Document::sourceTypes() const {
     };
     QVariantList out;
     for (const Entry& e : kTypes) {
+#ifdef __APPLE__
+        const std::string_view type{e.id};
+        if (type == "source.window" || type == "source.game" || type == "source.v4l2" ||
+            type == "source.blackmagic" || type == "source.audio-input" ||
+            type == "source.audio-output")
+            continue;
+#endif
         QVariantMap m;
         m["id"] = QString::fromLatin1(e.id);
         m["title"] = QString::fromLatin1(e.title);

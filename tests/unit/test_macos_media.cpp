@@ -1,0 +1,212 @@
+// SPDX-FileCopyrightText: MunkiCast contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "ltest.hpp"
+#include <lcomp/preview.hpp>
+#include <lcapture/screen.hpp>
+#include <condition_variable>
+#include <mutex>
+#include <cstdlib>
+#include <ldoc/project_io.hpp>
+#include <chrono>
+#include <csignal>
+#include <filesystem>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+}
+
+namespace {
+struct Renderer {
+    pid_t pid = -1;
+    float peak = 0;
+    std::unique_ptr<lcomp::PreviewLink> link;
+    Renderer() {
+        auto ends = lipc::Channel::pair();
+        REQUIRE(ends.has_value());
+        auto spawned = lcomp::spawn_renderer(MUNKICAST_RENDER, std::move(ends->second).take_socket());
+        REQUIRE(spawned.has_value());
+        pid = *spawned;
+        link = std::make_unique<lcomp::PreviewLink>(std::move(ends->first));
+        REQUIRE(link->take_hello(5000).has_value());
+    }
+    ~Renderer() {
+        link->quit();
+        link->close();
+        for (int i = 0; i < 100; ++i) {
+            int status = 0;
+            if (::waitpid(pid, &status, WNOHANG) == pid) {
+                CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, nullptr, 0);
+        CHECK_MSG(false, "renderer did not exit after Quit");
+    }
+    lcomp::PreviewFrame commit(const ldoc::Project& project) {
+        REQUIRE(link->send_project(project).has_value());
+        lcomp::PreviewFrame frame;
+        for (int i = 0; i < 20; ++i) {
+            auto event = link->receive(2000);
+            REQUIRE(event.has_value() && event->has_value());
+            const auto& got = **event;
+            REQUIRE(got.kind != lcomp::PreviewEvent::Kind::PeerGone);
+            REQUIRE(got.kind != lcomp::PreviewEvent::Kind::Fault);
+            if (got.kind == lcomp::PreviewEvent::Kind::Audio)
+                for (const auto& level : got.audio) peak = std::max(peak, level.left);
+            if (got.kind == lcomp::PreviewEvent::Kind::Frame) frame = got.frame;
+            if (got.kind == lcomp::PreviewEvent::Kind::Ack) return frame;
+        }
+        REQUIRE_MSG(false, "renderer did not acknowledge the project");
+        return frame;
+    }
+    void record(bool start, const ldoc::Id& encode, const std::filesystem::path& path) {
+        REQUIRE(link->send_record({start, encode, path.string()}).has_value());
+        for (int i = 0; i < 20; ++i) {
+            auto event = link->receive(2000);
+            REQUIRE(event.has_value() && event->has_value());
+            const auto& got = **event;
+            if (got.kind == lcomp::PreviewEvent::Kind::Record && got.record.control_reply) {
+                REQUIRE_MSG(got.record.error.empty(), "{}", got.record.error);
+                CHECK_EQ(got.record.running, start);
+                return;
+            }
+        }
+        REQUIRE_MSG(false, "renderer did not acknowledge recording control");
+    }
+};
+
+ldoc::Project red_project() {
+    auto project = ldoc::make_default_project("macOS smoke");
+    project.canvases[0].width = project.canvases[0].height = 32;
+    project.canvases[0].fps = {30, 1};
+    ldoc::Source source;
+    source.id = ldoc::Id::generate();
+    source.name = "Red";
+    source.type = "source.color";
+    source.settings["color"] = ldoc::Rgba::from_srgb8(255, 0, 0);
+    source.settings["width"] = source.settings["height"] = std::int64_t{32};
+    auto node = ldoc::make_node(ldoc::NodeKind::Source, "Red");
+    std::get<ldoc::SourceData>(node.data).source = source.id;
+    project.sources = {source};
+    project.scenes[0].roots = {node};
+    return project;
+}
+}
+
+LTEST_CASE(the_native_renderer_opens_an_apfs_project_and_records_decodable_h264) {
+    auto project = red_project();
+    ldoc::Encode encode;
+    encode.id = ldoc::Id::generate();
+    encode.canvas = project.canvases[0].id;
+    encode.encoder.implementation = "x264";
+    project.encodes = {encode};
+    const auto root = std::filesystem::temp_directory_path() / ("munkicast-macos-" + project.id.to_string());
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    } cleanup{root};
+    REQUIRE(ldoc::create_project(project, root).has_value());
+    auto opened = ldoc::open_project(root);
+    REQUIRE(opened.has_value());
+    Renderer renderer;
+    const auto frame = renderer.commit(opened->project);
+    REQUIRE(frame.status == lcomp::PictureStatus::Complete);
+    REQUIRE(frame.pixels.size() == 32 * 32 * 4);
+    CHECK(frame.pixels[0] == 255 && frame.pixels[1] == 0 && frame.pixels[2] == 0);
+    const auto path = root / "recording.mkv";
+    renderer.record(true, encode.id, path);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    renderer.record(false, encode.id, path);
+    AVFormatContext* file = nullptr;
+    REQUIRE(avformat_open_input(&file, path.c_str(), nullptr, nullptr) >= 0);
+    struct File { AVFormatContext** value; ~File() { avformat_close_input(value); } } file_guard{&file};
+    REQUIRE(avformat_find_stream_info(file, nullptr) >= 0);
+    const int video = av_find_best_stream(file, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    REQUIRE(video >= 0);
+    CHECK_EQ(file->streams[video]->codecpar->codec_id, AV_CODEC_ID_H264);
+    auto* decoder = avcodec_alloc_context3(nullptr);
+    REQUIRE(decoder);
+    struct Decoder { AVCodecContext** value; ~Decoder() { avcodec_free_context(value); } } decoder_guard{&decoder};
+    REQUIRE(avcodec_parameters_to_context(decoder, file->streams[video]->codecpar) >= 0);
+    REQUIRE(avcodec_open2(decoder, avcodec_find_decoder(decoder->codec_id), nullptr) >= 0);
+    auto* packet = av_packet_alloc();
+    auto* decoded = av_frame_alloc();
+    REQUIRE(packet && decoded);
+    bool have_frame = false;
+    while (av_read_frame(file, packet) >= 0) {
+        if (packet->stream_index == video && avcodec_send_packet(decoder, packet) >= 0 &&
+            avcodec_receive_frame(decoder, decoded) >= 0) {
+            have_frame = true;
+            av_packet_unref(packet);
+            break;
+        }
+        av_packet_unref(packet);
+    }
+    CHECK(have_frame);
+    CHECK(decoded->width == 32 && decoded->height == 32);
+    av_frame_free(&decoded);
+    av_packet_free(&packet);
+}
+
+LTEST_CASE(the_native_source_worker_delivers_text_through_shared_memory) {
+    auto project = red_project();
+    project.sources[0].type = "source.text";
+    project.sources[0].settings["text"] = std::string{"Mac"};
+    Renderer renderer;
+    bool complete = false;
+    for (int i = 0; i < 100 && !complete; ++i) {
+        const auto frame = renderer.commit(project);
+        complete = frame.status == lcomp::PictureStatus::Complete && !frame.pixels.empty();
+        if (!complete) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    CHECK(complete);
+}
+LTEST_CASE(native_media_delivers_video_and_routed_audio) {
+    auto project = red_project();
+    project.sources[0].type = "source.media";
+    project.sources[0].settings["localFile"] = std::string{MUNKICAST_IMAGE_FIXTURES} + "/alpha-tone.webm";
+    project.sources[0].settings["loop"] = true;
+    std::get<ldoc::SourceData>(project.scenes[0].roots[0].data).audio.bus = project.buses[0].id;
+    Renderer renderer;
+    bool complete = false;
+    for (int i = 0; i < 200 && (!complete || renderer.peak < 0.001f); ++i) {
+        const auto frame = renderer.commit(project);
+        complete = complete || frame.status == lcomp::PictureStatus::Complete;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    CHECK(complete);
+    CHECK(renderer.peak > 0.001f);
+}
+
+LTEST_CASE(screen_capture_delivers_native_pixels_when_acceptance_is_requested) {
+    if (!std::getenv("MUNKICAST_TEST_SCREEN_CAPTURE")) {
+        std::fprintf(stderr, "       screen capture acceptance requires MUNKICAST_TEST_SCREEN_CAPTURE=1\n");
+        return;
+    }
+    std::string error;
+    auto screens = munkicast::capture::list_screens(error);
+    REQUIRE_MSG(!screens.empty(), "{}", error);
+    auto capture = munkicast::capture::ScreenCapture::open(screens[0].name, true, error);
+    REQUIRE_MSG(capture != nullptr, "{}", error);
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool received = false;
+    capture->start([&](auto pixels) {
+        std::lock_guard lock(mutex);
+        received = pixels.size() == static_cast<std::size_t>(capture->width()) * capture->height() * 4;
+        ready.notify_one();
+    });
+    {
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, std::chrono::seconds(10), [&] { return received; });
+    }
+    capture->stop();
+    REQUIRE_MSG(received, "{}", capture->last_error());
+}
+
+LTEST_MAIN("macos_media")

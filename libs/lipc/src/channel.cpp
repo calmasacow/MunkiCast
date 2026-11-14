@@ -10,6 +10,8 @@
 #include <format>
 
 #include <poll.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 
 namespace lipc {
@@ -50,9 +52,25 @@ std::expected<std::pair<Channel, Channel>, std::string> Channel::pair() {
     int fds[2] = {-1, -1};
     // SOCK_NONBLOCK here rather than a later fcntl: a channel that is briefly blocking is a
     // channel that can briefly hang the render loop.
+#ifdef __APPLE__
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+#else
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fds) != 0)
+#endif
         return std::unexpected(why("socketpair"));
-    return std::pair<Channel, Channel>{Channel{Fd{fds[0]}}, Channel{Fd{fds[1]}}};
+    std::pair<Channel, Channel> ends{Channel{Fd{fds[0]}}, Channel{Fd{fds[1]}}};
+#ifdef __APPLE__
+    for (const int fd : fds) {
+        const int yes = 1;
+        const int buffer = 256 * 1024;
+        if (::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 ||
+            ::fcntl(fd, F_SETFL, O_NONBLOCK) != 0 ||
+            ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) != 0 ||
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer)) != 0)
+            return std::unexpected(why("configure socketpair"));
+    }
+#endif
+    return ends;
 }
 
 std::expected<void, std::string> Channel::send(std::span<const std::byte> payload,
@@ -89,19 +107,29 @@ std::expected<void, std::string> Channel::send(std::span<const std::byte> payloa
     msghdr msg{};
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
+#ifdef __APPLE__
+    auto length = htonl(static_cast<std::uint32_t>(payload.size()));
+    std::array<iovec, 2> framed{{{&length, sizeof(length)}, iov}};
+    msg.msg_iov = framed.data();
+    msg.msg_iovlen = framed.size();
+#endif
     if (!fds.empty()) {
         msg.msg_control = control.data();
-        msg.msg_controllen = CMSG_SPACE(sizeof(int) * fds.size());
+        msg.msg_controllen = static_cast<decltype(msg.msg_controllen)>(CMSG_SPACE(sizeof(int) * fds.size()));
         cmsghdr* c = CMSG_FIRSTHDR(&msg);
         c->cmsg_level = SOL_SOCKET;
         c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+        c->cmsg_len = static_cast<decltype(c->cmsg_len)>(CMSG_LEN(sizeof(int) * fds.size()));
         std::memcpy(CMSG_DATA(c), fds.data(), sizeof(int) * fds.size());
     }
 
     ssize_t sent = 0;
     do {
+#ifdef __APPLE__
+        sent = ::sendmsg(socket_.get(), &msg, 0);
+#else
         sent = ::sendmsg(socket_.get(), &msg, MSG_NOSIGNAL);
+#endif
     } while (sent < 0 && errno == EINTR);
 
     if (sent < 0)
@@ -110,9 +138,17 @@ std::expected<void, std::string> Channel::send(std::span<const std::byte> payloa
     // not at all. Checking anyway, because silently losing the tail of a message is the failure
     // this socket type was chosen to make impossible, and an assertion in the right place is
     // cheaper than finding out during a show.
-    if (static_cast<std::size_t>(sent) != payload.size())
-        return std::unexpected(std::format("sendmsg delivered {} of {} bytes", sent,
-                                           payload.size()));
+    const std::size_t expected = payload.size()
+#ifdef __APPLE__
+        + sizeof(length)
+#endif
+        ;
+    if (static_cast<std::size_t>(sent) != expected) {
+        // A partial stream write cannot be retried as a new message. Fail the channel so the
+        // receiver discards the incomplete frame and the caller can report/restart its peer.
+        ::shutdown(socket_.get(), SHUT_RDWR);
+        return std::unexpected(std::format("sendmsg delivered {} of {} bytes", sent, expected));
+    }
     return {};
 }
 
@@ -120,62 +156,115 @@ std::expected<Message, Empty> Channel::receive() {
     if (!socket_.valid())
         return std::unexpected(Empty::PeerGone);
 
-    Message out;
-    out.payload.resize(kMaxPayload);
-
-    iovec iov{};
-    iov.iov_base = out.payload.data();
-    iov.iov_len = out.payload.size();
-
-    alignas(cmsghdr) std::array<unsigned char, kControlBytes> control{};
-    msghdr msg{};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.data();
-    msg.msg_controllen = control.size();
-
-    ssize_t got = 0;
-    do {
-        // MSG_CMSG_CLOEXEC is the important flag here. Without it a received descriptor survives
-        // an exec, so spawning a worker would hand it every frame buffer this process had been
-        // sent -- descriptors nobody asked for and nobody closes.
-        got = ::recvmsg(socket_.get(), &msg, MSG_CMSG_CLOEXEC);
-    } while (got < 0 && errno == EINTR);
-
-    if (got < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-            return std::unexpected(Empty::WouldBlock);
-        // Anything else on a socketpair means the peer is gone or the socket is unusable;
-        // either way nothing more will arrive on it.
+    const auto peer_gone = [this]() -> std::expected<Message, Empty> {
+#ifdef __APPLE__
+        incoming_ = {};
+        received_ = 0;
+        ::shutdown(socket_.get(), SHUT_RDWR);
+#endif
         return std::unexpected(Empty::PeerGone);
-    }
-    // Zero bytes is the peer closing. It is also what a genuine empty packet looks like, with
-    // identical msg_flags -- which is why `send()` refuses to produce one. See the note there.
-    if (got == 0) {
-        close_installed(msg);
-        return std::unexpected(Empty::PeerGone);
-    }
+    };
+    for (;;) {
+#ifdef __APPLE__
+        auto& out = incoming_;
+#else
+        Message out;
+        out.payload.resize(kMaxPayload);
+#endif
 
-    // A truncated message is not a message. Both of these mean the peer sent more than this
-    // build is prepared to receive, and in both cases the descriptors have already been
-    // installed, so they are closed before the message is dropped.
-    if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
-        close_installed(msg);
-        return std::unexpected(Empty::PeerGone);
-    }
+        iovec iov{};
+        iov.iov_base = out.payload.data();
+        iov.iov_len = out.payload.size();
+#ifdef __APPLE__
+        const bool header = out.payload.empty();
+        iov.iov_base = header ? header_.data() + received_ : out.payload.data() + received_;
+        iov.iov_len = (header ? header_.size() : out.payload.size()) - received_;
+#endif
 
-    out.payload.resize(static_cast<std::size_t>(got));
-    for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
-            continue;
-        const std::size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        std::array<int, kMaxFds> fds{};
-        const std::size_t take = std::min(count, fds.size());
-        std::memcpy(fds.data(), CMSG_DATA(c), take * sizeof(int));
-        for (std::size_t i = 0; i < take; ++i)
-            out.fds.emplace_back(fds[i]);
+        alignas(cmsghdr) std::array<unsigned char, kControlBytes> control{};
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.data();
+        msg.msg_controllen = control.size();
+
+        ssize_t got = 0;
+        do {
+            // MSG_CMSG_CLOEXEC is the important flag here. Without it a received descriptor survives
+            // an exec, so spawning a worker would hand it every frame buffer this process had been
+            // sent -- descriptors nobody asked for and nobody closes.
+#ifdef __APPLE__
+            got = ::recvmsg(socket_.get(), &msg, 0);
+#else
+            got = ::recvmsg(socket_.get(), &msg, MSG_CMSG_CLOEXEC);
+#endif
+        } while (got < 0 && errno == EINTR);
+
+        if (got < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return std::unexpected(Empty::WouldBlock);
+            // Anything else on a socketpair means the peer is gone or the socket is unusable;
+            // either way nothing more will arrive on it.
+            return peer_gone();
+        }
+        // Zero bytes is the peer closing. It is also what a genuine empty packet looks like, with
+        // identical msg_flags -- which is why `send()` refuses to produce one. See the note there.
+        if (got == 0) {
+            close_installed(msg);
+            return peer_gone();
+        }
+
+        // A truncated message is not a message. Both of these mean the peer sent more than this
+        // build is prepared to receive, and in both cases the descriptors have already been
+        // installed, so they are closed before the message is dropped.
+        if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
+            close_installed(msg);
+            return peer_gone();
+        }
+
+#ifndef __APPLE__
+        out.payload.resize(static_cast<std::size_t>(got));
+#endif
+        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+                continue;
+            const std::size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            std::array<int, kMaxFds> fds{};
+            const std::size_t take = std::min(count, fds.size());
+            std::memcpy(fds.data(), CMSG_DATA(c), take * sizeof(int));
+            for (std::size_t i = 0; i < take; ++i) {
+                out.fds.emplace_back(fds[i]);
+            }
+        }
+#ifdef __APPLE__
+        for (const auto& fd : out.fds) {
+            if (::fcntl(fd.get(), F_SETFD, FD_CLOEXEC) != 0) {
+                return peer_gone();
+            }
+        }
+        if (out.fds.size() > kMaxFds) {
+            return peer_gone();
+        }
+        received_ += static_cast<std::size_t>(got);
+        if (header && received_ == header_.size()) {
+            std::uint32_t length = 0;
+            std::memcpy(&length, header_.data(), sizeof(length));
+            length = ntohl(length);
+            if (length == 0 || length > kMaxPayload) {
+                return peer_gone();
+            }
+            out.payload.resize(length);
+            received_ = 0;
+        } else if (!header && received_ == out.payload.size()) {
+            auto complete = std::move(out);
+            incoming_ = {};
+            received_ = 0;
+            return complete;
+        }
+#else
+        return out;
+#endif
     }
-    return out;
 }
 
 std::expected<bool, std::string> Channel::wait(int timeout_ms) const {

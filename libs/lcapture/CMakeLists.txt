@@ -12,6 +12,17 @@
 # The portal path stays the universal fallback and is not here yet; `linux-portal/` is where it
 # goes.
 
+if(APPLE)
+    add_library(lcapture STATIC src/screen_macos.mm src/unsupported_macos.cpp)
+    add_library(munkicast::lcapture ALIAS lcapture)
+    target_include_directories(lcapture PUBLIC include)
+    target_link_libraries(lcapture PUBLIC munkicast::flags munkicast::lcore
+        PRIVATE "-framework ScreenCaptureKit" "-framework CoreGraphics"
+                "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation")
+    set_source_files_properties(src/screen_macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    return()
+endif()
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(SWSCALE REQUIRED IMPORTED_TARGET libswscale)

@@ -15,6 +15,11 @@
 #include <vector>
 
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+#include <fcntl.h>
 #include <unistd.h>
 
 using namespace lipc;
@@ -36,10 +41,16 @@ std::string text_of(const std::vector<std::byte>& b) {
 std::size_t open_fds() {
     std::size_t n = 0;
     std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+#ifdef __APPLE__
+    constexpr auto directory = "/dev/fd";
+#else
+    constexpr auto directory = "/proc/self/fd";
+#endif
+    for (const auto& e : std::filesystem::directory_iterator(directory, ec)) {
         (void)e;
         ++n;
     }
+    REQUIRE(!ec);
     return n;
 }
 
@@ -154,6 +165,7 @@ LTEST_CASE(a_descriptor_arrives_pointing_at_the_same_memory) {
     REQUIRE(got.has_value());
     CHECK_EQ(text_of(got->payload), std::string{"here is the ring"});
     REQUIRE(got->fds.size() == 1);
+    CHECK((::fcntl(got->fds[0].get(), F_GETFD) & FD_CLOEXEC) != 0);
     // A different number in this process, the same open file underneath.
     CHECK(got->fds[0].get() != raw);
 
@@ -385,5 +397,78 @@ LTEST_CASE(a_moved_descriptor_leaves_nothing_behind) {
     }
     CHECK_EQ(open_fds(), before);
 }
+
+#ifdef __APPLE__
+LTEST_CASE(a_stream_frame_survives_fragmented_headers_and_payloads) {
+    auto made = Channel::pair();
+    REQUIRE(made.has_value());
+    auto& [a, b] = *made;
+    const std::uint32_t length = htonl(5);
+    const auto* header = reinterpret_cast<const char*>(&length);
+    for (std::size_t i = 0; i < sizeof(length); ++i) {
+        REQUIRE(::send(a.poll_fd(), header + i, 1, 0) == 1);
+        const auto waiting = b.receive();
+        REQUIRE(!waiting.has_value());
+        CHECK(waiting.error() == Empty::WouldBlock);
+    }
+    REQUIRE(::send(a.poll_fd(), "he", 2, 0) == 2);
+    CHECK(!b.receive().has_value());
+    REQUIRE(::send(a.poll_fd(), "llo", 3, 0) == 3);
+    const auto complete = b.receive();
+    REQUIRE(complete.has_value());
+    CHECK_EQ(text_of(complete->payload), std::string{"hello"});
+    REQUIRE(a.send(bytes_of("next")).has_value());
+    const auto next = b.receive();
+    REQUIRE(next.has_value());
+    CHECK_EQ(text_of(next->payload), std::string{"next"});
+}
+
+LTEST_CASE(a_stream_rejects_oversized_frames_and_releases_partial_descriptors) {
+    const auto before = open_fds();
+    {
+        auto made = Channel::pair();
+        REQUIRE(made.has_value());
+        auto& [a, b] = *made;
+        const std::uint32_t length = htonl(static_cast<std::uint32_t>(Channel::kMaxPayload + 1));
+        REQUIRE(::send(a.poll_fd(), &length, sizeof(length), 0) == sizeof(length));
+        const auto refused = b.receive();
+        REQUIRE(!refused.has_value());
+        CHECK(refused.error() == Empty::PeerGone);
+    }
+    {
+        auto made = Channel::pair();
+        REQUIRE(made.has_value());
+        auto& [a, b] = *made;
+        auto mem = make_memfd("partial", 64);
+        REQUIRE(mem.has_value());
+        REQUIRE(a.send(bytes_of("lost"), std::span<const int>{}).has_value());
+        // Consume the header separately, leaving an incomplete frame with a received fd.
+        const std::uint32_t length = htonl(8);
+        std::array<char, CMSG_SPACE(sizeof(int))> control{};
+        iovec data{const_cast<std::uint32_t*>(&length), sizeof(length)};
+        msghdr msg{};
+        msg.msg_iov = &data;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.data();
+        msg.msg_controllen = control.size();
+        auto* c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        const int raw = mem->get();
+        std::memcpy(CMSG_DATA(c), &raw, sizeof(raw));
+        REQUIRE(::sendmsg(a.poll_fd(), &msg, 0) == sizeof(length));
+        REQUIRE(b.receive().has_value());
+        const auto partial = b.receive();
+        REQUIRE(!partial.has_value());
+        CHECK(partial.error() == Empty::WouldBlock);
+        a.close();
+        const auto gone = b.receive();
+        REQUIRE(!gone.has_value());
+        CHECK(gone.error() == Empty::PeerGone);
+    }
+    CHECK_EQ(open_fds(), before);
+}
+#endif
 
 LTEST_MAIN("ipc")

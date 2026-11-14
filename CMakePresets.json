@@ -16,6 +16,36 @@
       }
     },
     {
+      "name": "macos-core",
+      "displayName": "macOS Apple Silicon (portable core)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/macos-core",
+      "environment": { "PATH": "$penv{PATH}" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_SYSROOT": "macosx",
+        "MUNKICAST_DEPS": "system",
+        "MUNKICAST_MACOS_CORE_ONLY": "ON",
+        "MUNKICAST_BUILD_TOOLS": "OFF"
+      }
+    },
+    {
+      "name": "macos",
+      "displayName": "macOS Apple Silicon studio",
+      "inherits": "macos-core",
+      "binaryDir": "${sourceDir}/build/macos",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "MUNKICAST_MACOS_CORE_ONLY": "OFF",
+        "MUNKICAST_USE_SYSTEM_FFMPEG": "ON",
+        "CMAKE_PREFIX_PATH": "/opt/homebrew/opt/qt"
+      },
+      "environment": {
+        "PKG_CONFIG_PATH": "${sourceDir}/build/deps/prefix/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:$penv{PKG_CONFIG_PATH}"
+      }
+    },
+    {
       "name": "linux",
       "displayName": "Linux (Arch/Omarchy bedrock)",
       "inherits": "base",
@@ -70,6 +100,8 @@
     }
   ],
   "buildPresets": [
+    { "name": "macos-core", "configurePreset": "macos-core" },
+    { "name": "macos", "configurePreset": "macos" },
     { "name": "linux", "configurePreset": "linux" },
     { "name": "linux-ffmpeg-9.1", "configurePreset": "linux-ffmpeg-9.1" },
     { "name": "linux-system-ffmpeg", "configurePreset": "linux-system-ffmpeg" },
@@ -79,6 +111,18 @@
     { "name": "linux-tsan", "configurePreset": "linux-tsan" }
   ],
   "testPresets": [
+    {
+      "name": "macos-core",
+      "configurePreset": "macos-core",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error", "stopOnFailure": false }
+    },
+    {
+      "name": "macos",
+      "configurePreset": "macos",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error", "stopOnFailure": false }
+    },
     {
       "name": "linux",
       "configurePreset": "linux",

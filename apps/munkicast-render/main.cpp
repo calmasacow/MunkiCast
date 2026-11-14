@@ -10,7 +10,9 @@
 #include "source_worker.hpp"
 #include "audio_sources.hpp"
 #include "recorder.hpp"
+#ifndef __APPLE__
 #include "projectors.hpp"
+#endif
 
 #include <cerrno>
 #include <cstdio>
@@ -21,7 +23,9 @@
 #include <lcapture/video.hpp>
 #include <lcapture/video_buffer.hpp>
 #include <lcore/log.hpp>
+#ifndef __APPLE__
 #include <lrhi/composite.hpp>
+#endif
 #include <map>
 #include <memory>
 #include <mutex>
@@ -53,6 +57,13 @@ class Renderer {
         const char* platform = std::getenv("QT_QPA_PLATFORM");
         cpu_ = (mode && std::strcmp(mode, "cpu") == 0) ||
                (!require_gpu_ && platform && std::strcmp(platform, "offscreen") == 0);
+#ifdef __APPLE__
+        if (require_gpu_) {
+            lc::error("GPU rendering is unavailable in this macOS build; use the CPU backend.");
+            std::exit(1);
+        }
+        cpu_ = true;
+#endif
     }
 
     ~Renderer() {
@@ -74,6 +85,9 @@ class Renderer {
 
     const ldoc::Project& prepare(const ldoc::Project& project) {
         const SlowStep slow{"prepare"};
+#ifdef __APPLE__
+        screen_errors_.clear();
+#endif
         effective_.reset();
         transition_dirty_ = false;
         const auto now = std::chrono::steady_clock::now();
@@ -223,6 +237,9 @@ class Renderer {
                 if (retained_media(source) &&
                     lcomp::timer_flag(source.settings, "restartOnActivate", true) == restart)
                     worker_session(source);
+#ifdef __APPLE__
+        bool gpu = false;
+#else
         std::erase_if(gpus_, [&](const auto& entry) { return !project.canvas(entry.first); });
         auto& gpu = gpus_[canvas];
         if (gpu_failed_)
@@ -238,12 +255,14 @@ class Renderer {
             } else
                 fail_gpu("no usable Vulkan device");
         }
+#endif
         auto frames = [this, &gpu](const ldoc::Source& source) {
             return source_frame(source, bool(gpu));
         };
         const auto t_plan = std::chrono::steady_clock::now();
         auto plan = lcomp::plan_canvas(project, canvas, frames);
         next_animated_ = next_animated_ || lcomp::animated_plan(plan);
+#ifndef __APPLE__
         if (gpu) {
             std::string error;
             const auto t_acquire = std::chrono::steady_clock::now();
@@ -280,24 +299,37 @@ class Renderer {
             });
         }
         if (display_output) (void)projectors_.acquire(canvas, nullptr);
+#else
+        (void)display_output;
+        (void)t_entry;
+        (void)t_plan;
+#endif
         auto picture = lcomp::execute_cpu(plan);
         if (full_output)
             *full_output = picture;
         return lcomp::preview_size(std::move(picture), max_edge);
     }
 
+#ifndef __APPLE__
     Projectors& projectors() { return projectors_; }
+#endif
 
     /// Whether full-size output should stay on the GPU as NV12 for the encoder.
     std::function<bool()> device_output;
 
     std::array<std::uint8_t, 16> gpu_uuid() {
+#ifdef __APPLE__
+        return {};
+#else
         return !cpu_ && !gpu_failed_ && device() ? munkicast::rhi::vk_device_uuid(*device_)
                                                  : std::array<std::uint8_t, 16>{};
+#endif
     }
 
     bool fresh() const {
+#ifndef __APPLE__
         if (projectors_.dirty()) return true;
+#endif
         if (transition_dirty_ || std::ranges::any_of(transitions_, [](const auto& entry) { return entry.second.playing; }))
             return true;
         if (animated_)
@@ -386,6 +418,10 @@ class Renderer {
                     session->capture->negotiated_fps() * 1000) : 0,
                 error.empty() ? session->received : 0, std::move(error)});
         }
+#ifdef __APPLE__
+        for (const auto& [source, error] : screen_errors_)
+            states.push_back({source, 0, 0, error});
+#endif
         return states;
     }
 
@@ -643,7 +679,15 @@ class Renderer {
             const bool window = source.type == "source.window" || source.type == "source.game";
             const auto cursor = source.settings.find("showCursor");
             const auto* enabled = cursor == source.settings.end() ? nullptr : std::get_if<bool>(&cursor->second);
-            return frame(setting(source, window ? "window" : "output"), gpu, window, !enabled || *enabled);
+            auto result = frame(setting(source, window ? "window" : "output"), gpu, window, !enabled || *enabled);
+#ifdef __APPLE__
+            const auto key = std::string(window ? "window:" : "screen:") +
+                setting(source, window ? "window" : "output") +
+                ((!enabled || *enabled) ? ":cursor" : ":bare");
+            const auto& session = *sessions_.at(key);
+            screen_errors_[source.id] = session.capture ? session.capture->last_error() : session.error;
+#endif
+            return result;
         }
         const auto id = source.id.to_string();
         video_wanted_.insert(id);
@@ -679,9 +723,18 @@ class Renderer {
         return picture;
     }
 
+#ifdef __APPLE__
+    using ScreenImage = std::vector<std::uint8_t>;
+#else
+    using ScreenImage = munkicast::capture::DmabufImage;
+#endif
     struct Session {
         std::mutex mu;
-        std::shared_ptr<const munkicast::capture::DmabufImage> last;
+#ifdef __APPLE__
+        int width = 0, height = 0;
+        std::string error;
+#endif
+        std::shared_ptr<const ScreenImage> last;
         std::uint64_t sequence = 0, drawn = 0;
         bool retry = false;
         std::chrono::steady_clock::time_point retry_at;
@@ -694,23 +747,33 @@ class Renderer {
     };
 
     struct Snapshot {
-        std::shared_ptr<const munkicast::capture::DmabufImage> image;
+        std::shared_ptr<const ScreenImage> image;
         std::uint64_t sequence = 0;
         std::vector<std::uint8_t> pixels;
     };
 
+#ifndef __APPLE__
     munkicast::rhi::VkCtxPtr device_;
+#endif
     std::map<std::string, std::unique_ptr<Session>> sessions_;
     std::map<std::string, Snapshot> held_;
     std::set<std::string> wanted_;
     // Destroy GPU views before capture images, and capture images before their device.
     // Each canvas keeps its own scratch images; alternating dimensions must not reallocate.
+#ifndef __APPLE__
     std::map<ldoc::Id, std::unique_ptr<munkicast::rhi::GpuCompositor>> gpus_;
     Projectors projectors_; // Must release exported display images before device_.
+#endif
+#ifdef __APPLE__
+    std::map<ldoc::Id, std::string> screen_errors_;
+#endif
     bool reopen_video_ = false;
-    bool cpu_ = false, require_gpu_ = false, device_failed_ = false, gpu_failed_ = false,
-         capture_failed_ = false;
+    bool cpu_ = false, require_gpu_ = false, gpu_failed_ = false;
+#ifndef __APPLE__
+    bool device_failed_ = false, capture_failed_ = false;
+#endif
 
+#ifndef __APPLE__
     void fail_gpu(const std::string& error) {
         lc::warn("GPU composite unavailable: {}; using CPU", error);
         gpu_failed_ = true;
@@ -733,7 +796,39 @@ class Renderer {
         return bool(device_);
     }
 
+#endif
     lcomp::CapturedPicture frame(const std::string& target, bool gpu, bool window, bool cursor) {
+#ifdef __APPLE__
+        (void)gpu;
+        const std::string connector = (window ? "window:" : "screen:") + target +
+            (cursor ? ":cursor" : ":bare");
+        wanted_.insert(connector);
+        if (!sessions_.contains(connector)) {
+            auto session = std::make_unique<Session>();
+            if (window) session->error = "Window capture is unavailable in this macOS build.";
+            else session->capture = munkicast::capture::ScreenCapture::open(target, cursor, session->error);
+            if (session->capture) {
+                session->width = static_cast<int>(session->capture->width());
+                session->height = static_cast<int>(session->capture->height());
+                auto* ptr = session.get();
+                session->capture->start([ptr](auto pixels) {
+                    auto image = std::make_shared<const ScreenImage>(std::move(pixels));
+                    std::lock_guard lock(ptr->mu);
+                    ptr->last = std::move(image);
+                    ++ptr->sequence;
+                });
+            }
+            sessions_.emplace(connector, std::move(session));
+        }
+        auto& session = *sessions_.at(connector);
+        if (!held_.contains(connector)) {
+            std::lock_guard lock(session.mu);
+            held_.emplace(connector, Snapshot{session.last, session.sequence, {}});
+        }
+        const auto& image = held_.at(connector).image;
+        if (!image) return {};
+        return {session.width, session.height, image->data(), image->size(), nullptr, true, image};
+#else
         const std::string connector = (window ? "window:" : "screen:") + target + (cursor ? ":cursor" : ":bare");
         if (capture_failed_)
             return {};
@@ -795,6 +890,7 @@ class Renderer {
             result.size = snap.pixels.size();
         }
         return result;
+#endif
     }
 };
 
@@ -824,9 +920,11 @@ int main() {
         return recorder.frame(canvas, picture, frame_time);
     };
     lcomp::ProjectorHooks projectors;
+#ifndef __APPLE__
     projectors.control = [&renderer](const auto& request, const auto& p) { return renderer.projectors().control(request, p); };
     projectors.pump = [&renderer](const auto& p) { return renderer.projectors().pump(p); };
     projectors.wants = [&renderer](const auto& id) { return renderer.projectors().wants(id); };
+#endif
     auto served = lcomp::serve_preview(
         lipc::Channel{lipc::Fd{fd}}, {}, [&renderer] { renderer.done(); },
         [&renderer] { return renderer.fresh(); },

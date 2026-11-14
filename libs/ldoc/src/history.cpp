@@ -21,7 +21,7 @@ std::expected<std::string, std::string> DocumentHistory::run(const Command& comm
 
 std::expected<std::string, std::string> DocumentHistory::run(const Command& command,
                                                              std::string_view gesture) {
-    auto applied = apply(project_, command);
+    auto applied = ldoc::apply(project_, command);
     if (!applied)
         return std::unexpected(applied.error());
 
@@ -46,7 +46,7 @@ std::expected<std::string, std::string> DocumentHistory::run(const Command& comm
 
 std::expected<void, std::string> DocumentHistory::replay(const Command& command) {
     gesture_.clear();
-    auto applied = apply(project_, command);
+    auto applied = ldoc::apply(project_, command);
     if (!applied)
         return std::unexpected(applied.error());
     return {};
@@ -89,7 +89,7 @@ std::expected<Command, std::string> DocumentHistory::undo() {
 
     Step step = past_.back();
     step.undo = keep_on_air(project_, std::move(step.undo));
-    auto applied = apply(project_, step.undo);
+    auto applied = ldoc::apply(project_, step.undo);
     if (!applied) {
         // The stack and the document have disagreed, which should be impossible: every inverse
         // was built from the state it reverses. Say so rather than silently dropping the step
@@ -112,7 +112,7 @@ std::expected<Command, std::string> DocumentHistory::redo() {
 
     Step step = future_.front();
     step.undo = keep_on_air(project_, std::move(step.undo));
-    auto applied = apply(project_, step.undo);
+    auto applied = ldoc::apply(project_, step.undo);
     if (!applied)
         return std::unexpected(
             std::format("'{}' could not be redone: {}", step.description, applied.error()));
