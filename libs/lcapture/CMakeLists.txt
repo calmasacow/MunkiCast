@@ -12,6 +12,15 @@
 # The portal path stays the universal fallback and is not here yet; `linux-portal/` is where it
 # goes.
 
+if(WIN32)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Gui Multimedia)
+    add_library(lcapture STATIC src/desktop_win32.cpp src/devices_win32.cpp)
+    add_library(munkicast::lcapture ALIAS lcapture)
+    target_include_directories(lcapture PUBLIC include)
+    target_link_libraries(lcapture PUBLIC munkicast::flags munkicast::lcore
+        PRIVATE Qt6::Gui Qt6::Multimedia d3d11 dxgi)
+    return()
+endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(SWSCALE REQUIRED IMPORTED_TARGET libswscale)

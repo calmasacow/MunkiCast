@@ -19,7 +19,11 @@
 #include <vector>
 
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace lsession;
@@ -31,7 +35,8 @@ namespace {
 class ScratchDir {
 public:
     explicit ScratchDir(std::string_view tag) {
-        path_ = fs::temp_directory_path() / std::format("munkicast-sess-{}-{}", ::getpid(), tag);
+        path_ = fs::temp_directory_path() /
+                std::format("munkicast-sess-{}-{}", lc::Ulid::generate().to_string(), tag);
         std::error_code ec;
         fs::remove_all(path_, ec);
         fs::create_directories(path_, ec);
@@ -358,10 +363,12 @@ LTEST_CASE(open_validation_refreshes_after_audio_is_ignored_or_routes_are_repair
 }
 
 LTEST_CASE(a_journal_that_cannot_be_written_is_a_warning_not_a_refusal_to_open) {
+#ifndef _WIN32
     if (::geteuid() == 0) {
         std::fprintf(stderr, "       (running as root; permissions cannot be tested)\n");
         return;
     }
+#endif
     const ScratchDir sd{"nojournal"};
     {
         auto s = LocalSession::create(starter(), sd.project());
@@ -369,7 +376,11 @@ LTEST_CASE(a_journal_that_cannot_be_written_is_a_warning_not_a_refusal_to_open) 
     }
     const fs::path journal = ldoc::journal_path(sd.project());
     REQUIRE(fs::exists(journal));
+#ifdef _WIN32
+    REQUIRE(::SetFileAttributesW(journal.c_str(), FILE_ATTRIBUTE_READONLY));
+#else
     REQUIRE(::chmod(journal.c_str(), 0444) == 0);
+#endif
 
     auto s = LocalSession::open(sd.project());
     REQUIRE_MSG(s.has_value(), "an unwritable journal stopped the project opening: {}",
@@ -386,7 +397,11 @@ LTEST_CASE(a_journal_that_cannot_be_written_is_a_warning_not_a_refusal_to_open) 
     CHECK((*s)->run(ldoc::RenameScene{scene, "Live"}).has_value());
     CHECK((*s)->save().has_value());
 
+#ifdef _WIN32
+    ::SetFileAttributesW(journal.c_str(), FILE_ATTRIBUTE_NORMAL);
+#else
     ::chmod(journal.c_str(), 0644);
+#endif
 }
 
 LTEST_CASE(saving_tells_listeners_without_claiming_the_document_changed) {

@@ -59,21 +59,25 @@ Item {
         // One column per figure, built from the same two-line shape so adding a figure later
         // costs a line. Machine load lives here rather than in Broadcast Stats because an
         // operator wants to see a core saturating without opening a panel to look for it.
-        component Gauge: Column {
+        component Gauge: Item {
+            id: gauge
             required property string label
             required property string value
-            spacing: 1
-
-            Text {
-                text: parent.value
-                font.pixelSize: 12
-                color: "#7AA2F7"
-            }
-
-            Text {
-                text: parent.label
-                font.pixelSize: 9
-                color: Theme.c.textMuted
+            implicitWidth: gaugeText.implicitWidth
+            implicitHeight: gaugeText.implicitHeight
+            Column {
+                id: gaugeText
+                spacing: 1
+                Text {
+                    text: gauge.value
+                    font.pixelSize: 12
+                    color: "#7AA2F7"
+                }
+                Text {
+                    text: gauge.label
+                    font.pixelSize: 9
+                    color: Theme.c.textMuted
+                }
             }
         }
 
@@ -164,9 +168,9 @@ Item {
                    : Preview.streamingPending ? qsTr("Connecting…") : qsTr("Go Live!")
             active: Preview.streaming
             activeColor: Theme.c.error
-            enabled: !Preview.streamingPending && !Preview.recordingPending
+            enabled: Qt.platform.os !== "windows" && !Preview.streamingPending && !Preview.recordingPending
                      && (Preview.streaming || !!bar.streamTarget.outputId)
-            tip: Preview.streaming ? qsTr("Stop the live stream")
+            tip: Qt.platform.os === "windows" ? qsTr("Streaming unavailable in the Windows MVP") : Preview.streaming ? qsTr("Stop the live stream")
                  : bar.streamTarget.reason || ""
             onClicked: {
                 if (Preview.streaming) Preview.stopStreaming();
@@ -205,9 +209,9 @@ Item {
             height: 28
             objectName: "replayButton"
             label: Preview.replayActive ? qsTr("Stop Replay") : qsTr("Replay")
-            enabled: (bar.replayEnabled || Preview.replayActive) && !Preview.replaySaving && !Preview.outputPending
+            enabled: Qt.platform.os !== "windows" && (bar.replayEnabled || Preview.replayActive) && !Preview.replaySaving && !Preview.outputPending
             active: Preview.replayActive
-            tip: Preview.replayActive ? qsTr("Stop the replay buffer") : qsTr("Start the replay buffer")
+            tip: Qt.platform.os === "windows" ? qsTr("Replay unavailable in the Windows MVP") : Preview.replayActive ? qsTr("Stop the replay buffer") : qsTr("Start the replay buffer")
             onClicked: {
                 if (Preview.replayActive) Preview.stopReplay();
                 else Preview.startReplay();

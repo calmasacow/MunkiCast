@@ -3,25 +3,26 @@
 
 #include "ltheme/omarchy.hpp"
 
+#include "lcore/environment.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 #include <format>
 #include <fstream>
 #include <map>
-
 #include <toml++/toml.hpp>
 
 namespace ltheme {
 namespace {
 
 std::filesystem::path home_dir() {
-    if (const char* h = std::getenv("HOME"); h && *h)
+    if (const auto h = lc::environment("HOME"); !h.empty())
         return std::filesystem::path(h);
     return std::filesystem::path(".");
 }
 
 std::filesystem::path state_home() {
-    if (const char* x = std::getenv("XDG_STATE_HOME"); x && *x)
+    if (const auto x = lc::environment("XDG_STATE_HOME"); !x.empty())
         return std::filesystem::path(x);
     return home_dir() / ".local" / "state";
 }

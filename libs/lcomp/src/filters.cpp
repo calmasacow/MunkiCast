@@ -410,8 +410,8 @@ VideoFilter resolve_filter(const ldoc::Effect& e, int w, int h, std::uint64_t ti
     const auto n = [&](const char* key) { return static_cast<float>(filter_number(e, key)); };
     if (e.type == "filter.color-correction") {
         out.kind = 1;
-        p[0] = n("gamma") < 0 ? 1 - n("gamma") : 1 / (1 + n("gamma"));
-        p[1] = n("contrast") < 0 ? 1 / (1 - n("contrast")) : 1 + n("contrast");
+        p[0] = static_cast<float>(n("gamma") < 0 ? 1 - n("gamma") : 1 / (1 + n("gamma")));
+        p[1] = static_cast<float>(n("contrast") < 0 ? 1 / (1 - n("contrast")) : 1 + n("contrast"));
         p[2] = n("brightness");
         p[3] = 1 + n("saturation");
         p[4] = n("hue_shift") * std::numbers::pi_v<float> / 180;
@@ -434,11 +434,11 @@ VideoFilter resolve_filter(const ldoc::Effect& e, int w, int h, std::uint64_t ti
     } else if (e.type == "filter.scale") {
         out.kind = 3;
         const auto sampling = filter_text(e, "sampling");
-        p[0] = sampling == "bilinear"  ? 1
-               : sampling == "bicubic" ? 2
-               : sampling == "lanczos" ? 3
-               : sampling == "area"    ? 4
-                                       : 0;
+        p[0] = static_cast<float>(sampling == "bilinear"  ? 1
+                                  : sampling == "bicubic" ? 2
+                                  : sampling == "lanczos" ? 3
+                                  : sampling == "area"    ? 4
+                                                          : 0);
     } else if (e.type == "filter.color-key" || e.type == "filter.chroma-key") {
         out.kind = e.type == "filter.color-key" ? 4 : 5;
         const auto c = static_cast<unsigned>(filter_number(e, "key_color"));
@@ -450,9 +450,9 @@ VideoFilter resolve_filter(const ldoc::Effect& e, int w, int h, std::uint64_t ti
         p[5] = n("spill");
         p[6] = n("opacity");
         const auto contrast = n("contrast"), gamma = n("gamma");
-        p[7] = contrast < 0 ? 1 / (1 - contrast) : 1 + contrast;
+        p[7] = static_cast<float>(contrast < 0 ? 1 / (1 - contrast) : 1 + contrast);
         p[8] = n("brightness");
-        p[9] = gamma < 0 ? 1 - gamma : 1 / (1 + gamma);
+        p[9] = static_cast<float>(gamma < 0 ? 1 - gamma : 1 / (1 + gamma));
     } else if (e.type == "filter.luma-key") {
         out.kind = 6;
         p[0] = n("luma_min");
@@ -466,17 +466,17 @@ VideoFilter resolve_filter(const ldoc::Effect& e, int w, int h, std::uint64_t ti
         out.kind = 8;
         out.auxiliary = mask_image(filter_text(e, "path"));
         p[0] = n("opacity");
-        p[2] = filter_flag(e, "stretch") ? 1 : 0;
+        p[2] = static_cast<float>(filter_flag(e, "stretch") ? 1 : 0);
         const auto tint = static_cast<unsigned>(n("color"));
         p[3] = static_cast<float>((tint >> 16) & 255) / 255;
         p[4] = static_cast<float>((tint >> 8) & 255) / 255;
         p[5] = static_cast<float>(tint & 255) / 255;
         const auto mode = filter_text(e, "mode");
-        p[1] = mode == "alpha-color" ? 0
-               : mode == "alpha"     ? 1
-               : mode == "multiply"  ? 2
-               : mode == "add"       ? 3
-                                     : 4;
+        p[1] = static_cast<float>(mode == "alpha-color" ? 0
+                                  : mode == "alpha"     ? 1
+                                  : mode == "multiply"  ? 2
+                                  : mode == "add"       ? 3
+                                                        : 4);
     }
     if (e.type == "filter.lut") {
         out.kind = 9;
@@ -515,11 +515,11 @@ VideoFilter resolve_filter(const ldoc::Effect& e, int w, int h, std::uint64_t ti
         p[1] = static_cast<float>(
             loop ? std::fmod(seconds * filter_number(e, "speed_y"), h)
                  : std::clamp(seconds * filter_number(e, "speed_y"), -double(h), double(h)));
-        p[2] = filter_flag(e, "loop") ? 1 : 0;
+        p[2] = static_cast<float>(filter_flag(e, "loop") ? 1 : 0);
     } else if (e.type == "filter.hdr-tonemap") {
         out.kind = 11;
         const auto transfer = filter_text(e, "transfer");
-        p[0] = transfer == "pq" ? 0 : transfer == "hlg" ? 1 : 2;
+        p[0] = static_cast<float>(transfer == "pq" ? 0 : transfer == "hlg" ? 1 : 2);
         p[1] = n("input_maximum");
         p[2] = n("output_white");
     } else if (e.type == "filter.sdr-white") {

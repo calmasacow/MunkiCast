@@ -31,8 +31,7 @@ QString default_cache_dir() {
 /// refusing a path because it is not there yet would refuse a fresh external disk.
 bool valid_cache_dir(const QString& path) {
     return path.isEmpty() ||
-           (path.startsWith(QLatin1Char('/')) && path.size() <= 4096 &&
-            !path.contains(QChar::Null));
+           (QDir::isAbsolutePath(path) && path.size() <= 4096 && !path.contains(QChar::Null));
 }
 
 void export_budget() {

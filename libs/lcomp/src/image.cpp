@@ -17,11 +17,17 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
 extern "C" {
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/decode.h>
 }
+#else
+#include <QBuffer>
+#include <QFile>
+#include <QImageReader>
+#endif
 
 namespace lcomp {
 namespace {
@@ -41,6 +47,7 @@ bool size_ok(std::uint32_t width, std::uint32_t height) {
            bytes <= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
 }
 
+#ifndef _WIN32
 struct PngFailed : std::exception {};
 
 void png_throw(png_structp, png_const_charp) {
@@ -218,9 +225,42 @@ std::optional<DecodedImage> decode_webp(const std::string& path) {
     return image;
 }
 
+#endif
 } // namespace
 
 std::optional<DecodedImage> decode_image(const std::string& path) {
+#ifdef _WIN32
+    const auto filename = QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size()));
+    QImageReader reader(filename);
+    QBuffer small_webp;
+    QFile file(filename);
+    // ponytail: Qt 6.8 peeks sizeof(WebPBitstreamFeatures) (40), rejecting valid tiny WebP.
+    // Pad the decoder view beyond RIFF's declared end; remove after Qt fixes its header scan.
+    if (file.open(QIODevice::ReadOnly) && file.size() >= 12 && file.size() < 40) {
+        auto bytes = file.readAll();
+        if (bytes.startsWith("RIFF") && bytes.mid(8, 4) == "WEBP") {
+            bytes.resize(40, '\0');
+            small_webp.setData(bytes);
+            small_webp.open(QIODevice::ReadOnly);
+            reader.setDevice(&small_webp);
+            reader.setFormat("webp");
+        }
+    }
+    const auto size = reader.size();
+    if (!size.isValid() || !size_ok(static_cast<std::uint32_t>(size.width()),
+                                    static_cast<std::uint32_t>(size.height())))
+        return {};
+    const auto image = reader.read().convertToFormat(QImage::Format_RGBA8888);
+    if (image.isNull())
+        return {};
+    DecodedImage decoded{image.width(), image.height(), {}};
+    const auto row = static_cast<std::size_t>(image.width()) * 4;
+    decoded.pixels.resize(row * static_cast<std::size_t>(image.height()));
+    for (int y = 0; y < image.height(); ++y)
+        std::memcpy(decoded.pixels.data() + static_cast<std::size_t>(y) * row,
+                    image.constScanLine(y), row);
+    return decoded;
+#else
     std::ifstream in(path, std::ios::binary);
     if (!in)
         return std::nullopt;
@@ -234,6 +274,7 @@ std::optional<DecodedImage> decode_image(const std::string& path) {
     if (got >= 12 && std::memcmp(magic, "RIFF", 4) == 0 && std::memcmp(magic + 8, "WEBP", 4) == 0)
         return decode_webp(path);
     return std::nullopt;
+#endif
 }
 
 namespace {

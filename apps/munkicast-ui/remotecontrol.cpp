@@ -26,7 +26,13 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#ifdef _WIN32
+#include <windows.h>
+
+#include <psapi.h>
+#else
 #include <sys/resource.h>
+#endif
 
 namespace munkicast::ui {
 namespace {
@@ -1390,11 +1396,21 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
     if (type == "GetStats") {
         const auto render = preview_.renderStats({}), output = preview_.outputStats();
         const QStorageInfo storage(document_.recordingDirectory());
+#ifdef _WIN32
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+            return fail(500, "Process CPU telemetry unavailable.");
+        const auto ticks = [](FILETIME t) {
+            return (std::uint64_t{t.dwHighDateTime} << 32) | t.dwLowDateTime;
+        };
+        const auto cpu = static_cast<double>(ticks(kernel) + ticks(user)) / 10000000.;
+#else
         rusage usage{};
         getrusage(RUSAGE_SELF, &usage);
         const auto cpu =
             static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
             static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000000.;
+#endif
         const auto now = std::chrono::steady_clock::now();
         static auto previousAt = now;
         static double previousCpu = cpu;
@@ -1403,12 +1419,19 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
         previousAt = now;
         previousCpu = cpu;
         double memory = 0;
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS counters{};
+        if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+            return fail(500, "Process memory telemetry unavailable.");
+        memory = static_cast<double>(counters.WorkingSetSize) / 1048576.;
+#else
         QFile status("/proc/self/status");
         if (status.open(QIODevice::ReadOnly)) {
             for (const auto& line : status.readAll().split('\n'))
                 if (line.startsWith("VmRSS:"))
                     memory = line.mid(6).simplified().split(' ').value(0).toDouble() / 1024.;
         }
+#endif
         return ok(
             {{"cpuUsage", percent},
              {"memoryUsage", memory},

@@ -3,10 +3,10 @@
 
 #include "lcomp/preview.hpp"
 
+#include "lcore/environment.hpp"
 #include "ldoc/json.hpp"
 
 #include <algorithm>
-#include <ranges>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -17,13 +17,18 @@
 #include <fcntl.h>
 #include <format>
 #include <limits>
+#include <ranges>
 #include <span>
+#ifndef _WIN32
 #include <spawn.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <utility>
 
+#ifndef _WIN32
 extern char** environ;
+#endif
 
 namespace lcomp {
 namespace {
@@ -89,56 +94,51 @@ void append_u64(std::vector<std::byte>& out, std::uint64_t v) {
     return true;
 }
 
-[[nodiscard]] std::expected<std::string, std::string> read_memfd(const lipc::Fd& fd,
+[[nodiscard]] std::expected<std::string, std::string> read_memfd(const lipc::Resource& fd,
                                                                  std::uint32_t claimed) {
     if (!fd.valid())
         return std::unexpected(std::string{"the document arrived without its buffer"});
     if (claimed > kMaxDocument)
         return std::unexpected(std::string{"a document larger than 32MB was refused"});
-    struct stat st{};
-    if (::fstat(fd.get(), &st) != 0)
-        return std::unexpected(std::format("fstat: {}", std::strerror(errno)));
-    if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) < claimed)
-        return std::unexpected(std::string{"the buffer is shorter than the message claimed"});
     if (claimed == 0)
         return std::string{};
-    void* view = ::mmap(nullptr, claimed, PROT_READ, MAP_SHARED, fd.get(), 0);
-    if (view == MAP_FAILED)
-        return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
-    std::string text{static_cast<const char*>(view), claimed};
-    ::munmap(view, claimed);
+    auto mapped = lipc::map_memory(fd, claimed, false);
+    if (!mapped)
+        return std::unexpected(mapped.error());
+    std::string text{static_cast<const char*>(*mapped), claimed};
+    lipc::unmap_memory(*mapped, claimed);
     return text;
 }
 
-[[nodiscard]] std::expected<lipc::Fd, std::string> memfd_containing(const char* name,
-                                                                    std::string_view bytes) {
+[[nodiscard]] std::expected<lipc::Resource, std::string> memfd_containing(const char* name,
+                                                                          std::string_view bytes) {
     const std::size_t n = bytes.empty() ? 1 : bytes.size();
-    auto fd = lipc::make_memfd(name, n);
+    auto fd = lipc::make_shared_memory(name, n);
     if (!fd)
         return std::unexpected(fd.error());
     if (bytes.empty())
         return std::move(*fd);
-    void* view = ::mmap(nullptr, bytes.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd->get(), 0);
-    if (view == MAP_FAILED)
-        return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
-    std::memcpy(view, bytes.data(), bytes.size());
-    ::munmap(view, bytes.size());
+    auto view = lipc::map_memory(*fd, bytes.size(), true);
+    if (!view)
+        return std::unexpected(view.error());
+    std::memcpy(*view, bytes.data(), bytes.size());
+    lipc::unmap_memory(*view, bytes.size());
     return std::move(*fd);
 }
 
-[[nodiscard]] std::expected<void, std::string> write_memfd(const lipc::Fd& fd,
+[[nodiscard]] std::expected<void, std::string> write_memfd(const lipc::Resource& fd,
                                                            std::span<const std::uint8_t> bytes) {
     if (bytes.empty())
         return {};
-    void* view = ::mmap(nullptr, bytes.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
-    if (view == MAP_FAILED)
-        return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
-    std::memcpy(view, bytes.data(), bytes.size());
-    ::munmap(view, bytes.size());
+    auto view = lipc::map_memory(fd, bytes.size(), true);
+    if (!view)
+        return std::unexpected(view.error());
+    std::memcpy(*view, bytes.data(), bytes.size());
+    lipc::unmap_memory(*view, bytes.size());
     return {};
 }
 
-[[nodiscard]] const lipc::Fd* only_fd(const lipc::Message& message) {
+[[nodiscard]] const lipc::Resource* only_fd(const lipc::Message& message) {
     return message.fds.size() == 1 ? &message.fds.front() : nullptr;
 }
 
@@ -169,7 +169,7 @@ struct Assembly {
 }
 
 struct Slot {
-    lipc::Fd fd;
+    lipc::Resource fd;
     std::int32_t width = 0;
     std::int32_t height = 0;
     bool immutable = false;
@@ -201,7 +201,7 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
         if (immutable || slot == nullptr || slot->immutable || slot->width != picture.width ||
             slot->height != picture.height) {
             const std::string name = "preview-" + id;
-            auto created = lipc::make_memfd(name.c_str(), pixels.size());
+            auto created = lipc::make_shared_memory(name.c_str(), pixels.size());
             if (!created)
                 return std::unexpected(created.error());
             if (slot == nullptr) {
@@ -216,8 +216,10 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
         }
         if (auto wrote = write_memfd(slot->fd, pixels); !wrote)
             return std::unexpected(wrote.error());
-        if (immutable && ::fcntl(slot->fd.get(), F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) != 0)
-            return std::unexpected(std::format("seal immutable frame: {}", std::strerror(errno)));
+        if (immutable) {
+            if (auto sealed = lipc::seal_memory(slot->fd); !sealed)
+                return std::unexpected(sealed.error());
+        }
     }
 
     std::vector<std::byte> payload;
@@ -241,8 +243,8 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
     append_u32(payload, picture.fps_den);
 
     if (fresh) {
-        const int raw = slot->fd.get();
-        return channel.send(payload, std::span<const int>(&raw, 1));
+        const lipc::NativeResource raw = slot->fd.get();
+        return channel.send(payload, std::span<const lipc::NativeResource>(&raw, 1));
     }
     return channel.send(payload);
 }
@@ -288,7 +290,7 @@ std::expected<void, std::string> PreviewLink::send_project(const ldoc::Project& 
 
     struct SceneBuffer {
         std::string bytes;
-        lipc::Fd fd;
+        lipc::Resource fd;
     };
 
     std::vector<SceneBuffer> scenes;
@@ -305,12 +307,12 @@ std::expected<void, std::string> PreviewLink::send_project(const ldoc::Project& 
         scenes.push_back(std::move(buffer));
     }
 
-    const auto send_doc = [this](Kind kind, std::uint32_t length, const lipc::Fd& fd) {
+    const auto send_doc = [this](Kind kind, std::uint32_t length, const lipc::Resource& fd) {
         std::vector<std::byte> payload;
         payload.push_back(static_cast<std::byte>(kind));
         append_u32(payload, length);
-        const int raw = fd.get();
-        return channel_.send(payload, std::span<const int>(&raw, 1));
+        const lipc::NativeResource raw = fd.get();
+        return channel_.send(payload, std::span<const lipc::NativeResource>(&raw, 1));
     };
 
     if (auto sent =
@@ -609,21 +611,11 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
             return std::unexpected(std::string{"a frame carried more than one buffer"});
         Mapping fresh;
         fresh.fd = std::move(message.fds.front());
-        struct stat st{};
-        if (::fstat(fresh.fd.get(), &st) != 0)
-            return std::unexpected(std::format("fstat: {}", std::strerror(errno)));
-        if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) < need)
-            return std::unexpected(std::string{"the frame buffer is shorter than the frame"});
-        const int seals = ::fcntl(fresh.fd.get(), F_GET_SEALS);
-        constexpr int immutable_seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW;
-        const bool borrow =
-            borrow_immutable_ && seals >= 0 && (seals & immutable_seals) == immutable_seals;
-        // Establish page tables on the receiver thread, before GPU upload reads
-        // the frame. Thousands of minor faults otherwise land on the render path.
-        fresh.view = ::mmap(nullptr, need, PROT_READ, MAP_SHARED | (borrow ? MAP_POPULATE : 0),
-                            fresh.fd.get(), 0);
-        if (fresh.view == MAP_FAILED)
-            return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
+        const bool borrow = borrow_immutable_ && lipc::memory_is_immutable(fresh.fd);
+        auto view = lipc::map_memory(fresh.fd, need, false, borrow);
+        if (!view)
+            return std::unexpected(view.error());
+        fresh.view = *view;
         fresh.bytes = need;
         if (borrow) {
             auto lease = std::make_shared<Mapping>(std::move(fresh));
@@ -857,7 +849,7 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                 total.missed += static_cast<std::uint64_t>(budgets) - 1;
             }
             ++total.frames;
-            if (std::getenv("MUNKICAST_BENCHMARK") && total.frames % 120 == 0)
+            if (!lc::environment("MUNKICAST_BENCHMARK").empty() && total.frames % 120 == 0)
                 std::fprintf(stderr, "render %s: %.3f ms average, %llu frames, %llu missed\n",
                              canvas.name.c_str(),
                              static_cast<double>(total.ns) / static_cast<double>(total.frames) /
@@ -1073,7 +1065,7 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                 assembly.error = "a document message was cut short";
                 continue;
             }
-            const lipc::Fd* fd = only_fd(*message);
+            const lipc::Resource* fd = only_fd(*message);
             if (fd == nullptr) {
                 assembly.error = "a document message arrived without its buffer";
                 continue;
@@ -1154,8 +1146,9 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
     }
 }
 
+#ifndef _WIN32
 std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& exe,
-                                                 lipc::Fd child_end) {
+                                                 lipc::Resource child_end) {
     if (!child_end.valid())
         return std::unexpected(std::string{"there is no channel to hand the renderer"});
     if (exe.empty())
@@ -1198,5 +1191,7 @@ std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& ex
         return std::unexpected(std::format("could not start the renderer: {}", std::strerror(rc)));
     return pid;
 }
+
+#endif
 
 } // namespace lcomp

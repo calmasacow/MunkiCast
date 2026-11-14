@@ -94,14 +94,15 @@ Item {
                             width: parent.width
                             spacing: 8
                             DialogButton {
-                                text: qsTr("Add stinger…")
+                                text: Qt.platform.os === "windows" ? qsTr("Stingers unavailable on Windows") : qsTr("Add stinger…")
+                                enabled: Qt.platform.os !== "windows"
                                 objectName: "addStinger"
                                 onClicked: stingerSetup.open(deck.deckId)
                             }
                             DialogButton {
                                 text: qsTr("Edit…"); minimumWidth: 60
                                 objectName: "editStinger"
-                                enabled: !!deck.stinger.sourceId
+                                enabled: Qt.platform.os !== "windows" && !!deck.stinger.sourceId
                                 onClicked: stingerSetup.open(deck.deckId, true)
                             }
                             DialogButton {

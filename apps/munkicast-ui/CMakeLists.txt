@@ -12,7 +12,19 @@
 # desktop portal's OpenFile, and this machine's portal config sends that to Omanta. Qt's own
 # dialog is not used. Widgets is here for QColorDialog, which the colour field opens. That
 # dialog already has the picker and the custom-colour slots, so they are not rebuilt here.
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core DBus Gui Network Qml Quick QuickControls2 QuickShapes Widgets WebEngineQuick)
+if(WIN32)
+    set(platform_main main_win32.cpp)
+    set(platform_dialog filedialog_win32.cpp)
+    set(platform_telemetry telemetry_win32.cpp)
+    set(platform_websocket replaywebsocket_unavailable.cpp)
+else()
+    set(platform_main main.cpp)
+    set(platform_dialog filedialog.cpp)
+    set(platform_telemetry telemetry.cpp)
+    set(platform_websocket replaywebsocket.cpp)
+    find_package(Qt6 REQUIRED COMPONENTS DBus QuickShapes)
+endif()
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Widgets WebEngineQuick)
 
 qt_standard_project_setup(REQUIRES 6.5)
 
@@ -21,7 +33,7 @@ qt_add_executable(munkicast-ui
     mcpserver.hpp
     remotecontrol.cpp
     remotecontrol.hpp
-    replaywebsocket.cpp
+    ${platform_websocket}
     replaywebsocket.hpp
     connectors.cpp
     connectors.hpp
@@ -30,7 +42,7 @@ qt_add_executable(munkicast-ui
     countdowns.cpp
     colourdialog.cpp
     colourdialog.hpp
-    filedialog.cpp
+    ${platform_dialog}
     filedialog.hpp
     document.cpp
     filters.cpp
@@ -43,13 +55,14 @@ qt_add_executable(munkicast-ui
     shortcuts.hpp
     layoutmodels.cpp
     layoutmodels.hpp
-    main.cpp
+    ${platform_main}
     preview.cpp
     preferences.cpp
     preferences.hpp
     preview.hpp
     rowmodel.hpp
-    telemetry.cpp
+    ${platform_telemetry}
+    telemetry.hpp
     theme.cpp
     theme.hpp
     workspace.cpp
@@ -153,19 +166,19 @@ target_link_libraries(munkicast-ui PRIVATE
     munkicast::lsession
     munkicast::ltheme
     Qt6::Network
-    Qt6::DBus
     Qt6::Gui
     Qt6::Quick
-    Qt6::QuickShapes
     Qt6::Widgets
     Qt6::WebEngineQuick
 )
 
 # The shell spawns this. A path baked in at build time is the one the self-check runs, rather
 # than whatever happens to be first on PATH.
-target_compile_definitions(munkicast-ui PRIVATE
-    MUNKICAST_RENDER_EXE="$<TARGET_FILE:munkicast-render>")
-if(NOT MUNKICAST_USE_SYSTEM_FFMPEG)
+if(NOT WIN32)
+    target_compile_definitions(munkicast-ui PRIVATE
+        MUNKICAST_RENDER_EXE="$<TARGET_FILE:munkicast-render>")
+endif()
+if(NOT WIN32 AND NOT MUNKICAST_USE_SYSTEM_FFMPEG)
     target_compile_definitions(munkicast-ui PRIVATE
         MUNKICAST_FFMPEG_BIN_DIR="${MUNKICAST_FFMPEG_PREFIX}/bin")
 endif()
@@ -175,11 +188,11 @@ add_dependencies(munkicast-ui munkicast-render)
 # and -Werror on a CI build would fail on them rather than on anything we wrote.
 set_source_files_properties(
     "${CMAKE_CURRENT_BINARY_DIR}/munkicast-ui_qmltyperegistrations.cpp"
-    PROPERTIES COMPILE_OPTIONS "-w"
+    PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>"
 )
 
 # The headless self-check: load the real QML tree, drive the real gestures, touch no screen.
-if(MUNKICAST_BUILD_TESTS)
+if(MUNKICAST_BUILD_TESTS AND NOT WIN32)
     add_test(NAME panel_loading_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-panels)
     set_tests_properties(panel_loading_self_check PROPERTIES TIMEOUT 90 LABELS "needs-qt-threads"
         ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
@@ -235,10 +248,19 @@ qt_add_resources(munkicast-ui destination_icons PREFIX "/destinations"
     BASE "${PROJECT_SOURCE_DIR}/docs/streaming-destination-icons"
     FILES "${PROJECT_SOURCE_DIR}/docs/streaming-destination-icons/destinations.csv" ${destination_icons})
 
+if(NOT WIN32)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SOUP REQUIRED IMPORTED_TARGET libsoup-3.0)
 pkg_check_modules(MSGPACK REQUIRED IMPORTED_TARGET msgpack-c)
-target_link_libraries(munkicast-ui PRIVATE PkgConfig::SOUP PkgConfig::MSGPACK)
+target_link_libraries(munkicast-ui PRIVATE PkgConfig::SOUP PkgConfig::MSGPACK Qt6::DBus Qt6::QuickShapes)
+else()
+    target_link_libraries(munkicast-ui PRIVATE psapi)
+    target_sources(munkicast-ui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/windows.manifest")
+    if(MUNKICAST_BUILD_TESTS)
+        add_test(NAME windows_shell_self_check COMMAND munkicast-ui --check)
+        set_tests_properties(windows_shell_self_check PROPERTIES TIMEOUT 90)
+    endif()
+endif()
 
 target_compile_definitions(munkicast-ui PRIVATE
     MUNKICAST_REPLAY_CHECK_SCRIPT="${CMAKE_SOURCE_DIR}/tests/unit/check_replay_websocket.py")
@@ -246,7 +268,7 @@ target_compile_definitions(munkicast-ui PRIVATE
 qt_add_resources(munkicast-ui remote_protocol PREFIX "/remote" FILES data/remote-protocol.json)
 
 # Integration checks use Node's built-in runner; C++ builds do not install npm packages.
-if(MUNKICAST_BUILD_TESTS)
+if(MUNKICAST_BUILD_TESTS AND NOT WIN32)
     find_program(MUNKICAST_NODE node)
     if(MUNKICAST_NODE AND EXISTS "${CMAKE_SOURCE_DIR}/integrations/companion/node_modules")
         add_test(NAME companion_controls COMMAND "${MUNKICAST_NODE}" --test
@@ -259,4 +281,14 @@ if(MUNKICAST_BUILD_TESTS)
         add_test(NAME mcp_schema COMMAND "${MUNKICAST_NODE}" --test
             "${CMAKE_SOURCE_DIR}/integrations/mcp/test.js")
     endif()
+endif()
+
+if(MSVC)
+    # Qt 6.8 qmlcachegen instantiates unreachable QVariant/QJSValue conversion branches.
+    get_target_property(ui_sources munkicast-ui SOURCES)
+    foreach(source IN LISTS ui_sources)
+        if(source MATCHES "[/]qmlcache[/].*cpp$")
+            set_source_files_properties("${source}" PROPERTIES COMPILE_OPTIONS /wd4702)
+        endif()
+    endforeach()
 endif()

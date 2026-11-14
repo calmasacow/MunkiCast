@@ -3,15 +3,14 @@
 //
 // Theme tokens and Omarchy theme following.
 
+#include "lcore/atomic_file.hpp"
+#include "lcore/ulid.hpp"
+#include "ltest.hpp"
 #include "ltheme/omarchy.hpp"
 #include "ltheme/palette.hpp"
 
-#include "lcore/atomic_file.hpp"
-#include "ltest.hpp"
-
 #include <algorithm>
 #include <filesystem>
-#include <unistd.h>
 
 using namespace ltheme;
 
@@ -21,7 +20,7 @@ class ScratchDir {
 public:
     ScratchDir() {
         path_ = std::filesystem::temp_directory_path() /
-                std::format("munkicast-ltheme-{}", ::getpid());
+                std::format("munkicast-ltheme-{}", lc::Ulid::generate().to_string());
         std::error_code ec;
         std::filesystem::remove_all(path_, ec);
         std::filesystem::create_directories(path_ / "current" / "theme", ec);

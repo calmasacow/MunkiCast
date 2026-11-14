@@ -402,6 +402,7 @@ Item {
     }
 
     function projectorRows() {
+        if (Qt.platform.os === "windows") return [{text: qsTr("Projectors unavailable in the Windows MVP"), enabled: false}];
         function choices(preview) {
             const children = [overlay.row(qsTr("Windowed"), "", true,
                 () => Preview.openProjector(overlay.canvasId, preview, false, "")),

@@ -11,8 +11,11 @@
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <sys/mman.h>
+#ifndef _WIN32
 #include <sys/types.h>
+#endif
+#include "lipc/process.hpp"
+
 #include <utility>
 #include <vector>
 
@@ -169,7 +172,7 @@ class PreviewLink {
 
     [[nodiscard]] bool valid() const { return channel_.valid(); }
 
-    [[nodiscard]] int poll_fd() const { return channel_.poll_fd(); }
+    [[nodiscard]] lipc::NativeResource poll_fd() const { return channel_.poll_fd(); }
 
     /// Block until the renderer's hello arrives, or `timeout_ms` passes. A negative timeout
     /// waits forever. The version has to be `kPreviewProtocol`.
@@ -204,7 +207,7 @@ class PreviewLink {
   private:
     /// A mapping of one canvas's frame buffer. Move-only: the view is unmapped exactly once.
     struct Mapping {
-        lipc::Fd fd;
+        lipc::Resource fd;
         void* view = nullptr;
         std::size_t bytes = 0;
 
@@ -229,8 +232,8 @@ class PreviewLink {
         ~Mapping() { reset(); }
 
         void reset() noexcept {
-            if (view != nullptr && view != MAP_FAILED)
-                ::munmap(view, bytes);
+            if (view != nullptr)
+                lipc::unmap_memory(view, bytes);
             view = nullptr;
             bytes = 0;
             fd.close();
@@ -309,8 +312,13 @@ serve_preview(lipc::Channel channel, FrameSource frames = {}, FramesDone done = 
 /// a fork there can only call async-signal-safe functions. The child's descriptor is 3, named
 /// by `MUNKICAST_CHANNEL_FD`, so it does not depend on which number this process happened to
 /// hold.
+#ifdef _WIN32
+[[nodiscard]] std::expected<lipc::ChildProcess, std::string>
+spawn_renderer(const std::filesystem::path& exe, lipc::Resource child_end);
+#else
 [[nodiscard]] std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& exe,
-                                                               lipc::Fd child_end);
+                                                               lipc::Resource child_end);
+#endif
 
 /// True when `send` failed because the socket buffer is full rather than because the peer died.
 /// The text is what `lipc` reports; the two are different failures and the caller has to treat

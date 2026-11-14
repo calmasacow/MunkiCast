@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: MunkiCast contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "lcapture/desktop_win32.hpp"
+#include "lcomp/countdown.hpp"
+#include "lcomp/preview.hpp"
+#include "lencode/native_recorder.hpp"
+
+#include <QCoreApplication>
+#include <charconv>
+#include <cstdio>
+#include <map>
+#include <mfapi.h>
+#include <set>
+
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    if (argc != 2 || !std::string_view(argv[1]).starts_with("--channel-handle="))
+        return 2;
+    const auto spec = std::string_view(argv[1]).substr(17);
+    std::uintptr_t value = 0;
+    const auto parsed = std::from_chars(spec.data(), spec.data() + spec.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != spec.data() + spec.size() || !value)
+        return 2;
+    const auto handle = reinterpret_cast<HANDLE>(value);
+    if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0))
+        return 2;
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com))
+        return 3;
+    const auto media = MFStartup(MF_VERSION);
+    if (FAILED(media)) {
+        CoUninitialize();
+        return 3;
+    }
+    int result = 0;
+    try {
+        lipc::Channel channel{lipc::Resource{handle}};
+
+        struct Capture {
+            std::string output, error;
+            std::unique_ptr<munkicast::capture::DesktopCapture> device;
+            std::chrono::steady_clock::time_point retry;
+        };
+
+        std::map<std::string, Capture> captures;
+        std::set<std::string> touched;
+        const lcomp::FrameSource frames =
+            [&](const ldoc::Source& source) -> lcomp::CapturedPicture {
+            if (source.type != "source.screen")
+                return {};
+            const auto key = source.id.to_string();
+            touched.insert(key);
+            auto& capture = captures[key];
+            const auto output = lcomp::timer_text(source.settings, "output");
+            if (!lcomp::timer_flag(source.settings, "captureConsent")) {
+                capture.device.reset();
+                capture.error = "Screen capture requires consent in source settings";
+                return {};
+            }
+            if (lcomp::timer_flag(source.settings, "showCursor")) {
+                capture.device.reset();
+                capture.error = "Cursor composition is unavailable in the Windows MVP";
+                return {};
+            }
+            if (output != capture.output) {
+                capture.device.reset();
+                capture.output = output;
+                capture.retry = {};
+            }
+            if (!capture.device) {
+                if (std::chrono::steady_clock::now() < capture.retry)
+                    return {};
+                capture.retry = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                auto opened = munkicast::capture::DesktopCapture::open(output);
+                if (!opened) {
+                    capture.error = opened.error();
+                    return {};
+                }
+                capture.device = std::move(*opened);
+            }
+            auto frame = capture.device->frame(capture.error);
+            if (!frame) {
+                if (!capture.error.empty())
+                    capture.device.reset();
+                return {};
+            }
+            lcomp::CapturedPicture picture;
+            picture.width = frame->width;
+            picture.height = frame->height;
+            picture.pixels = frame->pixels.data();
+            picture.size = frame->pixels.size();
+            picture.owner = std::move(frame);
+            return picture;
+        };
+        lencode::NativeRecorder recorder;
+        lcomp::RecordHooks recording;
+        recording.control = [&](const auto& r, const auto& p) { return recorder.control(r, p); };
+        recording.wants = [&](const auto& id) { return recorder.wants(id); };
+        recording.frame = [&](const auto& id, const auto& p, auto time) {
+            return recorder.frame(id, p, time);
+        };
+        const auto served = lcomp::serve_preview(
+            std::move(channel), frames,
+            [&] {
+                std::erase_if(captures,
+                              [&](const auto& item) { return !touched.contains(item.first); });
+                touched.clear();
+            },
+            {}, {}, {}, {}, recording,
+            [&] {
+                std::vector<lcomp::CaptureState> states;
+                for (const auto& [key, capture] : captures)
+                    if (auto id = ldoc::Id::parse(key))
+                        states.push_back({*id, 0, 0, capture.error});
+                return states;
+            });
+        if (!served) {
+            std::fprintf(stderr, "renderer: %s\n", served.error().c_str());
+            result = 1;
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "renderer: %s\n", error.what());
+        result = 1;
+    } catch (...) {
+        result = 1;
+    }
+    MFShutdown();
+    CoUninitialize();
+    return result;
+}

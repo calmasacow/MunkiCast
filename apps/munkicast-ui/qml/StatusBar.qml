@@ -30,7 +30,7 @@ Rectangle {
 
         Text {
             anchors.verticalCenter: parent.verticalCenter
-            text: Theme.name
+            text: Qt.platform.os === "windows" ? qsTr("Windows MVP · video only") : Theme.name
             font.pixelSize: 11
             color: Theme.c.accent
         }

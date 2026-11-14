@@ -30,7 +30,9 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 #include <thread>
 #include <utility>
 #include <vector>
@@ -96,7 +98,11 @@ struct Preview::State {
 
 struct Preview::Link {
     std::optional<lcomp::PreviewLink> channel;
+#ifdef _WIN32
+    lipc::ChildProcess child;
+#else
     pid_t child = -1;
+#endif
     QSocketNotifier* write = nullptr;
     bool alive = false;
     bool in_flight = false;
@@ -500,6 +506,10 @@ QVariantList Preview::projectorScreens() const {
 
 bool Preview::openProjector(const QString& canvasId, bool preview, bool fullscreen,
                             const QString& screen) {
+#ifdef _WIN32
+    emit notice(QStringLiteral("Unavailable in the Windows MVP."));
+    return false;
+#endif
     if (!link_ || !link_->alive) {
         report(QStringLiteral("The renderer is unavailable."));
         return false;
@@ -870,7 +880,12 @@ void Preview::start() {
         report(QString::fromStdString(pid.error()));
         return;
     }
+#ifdef _WIN32
+    ends->first.set_peer_process(pid->id);
+    link_->child = std::move(*pid);
+#else
     link_->child = *pid;
+#endif
     link_->channel.emplace(std::move(ends->first));
     // Before the notifier exists, so it cannot take the hello this call is waiting for.
     const auto hello = link_->channel->take_hello(2000);
@@ -879,9 +894,11 @@ void Preview::start() {
         return;
     }
     link_->alive = true;
+#ifndef _WIN32
     link_->write = new QSocketNotifier(link_->channel->poll_fd(), QSocketNotifier::Write, this);
     link_->write->setEnabled(false);
     QObject::connect(link_->write, &QSocketNotifier::activated, this, [this] { on_writable(); });
+#endif
     // Receive, decode and copy pixels here, off the UI thread: a 4K frame copy and its QImage
     // used to sit between the UI's own paints. Events are posted back in order. `link` guards
     // against delivery after lose()/restart() replaced the link.
@@ -926,7 +943,10 @@ void Preview::try_send() {
                           : link_->channel->send_project(link_->pending, preview_edge_);
     if (!sent) {
         if (lcomp::send_would_block(sent.error())) {
-            link_->write->setEnabled(true);
+            if (link_->write)
+                link_->write->setEnabled(true);
+            else
+                QTimer::singleShot(5, this, &Preview::on_writable);
             return;
         }
         lose(QString::fromStdString(sent.error()));
@@ -1180,6 +1200,10 @@ void Preview::startRecording(const QString& encodeId, const QString& path) {
 }
 
 void Preview::startStreaming(const QString& outputId) {
+#ifdef _WIN32
+    emit notice(QStringLiteral("Unavailable in the Windows MVP."));
+    return;
+#endif
     if (streaming_ || recording_pending_)
         return;
     const auto id = ldoc::Id::parse(outputId.toStdString());
@@ -1305,6 +1329,10 @@ void Preview::syncReplay() {
 }
 
 void Preview::startReplay() {
+#ifdef _WIN32
+    emit notice(QStringLiteral("Unavailable in the Windows MVP."));
+    return;
+#endif
     if (replay_ || recording_pending_) return;
     const auto output = std::find_if(latest_.outputs.begin(), latest_.outputs.end(),
         [](const auto& o) { return o.destination.kind == ldoc::DestinationKind::Replay && o.enabled; });
@@ -1381,7 +1409,11 @@ void Preview::lose(const QString& why) {
     // to reap, so "not alive" on its own is not "already gone".
     if (!link_)
         return;
+#ifdef _WIN32
+    if (!link_->alive && !link_->child.process.valid() && !link_->channel)
+#else
     if (!link_->alive && link_->child <= 0 && !link_->channel)
+#endif
         return;
     if (key_lookup_) {
         key_lookup_->disconnect(this);
@@ -1443,6 +1475,15 @@ void Preview::restart() {
 }
 
 void Preview::reap(bool patient) {
+#ifdef _WIN32
+    if (!link_ || !link_->child.process.valid())
+        return;
+    if (!link_->child.wait(patient ? 500 : 50)) {
+        link_->child.terminate();
+        link_->child.wait(1000);
+    }
+    link_->child = {};
+#else
     if (!link_ || link_->child <= 0)
         return;
     const pid_t child = link_->child;
@@ -1468,6 +1509,7 @@ void Preview::reap(bool patient) {
             ::waitpid(child, &status, 0);
         }
     }
+#endif
 }
 
 } // namespace munkicast::ui

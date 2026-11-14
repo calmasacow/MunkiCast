@@ -8,6 +8,17 @@
 # The encode target is still a Vulkan composite in the render process; this library does not
 # own a device.
 
+if(WIN32)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Gui)
+    add_library(lcomp STATIC src/composite.cpp src/filters.cpp src/lut.cpp src/image.cpp
+        src/preview.cpp src/process_win32.cpp src/vst_unavailable.cpp)
+    add_library(munkicast::lcomp ALIAS lcomp)
+    target_include_directories(lcomp PUBLIC include)
+    target_link_libraries(lcomp PUBLIC munkicast::flags munkicast::ldoc munkicast::lipc
+        PRIVATE Qt6::Gui)
+    return()
+endif()
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBPNG  REQUIRED IMPORTED_TARGET libpng)
 pkg_check_modules(LIBJPEG REQUIRED IMPORTED_TARGET libjpeg)

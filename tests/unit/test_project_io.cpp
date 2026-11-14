@@ -16,7 +16,6 @@
 #include <string>
 #include <vector>
 
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace ldoc;
@@ -26,7 +25,8 @@ namespace {
 class ScratchDir {
 public:
     explicit ScratchDir(std::string_view tag) {
-        path_ = fs::temp_directory_path() / std::format("munkicast-io-{}-{}", ::getpid(), tag);
+        path_ = fs::temp_directory_path() /
+                std::format("munkicast-io-{}-{}", lc::Ulid::generate().to_string(), tag);
         std::error_code ec;
         fs::remove_all(path_, ec);
         fs::create_directories(path_, ec);

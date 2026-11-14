@@ -2,9 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "document.hpp"
-#include <QPointer>
-#include <QJsonArray>
-#include <QJsonDocument>
 
 #include "assetcache.hpp"
 #include "lcomp/composite.hpp"
@@ -16,6 +13,9 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
@@ -34,6 +34,7 @@
 #include <lcore/log.hpp>
 #include <set>
 #include <span>
+#include <unordered_set>
 
 namespace munkicast::ui {
 namespace {
@@ -78,6 +79,10 @@ ldoc::Project Document::studioProject(std::string name) {
     destination.id = ldoc::Id::generate();
     destination.name = "Main";
     destination.encode = encode.id;
+#ifdef _WIN32
+    destination.name = "Recording";
+    destination.destination.kind = ldoc::DestinationKind::File;
+#endif
     p.encodes.push_back(std::move(encode));
     p.outputs.push_back(std::move(destination));
     return p;
@@ -1496,6 +1501,9 @@ ldoc::Encode Document::defaultEncode(const ldoc::Canvas& canvas) {
     e.id = ldoc::Id::generate();
     e.canvas = canvas.id;
     e.name = canvas.name + " Output";
+#ifdef _WIN32
+    e.encoder.implementation = "mediafoundation";
+#else
     e.encoder.preset = "medium";
     e.encoder.extra = {{"x264.custom_buffer", false}, {"x264.buffer_kbps", std::int64_t{6000}},
         {"x264.profile", std::string{"main"}}, {"x264.tune", std::string{"film"}},
@@ -1506,6 +1514,7 @@ ldoc::Encode Document::defaultEncode(const ldoc::Canvas& canvas) {
                                   (vertical ? 1920.0 : 1080.0) / canvas.height});
     e.rescale = ldoc::Vec2{std::max(2.0, std::floor(canvas.width * scale / 2) * 2),
                           std::max(2.0, std::floor(canvas.height * scale / 2) * 2)};
+#endif
     return e;
 }
 
@@ -2062,6 +2071,17 @@ constexpr FieldSpec kColour[] = {
 // chosen here: a Wayland client is not told what is on the machine and may not pick for itself
 // (ADR-0003). That is a property of the platform, not a gap in this build, so it is stated as
 // such rather than left as an empty dropdown.
+#ifdef _WIN32
+constexpr FieldSpec kScreen[] = {
+    {"",
+     "Windows Desktop Duplication: select an SDR, unrotated display. Cursor composition is "
+     "unavailable. Applying these settings turns off the cursor and always stops capture while "
+     "hidden.",
+     "note"},
+    {"output", "Screen", "choice"},
+    {"captureConsent", "Allow this project to capture the selected screen", "bool", "", false},
+};
+#else
 constexpr FieldSpec kScreen[] = {
     // The note this replaces said a Wayland client cannot choose a screen for itself. That was
     // true when the portal was the only backend; ADR-0011 then measured both and made
@@ -2077,6 +2097,8 @@ constexpr FieldSpec kScreen[] = {
     {"showCursor", "Show the cursor", "bool", "", true},
     {"pauseWhenHidden", "Stop capturing while the source is not on screen", "bool", "", true},
 };
+
+#endif
 
 constexpr FieldSpec kWindow[] = {
     {"", "Capture a window through the Wayland compositor. Game Capture uses this same path. "
@@ -2410,6 +2432,15 @@ QVariantList Document::sourceTypes() const {
         m["title"] = QString::fromLatin1(e.title);
         m["icon"] = QString::fromUtf8(e.icon);
         m["selfContained"] = ldoc::is_self_contained(e.id);
+#ifdef _WIN32
+        m["available"] =
+            QStringList{"source.color", "source.image", "source.screen", "source.clone"}.contains(
+                m["id"].toString());
+        if (!m["available"].toBool()) {
+            m["title"] = m["title"].toString() + QStringLiteral(" (unavailable on Windows)");
+            m["reason"] = QStringLiteral("Unavailable in the Windows MVP");
+        }
+#endif
         out.append(m);
     }
     return out;
@@ -2439,6 +2470,14 @@ const ldoc::AudioRouting* source_audio(const ldoc::Project& project, const ldoc:
 } // namespace
 
 void Document::addNewSourceToScene(const QString& name, const QString& type, bool visible) {
+#ifdef _WIN32
+    if (!QStringList{"source.color", "source.image", "source.screen", "source.clone"}.contains(
+            type)) {
+        emit notice(QStringLiteral("This source type is unavailable in the Windows MVP."));
+        return;
+    }
+#endif
+
     const ldoc::Scene* scene = current_scene();
     if (!scene) {
         emit notice(QStringLiteral("There is no scene to add a source to."));
@@ -2829,6 +2868,13 @@ void Document::applySourceSettings(const QString& id, const QString& name,
         }
     }
 
+#ifdef _WIN32
+    if (copy.type == "source.screen") {
+        copy.settings.insert_or_assign("showCursor", false);
+        copy.settings.insert_or_assign("pauseWhenHidden", true);
+    }
+#endif
+
     if (copy.type == "source.clone") {
         auto candidate = session_->project();
         for (auto& source : candidate.sources)
@@ -2871,6 +2917,13 @@ void Document::applySourceSettings(const QString& id, const QString& name,
 }
 
 void Document::addSource(const QString& name, const QString& type) {
+#ifdef _WIN32
+    if (!QStringList{"source.color", "source.image", "source.screen", "source.clone"}.contains(
+            type)) {
+        emit notice(QStringLiteral("This source type is unavailable in the Windows MVP."));
+        return;
+    }
+#endif
     if (type.isEmpty())
         return;
     ldoc::Source src;
@@ -3518,12 +3571,17 @@ QVariantList Document::codecs() const {
         const char* impl;
         const char* title;
     };
+
     static constexpr Entry kCodecs[] = {
-        {"h264", "nvenc", "H.264 (NVENC)"},    {"h264", "qsv", "H.264 (QuickSync)"},
-        {"h264", "vaapi", "H.264 (VAAPI)"},    {"h264", "x264", "H.264 (x264)"},
-        {"hevc", "nvenc", "HEVC (NVENC)"},     {"hevc", "qsv", "HEVC (QuickSync)"},
-        {"av1", "nvenc", "AV1 (NVENC)"},       {"av1", "qsv", "AV1 (QuickSync)"},
+#ifdef _WIN32
+        {"h264", "mediafoundation", "H.264 (Windows Media Foundation; checked at start)"},
+#else
+        {"h264", "nvenc", "H.264 (NVENC)"}, {"h264", "qsv", "H.264 (QuickSync)"},
+        {"h264", "vaapi", "H.264 (VAAPI)"}, {"h264", "x264", "H.264 (x264)"},
+        {"hevc", "nvenc", "HEVC (NVENC)"},  {"hevc", "qsv", "HEVC (QuickSync)"},
+        {"av1", "nvenc", "AV1 (NVENC)"},    {"av1", "qsv", "AV1 (QuickSync)"},
         {"av1", "svt-av1", "AV1 (SVT)"},
+#endif
     };
     QVariantList out;
     for (const Entry& e : kCodecs) {
@@ -3567,6 +3625,11 @@ void Document::setStingerTiming(const QString& deckId, int cutMs, int durationMs
 
 bool Document::saveStinger(const QString& deckId, const QString& name, const QString& path,
                             int cutMs, int durationMs, const QString& sourceId) {
+#ifdef _WIN32
+    emit notice(QStringLiteral("Stinger media is unavailable in the Windows MVP."));
+    return false;
+#endif
+
     const auto id = parse_id(deckId);
     const auto& project = session_->project();
     const auto deck = std::ranges::find(project.decks, id.value_or(ldoc::Id{}), &ldoc::Deck::id);
@@ -3905,8 +3968,12 @@ QString Document::recordingEncodeId() const {
         if (o.destination.kind != ldoc::DestinationKind::File)
             continue;
         const auto* video = p.encode(o.encode);
+#ifdef _WIN32
+        if (video && p.canvas(video->canvas) && !o.audio_encode)
+#else
         const auto* audio = o.audio_encode ? p.audio_encode(*o.audio_encode) : nullptr;
         if (video && p.canvas(video->canvas) && audio && p.bus(audio->bus))
+#endif
             return id_str(o.encode);
         return {};
     }
@@ -4437,9 +4504,13 @@ QString Document::recordingPathFor(const QString& encodeId) const {
     name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("-"));
     if (name.isEmpty())
         name = QStringLiteral("recording");
-    // ponytail: MKV is the recording container; expose a format choice when another is needed.
-    return qstr((base / QStringLiteral("%1-%2-%3.mkv")
-                           .arg(name, stamp, id_str(ldoc::Id::generate())).toStdString()).string());
+#ifdef _WIN32
+    const auto filename = QStringLiteral("%1-%2-%3.mp4");
+#else
+    const auto filename = QStringLiteral("%1-%2-%3.mkv");
+#endif
+    return qstr(
+        (base / filename.arg(name, stamp, id_str(ldoc::Id::generate())).toStdString()).string());
 }
 
 QString Document::encodeCanvasOf(const QString& encodeId) const {

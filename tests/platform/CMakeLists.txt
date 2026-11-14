@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: MunkiCast contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.28...4.4)
+project(MunkiCastPlatformChecks LANGUAGES C CXX)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+    message(FATAL_ERROR "Use an out-of-source build directory")
+endif()
+
+# Focused platform checks, not an alternative product build.
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+include(../../cmake/MunkiCastFlags.cmake)
+if(WIN32)
+    include(../../cmake/WindowsDependencies.cmake)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui)
+endif()
+enable_testing()
+add_subdirectory(../../libs/lcore lcore)
+add_subdirectory(../../libs/ldoc ldoc)
+add_subdirectory(../../libs/llayout llayout)
+add_subdirectory(../../libs/lsession lsession)
+add_subdirectory(../../libs/ltheme ltheme)
+add_subdirectory(../../libs/lipc lipc)
+add_subdirectory(../../libs/lcomp lcomp)
+include(../../cmake/PortableTests.cmake)

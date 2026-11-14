@@ -36,6 +36,17 @@ option(MUNKICAST_BUILD_TESTS "Build tests"                        ON)
 set(MUNKICAST_DEPS "auto" CACHE STRING "Dependency strategy: system|vcpkg|auto")
 option(MUNKICAST_USE_SYSTEM_FFMPEG "Use system FFmpeg instead of the pinned local build" OFF)
 
+if(WIN32)
+    include(WindowsProduct)
+    return()
+endif()
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR
+        "The application currently requires Linux backends. Native Windows port status and "
+        "focused platform checks: docs/windows-x64-port.md")
+endif()
+
 # FindPkgConfig caches results across environment changes. Switching engines must re-probe.
 if(NOT "${MUNKICAST_CONFIGURED_SYSTEM_FFMPEG}" STREQUAL "${MUNKICAST_USE_SYSTEM_FFMPEG}")
     get_cmake_property(pkg_cache_variables CACHE_VARIABLES)
@@ -62,11 +73,6 @@ if(NOT MUNKICAST_USE_SYSTEM_FFMPEG)
 endif()
 
 include(MunkiCastFlags)
-
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR
-        "Only Linux is supported at this stage. macOS and Windows arrive in Phase 3 (see the plan).")
-endif()
 
 if(MUNKICAST_BUILD_TESTS)
     enable_testing()

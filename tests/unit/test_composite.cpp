@@ -822,4 +822,13 @@ LTEST_CASE(source_clones_share_capture_identity_and_reject_cycles) {
     CHECK(ldoc::has_audio(project.sources[1]));
 }
 
+#ifdef _WIN32
+#include <QCoreApplication>
+
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    return ltest::run_all("composite");
+}
+#else
 LTEST_MAIN("composite")
+#endif

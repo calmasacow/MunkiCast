@@ -15,6 +15,7 @@ function(munkicast_unit_test name)
 endfunction()
 
 munkicast_unit_test(test_actions          munkicast::lsession)
+munkicast_unit_test(test_atomic_file      munkicast::lcore)
 munkicast_unit_test(test_capture          munkicast::lcapture)
 munkicast_unit_test(test_video            munkicast::lcapture)
 munkicast_unit_test(test_audio            munkicast::lcapture)

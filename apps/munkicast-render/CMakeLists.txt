@@ -1,3 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+if(WIN32)
+    add_executable(munkicast-render main_win32.cpp)
+    target_link_libraries(munkicast-render PRIVATE munkicast::lencode munkicast::lcapture Qt6::Core)
+    target_sources(munkicast-render PRIVATE "${PROJECT_SOURCE_DIR}/apps/munkicast-ui/windows.manifest")
+    return()
+endif()
 # SPDX-FileCopyrightText: MunkiCast contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #

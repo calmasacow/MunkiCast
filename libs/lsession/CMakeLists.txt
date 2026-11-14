@@ -8,7 +8,9 @@
 # against a document it holds directly and the split becomes a rewrite rather than a change of
 # transport. LocalSession implements it in-process today; an lipc proxy implements it later.
 
-find_package(tomlplusplus CONFIG REQUIRED)
+if(NOT TARGET tomlplusplus::tomlplusplus)
+    find_package(tomlplusplus CONFIG REQUIRED)
+endif()
 
 add_library(lsession STATIC
     src/actions.cpp

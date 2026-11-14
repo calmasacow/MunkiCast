@@ -1,2 +1,4 @@
 # Unified patch context lines intentionally contain a single space.
 *.patch -whitespace
+# Golden JSON is compared byte-for-byte with the serializer on every platform.
+*.json text eol=lf
