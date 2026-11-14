@@ -33,8 +33,8 @@ Implemented paths:
 
 Window/game capture, Blackmagic SDK capture, device audio monitoring, system/browser audio,
 VST selection and projectors remain unavailable in this macOS build. Existing projects retain
-those sources/settings and report unsupported paths. Broader hardware media acceptance,
-GPU-resident encoder input and release signing remain later gates.
+those sources/settings and report unsupported paths. Broader hardware media acceptance and
+release signing remain later gates.
 
 ## Metal scene composition
 
@@ -50,13 +50,18 @@ their filter semantics are preserved. Unsupported devices or Metal failures fall
 after a device/command failure. Offscreen checks default to CPU unless GPU is explicitly required.
 Working textures are reused per canvas and bounded to 512 MiB per frame.
 
-Source upload and preview/recording readback still copy host pixels. The preview transport and
-VideoToolbox encoder remain compatible with host RGBA; this is GPU composition with hardware
-encoding, with a host transfer between those stages. Native capture-texture import, Metal filter
-kernels and GPU-resident VideoToolbox input remain future work.
+Source upload and preview readback still copy host pixels. For even-size, unscaled hardware
+outputs, Metal converts its linear canvas directly into limited-range Rec.709 NV12 planes in
+an IOSurface-backed CoreVideo pixel buffer. VideoToolbox encodes that same buffer without a
+full-size host readback or CPU RGB conversion. Buffer leases survive asynchronous encoding;
+the CoreVideo pool has an eight-surface allocation limit. If the pool is busy, an allocation
+fails, the output is resized, or the scene needs CPU filters, recording uses host frames with
+the same hardware encoder. Native capture-texture import and Metal filter kernels remain
+future work.
 
 ```sh
-MUNKICAST_TEST_METAL=1 ctest --preset macos -R '^test_metal$' --output-on-failure
+MUNKICAST_TEST_METAL=1 MUNKICAST_TEST_VIDEOTOOLBOX=1 \
+  ctest --preset macos -R '^test_metal$' --output-on-failure
 MUNKICAST_TEST_VIDEOTOOLBOX=1 MUNKICAST_RENDER_BACKEND=gpu QT_QPA_PLATFORM=offscreen \
   build/macos/tests/unit/test_macos_media
 ```
@@ -66,7 +71,10 @@ quarter-turns, flips, BGRA input, crop, transparent precomps and preview scaling
 validation reports no errors. A three-layer 1080p test with a full-size source upload and
 preview/full output readback measured 4.51 ms median and 5.15 ms p95 with validation enabled;
 this is a compositor check, not a whole-show performance guarantee. The renderer also records
-decodable 1080p59.94 H.264/HEVC with Metal and VideoToolbox together. The full native suite
+decodable 1080p59.94 H.264/HEVC with native Metal-to-VideoToolbox surfaces in both bitrate
+modes. Native-surface checks decode all 64 changing frames per codec, verify NV12 colour and
+chroma averaging, exhaust and recover the eight-surface pool, retain frames beyond compositor
+destruction, and exercise odd-size and resized-output host fallbacks. The full native suite
 passes 26/26 checks with both hardware acceptance flags enabled.
 
 ## Apple hardware encoding
@@ -79,7 +87,8 @@ their selected encoder; software H.264 remains available.
 FFmpeg's VideoToolbox backend uses Apple's media hardware. Opening a hardware selection
 requires a working hardware encoder at runtime, with software fallback explicitly disabled.
 The automatic encoder ladder tries VideoToolbox before x264 on macOS. Metal handles supported
-scene composition; RGB to NV12 conversion for the encoder still runs on the CPU.
+scene composition and native NV12 conversion. CPU conversion remains the fallback for filtered
+scenes, resized outputs and unavailable native surfaces.
 
 Hardware acceptance records and decodes H.264 and HEVC through the renderer at 1920x1080,
 60000/1001 fps, in both bitrate modes. It checks codec, frame size, frame-rate metadata and

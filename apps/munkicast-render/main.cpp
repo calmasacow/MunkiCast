@@ -308,7 +308,8 @@ class Renderer {
         if (gpu) {
             if (lcomp::MetalCompositor::supports(plan)) {
                 std::string error;
-                auto result = gpu->render(plan, max_edge, error, full_output);
+                auto result = gpu->render(plan, max_edge, error, full_output,
+                                          full_output && device_output && device_output());
                 if (result) return std::move(*result);
                 fail_gpu(error);
                 gpu.reset();

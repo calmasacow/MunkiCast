@@ -3,6 +3,7 @@
 #include <lcomp/metal.hpp>
 #include <lcore/log.hpp>
 #import <Metal/Metal.h>
+#import <CoreVideo/CoreVideo.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -77,6 +78,25 @@ kernel void output_rgba(texture2d<float, access::write> target [[texture(0)]],
     float4 s = source.read(pos * uint2(source.get_width(), source.get_height()) / size);
     target.write(float4(srgb(s.a > 0 ? s.rgb / s.a : float3(0)), s.a), pos);
 }
+kernel void output_nv12(texture2d<float, access::write> luma [[texture(0)]],
+                        texture2d<float, access::write> chroma [[texture(1)]],
+                        texture2d<float, access::read> source [[texture(2)]],
+                        uint2 block [[thread_position_in_grid]]) {
+    if (block.x >= chroma.get_width() || block.y >= chroma.get_height()) return;
+    float3 average(0);
+    const float3 weights(.2126f, .7152f, .0722f);
+    for (uint y = 0; y < 2; ++y) for (uint x = 0; x < 2; ++x) {
+        uint2 pos = block * 2 + uint2(x, y);
+        float4 pixel = source.read(pos);
+        float3 rgb = clamp(srgb(pixel.a > 0 ? pixel.rgb / pixel.a : float3(0)), 0.f, 1.f);
+        average += rgb * .25f;
+        luma.write(float4((16.f + 219.f * dot(rgb, weights)) / 255.f), pos);
+    }
+    float yy = dot(average, weights);
+    float2 uv = 128.f + 224.f * float2((average.b - yy) / (2.f * (1.f - weights.b)),
+                                      (average.r - yy) / (2.f * (1.f - weights.r)));
+    chroma.write(float4(uv / 255.f, 0, 1), block);
+}
 )metal";
 
 static_assert(static_cast<int>(ldoc::BlendMode::LinearDodge) == 9 &&
@@ -89,6 +109,15 @@ struct Params {
     std::array<int, 4> rect{}, flags{};
     std::array<float, 4> colour{}, opacity{};
     std::array<int, 4> crop{};
+};
+struct NativeFrame {
+    CVPixelBufferRef buffer = nullptr;
+    CVMetalTextureRef luma = nullptr, chroma = nullptr;
+    ~NativeFrame() {
+        if (luma) CFRelease(luma);
+        if (chroma) CFRelease(chroma);
+        if (buffer) CVPixelBufferRelease(buffer);
+    }
 };
 static_assert(sizeof(Params) == 80);
 bool valid_size(int w, int h) {
@@ -109,9 +138,60 @@ void dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> 
 struct MetalCompositor::State {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> clear, composite, output;
+    id<MTLComputePipelineState> clear, composite, output, nv12;
+    CVMetalTextureCacheRef cache = nullptr;
+    CVPixelBufferPoolRef pool = nullptr;
+    int pool_width = 0, pool_height = 0;
+    bool nv12_notice = false;
     std::vector<id<MTLTexture>> textures;
     std::size_t cursor = 0, bytes = 0;
+    ~State() {
+        if (pool) CVPixelBufferPoolRelease(pool);
+        if (cache) CFRelease(cache);
+    }
+
+    std::shared_ptr<NativeFrame> native_frame(int w, int h) {
+        if ((w % 2) || (h % 2)) return {};
+        if (!cache && CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &cache))
+            return {};
+        if (!pool || w != pool_width || h != pool_height) {
+            CVMetalTextureCacheFlush(cache, 0);
+            if (pool) CVPixelBufferPoolRelease(pool);
+            pool = nullptr;
+            NSDictionary* attributes = @{
+                (id)kCVPixelBufferWidthKey: @(w), (id)kCVPixelBufferHeightKey: @(h),
+                (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+                (id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+            if (CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr,
+                    (__bridge CFDictionaryRef)attributes, &pool)) return {};
+            pool_width = w; pool_height = h;
+        }
+        auto frame = std::make_shared<NativeFrame>();
+        // CoreVideo only recycles a surface after every consumer releases it, including VT.
+        NSDictionary* limits = @{(id)kCVPixelBufferPoolAllocationThresholdKey: @8};
+        auto allocated = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool,
+                (__bridge CFDictionaryRef)limits, &frame->buffer);
+        if (allocated == kCVReturnWouldExceedAllocationThreshold) {
+            CVMetalTextureCacheFlush(cache, 0);
+            allocated = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool,
+                (__bridge CFDictionaryRef)limits, &frame->buffer);
+        }
+        if (allocated) return {};
+        NSDictionary* usage = @{(id)kCVMetalTextureUsage: @(MTLTextureUsageShaderWrite)};
+        if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, frame->buffer,
+                (__bridge CFDictionaryRef)usage, MTLPixelFormatR8Unorm, static_cast<std::size_t>(w),
+                static_cast<std::size_t>(h), 0, &frame->luma) ||
+            CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, frame->buffer,
+                (__bridge CFDictionaryRef)usage, MTLPixelFormatRG8Unorm, static_cast<std::size_t>(w / 2),
+                static_cast<std::size_t>(h / 2), 1, &frame->chroma)) return {};
+        for (const auto& [key, value] : {
+                std::pair{kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2},
+                std::pair{kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2},
+                std::pair{kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2}})
+            CVBufferSetAttachment(frame->buffer, key, value, kCVAttachmentMode_ShouldPropagate);
+        return frame;
+    }
 
     id<MTLTexture> texture(int w, int h, MTLPixelFormat format, bool shared, std::string& error) {
         if (!valid_size(w, h)) { error = "Invalid Metal texture dimensions"; return nil; }
@@ -233,7 +313,7 @@ std::unique_ptr<MetalCompositor> MetalCompositor::create(std::string& error) {
         if (!library || !s.queue) { error = message(why); return {}; }
         for (const auto& [name, pipeline] : {
                  std::pair{"clear_canvas", &s.clear}, std::pair{"composite", &s.composite},
-                 std::pair{"output_rgba", &s.output}}) {
+                 std::pair{"output_rgba", &s.output}, std::pair{"output_nv12", &s.nv12}}) {
             auto function = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
             *pipeline = [s.device newComputePipelineStateWithFunction:function error:&why];
             if (!*pipeline) { error = message(why); return {}; }
@@ -253,7 +333,7 @@ bool MetalCompositor::supports(const DrawPlan& plan) {
 }
 
 std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32_t max_edge,
-                                               std::string& error, Picture* full_output) {
+                                               std::string& error, Picture* full_output, bool nv12_output) {
     error.clear();
     @autoreleasepool {
         if (!supports(plan)) { error = "This scene requires CPU filters or source conversion"; return {}; }
@@ -278,7 +358,22 @@ std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32
         auto preview = s.convert(canvas, w, h, command, error);
         if (!preview) return {};
         id<MTLTexture> full = nil;
-        if (full_output) {
+        std::shared_ptr<NativeFrame> native;
+        if (full_output && nv12_output) {
+            native = s.native_frame(plan.width, plan.height);
+            if (native) {
+                auto encoder = [command computeCommandEncoder];
+                if (!encoder) { error = "Cannot create Metal NV12 encoder"; return {}; }
+                [encoder setTexture:CVMetalTextureGetTexture(native->luma) atIndex:0];
+                [encoder setTexture:CVMetalTextureGetTexture(native->chroma) atIndex:1];
+                [encoder setTexture:canvas atIndex:2];
+                dispatch(encoder, s.nv12, plan.width / 2, plan.height / 2);
+            } else if (!s.nv12_notice) {
+                lc::info("Metal NV12 surface unavailable; using host recording frames");
+                s.nv12_notice = true;
+            }
+        }
+        if (full_output && !native) {
             full = w == plan.width && h == plan.height ? preview :
                 s.convert(canvas, plan.width, plan.height, command, error);
             if (!full) return {};
@@ -298,7 +393,12 @@ std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32
             return out;
         };
         auto out = read(preview);
-        if (full_output) *full_output = full == preview ? out : read(full);
+        if (full_output) {
+            if (native) {
+                *full_output = picture;
+                full_output->apple_nv12 = std::shared_ptr<__CVBuffer>(native, native->buffer);
+            } else *full_output = full == preview ? out : read(full);
+        }
         s.textures.resize(s.cursor);
         return out;
     }

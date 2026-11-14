@@ -10,6 +10,9 @@
 #include <optional>
 #include <string>
 #include <vector>
+#ifdef __APPLE__
+struct __CVBuffer;
+#endif
 
 namespace lcomp {
 
@@ -102,6 +105,10 @@ struct Picture {
     std::shared_ptr<const void> owner{};
     /// Set instead of `pixels` when the frame never left the GPU.
     std::shared_ptr<const DeviceNv12> nv12{};
+#ifdef __APPLE__
+    /// Metal-written, IOSurface-backed NV12. The lease prevents reuse during hardware encode.
+    std::shared_ptr<__CVBuffer> apple_nv12{};
+#endif
 
     /// Where to read from: the borrowed buffer when there is one, otherwise our own.
     [[nodiscard]] const std::uint8_t* read_from() const {

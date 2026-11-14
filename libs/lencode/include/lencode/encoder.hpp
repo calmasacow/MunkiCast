@@ -11,6 +11,9 @@
 #include <optional>
 #include <string>
 #include <vector>
+#ifdef __APPLE__
+struct __CVBuffer;
+#endif
 
 namespace munkicast::encode {
 
@@ -134,8 +137,13 @@ bool encoder_video_nv12(Encoder& enc, const std::uint8_t* y, int y_stride, const
 /// Whether the encoder opened with NV12, which the GPU convert path requires.
 bool encoder_is_nv12(Encoder& enc);
 
-/// Whether NVENC opened on `RuntimeConfig::gpu_uuid` and accepts encoder_video_device.
+/// Whether the encoder accepts native compositor frames (CUDA/NVENC or Metal/VideoToolbox).
 bool encoder_takes_device_frames(const Encoder& enc);
+#ifdef __APPLE__
+/// Submit limited-range NV12 without copying pixels. Holds owner until VideoToolbox is done.
+bool encoder_video_apple(Encoder& enc, __CVBuffer* pixels, std::shared_ptr<const void> owner,
+                         std::int64_t pts_ns, std::string& error);
+#endif
 
 /// Encodes an NV12 frame that never left the GPU: Vulkan memory exported as an opaque fd
 /// (`fd`, `size` bytes; luma at 0, chroma at `pitch * height`). CUDA imports it once per `id`

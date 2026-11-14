@@ -2,9 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ltest.hpp"
 #include <lcomp/metal.hpp>
+#include <lencode/encoder.hpp>
+#include <CoreVideo/CoreVideo.h>
+#undef nil
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+}
 
 namespace {
 lcomp::DrawPlan plan(int w = 40, int h = 30) {
@@ -150,6 +158,155 @@ LTEST_CASE(metal_composes_1080p_with_reusable_textures) {
     std::ranges::sort(times);
     std::fprintf(stderr, "       Metal 1080p compose + preview/full readback: median %.2f ms, p95 %.2f ms\n",
                  times[times.size() / 2], times[times.size() * 95 / 100]);
+}
+
+LTEST_CASE(metal_nv12_preserves_colour_leases_and_recovers_after_pool_pressure) {
+    if (!std::getenv("MUNKICAST_TEST_METAL")) return;
+    std::string error;
+    auto gpu = lcomp::MetalCompositor::create(error);
+    REQUIRE_MSG(gpu, "{}", error);
+    auto p = plan(256, 144);
+    p.ops.push_back(colour({0, 0, 256, 144}, {1, 0, 0, 1}));
+    std::vector<lcomp::Picture> held;
+    for (int i = 0; i < 8; ++i) {
+        lcomp::Picture full;
+        REQUIRE_MSG(gpu->render(p, 64, error, &full, true), "{}", error);
+        REQUIRE(full.apple_nv12);
+        CHECK(full.pixels.empty());
+        held.push_back(std::move(full));
+    }
+    const auto sample = [&](CVPixelBufferRef buffer, int plane, int component) {
+        REQUIRE(CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
+        const auto value = static_cast<const std::uint8_t*>(
+            CVPixelBufferGetBaseAddressOfPlane(buffer, static_cast<std::size_t>(plane)))[component];
+        CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+        return int(value);
+    };
+    CHECK(std::abs(sample(held[0].apple_nv12.get(), 0, 0) - 63) <= 1);
+    CHECK(std::abs(sample(held[0].apple_nv12.get(), 1, 0) - 102) <= 1);
+    CHECK(std::abs(sample(held[0].apple_nv12.get(), 1, 1) - 240) <= 1);
+    p.ops[0].colour = ldoc::Rgba{0, 0, 1, 1};
+    lcomp::Picture full;
+    REQUIRE(gpu->render(p, 64, error, &full, true));
+    CHECK(!full.apple_nv12 && !full.pixels.empty());
+    CHECK(std::abs(sample(held[0].apple_nv12.get(), 0, 0) - 63) <= 1);
+    held.clear();
+    REQUIRE(gpu->render(p, 64, error, &full, true));
+    REQUIRE(full.apple_nv12);
+    CHECK(std::abs(sample(full.apple_nv12.get(), 0, 0) - 32) <= 1);
+    auto block = plan(2, 2);
+    auto rgba = image();
+    rgba.rect = {0, 0, 2, 2};
+    rgba.image.width = rgba.image.height = 2; rgba.image.stride = 8;
+    rgba.image.pixels = {255, 0, 0, 255, 0, 255, 0, 255,
+                        0, 0, 255, 255, 255, 255, 255, 255};
+    block.ops = {rgba};
+    lcomp::Picture converted;
+    REQUIRE(gpu->render(block, 1, error, &converted, true));
+    REQUIRE(converted.apple_nv12);
+    CHECK(std::abs(sample(converted.apple_nv12.get(), 1, 0) - 128) <= 1);
+    CHECK(std::abs(sample(converted.apple_nv12.get(), 1, 1) - 128) <= 1);
+    block = plan(3, 3);
+    REQUIRE(gpu->render(block, 1, error, &converted, true));
+    CHECK(!converted.apple_nv12 && !converted.pixels.empty());
+    gpu.reset();
+    CHECK(std::abs(sample(full.apple_nv12.get(), 0, 0) - 32) <= 1);
+}
+
+LTEST_CASE(metal_nv12_encodes_moving_frames_without_host_conversion_or_reused_surfaces) {
+    if (!std::getenv("MUNKICAST_TEST_METAL") || !std::getenv("MUNKICAST_TEST_VIDEOTOOLBOX")) return;
+    using namespace munkicast::encode;
+    std::string error;
+    auto gpu = lcomp::MetalCompositor::create(error);
+    REQUIRE_MSG(gpu, "{}", error);
+    const auto path = std::filesystem::temp_directory_path() /
+        ("munkicast-metal-" + ldoc::Id::generate().to_string() + ".mkv");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{path};
+    for (const auto* codec : {"h264", "hevc"}) {
+        ldoc::Encode video;
+        video.encoder.implementation = "videotoolbox"; video.encoder.codec = codec;
+        ldoc::Canvas canvas;
+        canvas.width = 256; canvas.height = 144; canvas.fps = {60000, 1001};
+        auto cfg = runtime_config(video, {}, canvas, path.string());
+        cfg.audio_channels = 0;
+        auto encoder = encoder_open(cfg, error);
+        REQUIRE_MSG(encoder, "{}", error);
+        REQUIRE(encoder_takes_device_frames(*encoder));
+        CHECK(!encoder_video_apple(*encoder, nullptr, {}, 0, error));
+        error.clear();
+        auto p = plan(256, 144);
+        p.ops.push_back(colour({0, 0, 256, 144}, {0, 0, 0, 1}));
+        for (int i = 0; i < 64; ++i) {
+            p.ops[0].colour = ldoc::Rgba::from_srgb8(static_cast<std::uint8_t>(40 + i * 3), 60, 120);
+            lcomp::Picture full;
+            REQUIRE_MSG(gpu->render(p, 64, error, &full, true), "{}", error);
+            REQUIRE(full.apple_nv12);
+            REQUIRE_MSG(encoder_video_apple(*encoder, full.apple_nv12.get(), full.apple_nv12,
+                std::int64_t{i} * 1000000000 * 1001 / 60000, error), "{}", error);
+        }
+        REQUIRE_MSG(encoder_finish(*encoder, error), "{}", error);
+        CHECK_EQ(encoder_stats(*encoder).video_frames, std::uint64_t{64});
+        CHECK_EQ(encoder_stats(*encoder).convert_ms.size(), std::size_t{64});
+        CHECK(std::ranges::all_of(encoder_stats(*encoder).convert_ms, [](double ms) { return ms == 0; }));
+        encoder.reset();
+        AVFormatContext* file = nullptr;
+        REQUIRE(avformat_open_input(&file, path.c_str(), nullptr, nullptr) >= 0);
+        struct File { AVFormatContext** p; ~File() { avformat_close_input(p); } } file_guard{&file};
+        REQUIRE(avformat_find_stream_info(file, nullptr) >= 0);
+        const int stream = av_find_best_stream(file, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        REQUIRE(stream >= 0);
+        auto* decoder = avcodec_alloc_context3(nullptr);
+        REQUIRE(decoder);
+        struct Decoder { AVCodecContext** p; ~Decoder() { avcodec_free_context(p); } } decoder_guard{&decoder};
+        REQUIRE(avcodec_parameters_to_context(decoder, file->streams[stream]->codecpar) >= 0);
+        REQUIRE(avcodec_open2(decoder, avcodec_find_decoder(decoder->codec_id), nullptr) >= 0);
+        AVPacket* packet = av_packet_alloc();
+        AVFrame* decoded = av_frame_alloc();
+        REQUIRE(packet && decoded);
+        struct Frames {
+            AVPacket** p; AVFrame** f;
+            ~Frames() { av_packet_free(p); av_frame_free(f); }
+        } frames{&packet, &decoded};
+        int count = 0;
+        const auto drain = [&] {
+            int result;
+            while ((result = avcodec_receive_frame(decoder, decoded)) >= 0) {
+                const double expected = 16 + 219 * (.2126 * (40 + count * 3) + .7152 * 60 + .0722 * 120) / 255;
+                CHECK_MSG(std::abs(decoded->data[0][0] - expected) <= 4,
+                    "{} frame {} luma {} expected {:.1f}", codec, count, decoded->data[0][0], expected);
+                ++count;
+                av_frame_unref(decoded);
+            }
+            CHECK(result == AVERROR(EAGAIN) || result == AVERROR_EOF);
+        };
+        while (av_read_frame(file, packet) >= 0) {
+            if (packet->stream_index == stream) {
+                REQUIRE(avcodec_send_packet(decoder, packet) >= 0);
+                drain();
+            }
+            av_packet_unref(packet);
+        }
+        REQUIRE(avcodec_send_packet(decoder, nullptr) >= 0);
+        drain();
+        CHECK_EQ(count, 64);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    // A rescaled output still uses the same hardware encoder, uploading its CPU-converted frame.
+    RuntimeConfig resized;
+    resized.path = path.string(); resized.force_tier = "h264_videotoolbox";
+    resized.width = 128; resized.height = 72;
+    resized.source_width = 256; resized.source_height = 144;
+    resized.audio_channels = 0;
+    auto encoder = encoder_open(resized, error);
+    REQUIRE_MSG(encoder, "{}", error);
+    CHECK(!encoder_takes_device_frames(*encoder));
+    const std::vector<std::uint8_t> pixels(256 * 144 * 4, 255);
+    REQUIRE_MSG(encoder_video(*encoder, pixels.data(), 256 * 4, 0, error), "{}", error);
+    REQUIRE_MSG(encoder_finish(*encoder, error), "{}", error);
 }
 
 LTEST_MAIN("metal")
