@@ -7,8 +7,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 ## Current implementation
 
 The `macos` preset builds the Qt studio, renderer and source worker as separate native arm64
-processes. The UI uses Cocoa windows and a Metal Qt scene graph; composition uses the existing
-CPU implementation. Projects use the same transactional storage format on APFS. Linux builds
+processes. The UI uses Cocoa windows and a Metal Qt scene graph; scene composition has its own
+native Metal executor with CPU fallback. Projects use the same transactional storage format on APFS. Linux builds
 retain their Wayland, Vulkan and device implementations.
 
 Implemented paths:
@@ -26,16 +26,73 @@ Implemented paths:
   Capture runs on serial queues with bounded frame leases and the existing audio/video buffer.
 - Colours, images, text, browser pictures and FFmpeg file/playlist video and audio. Qt's macOS
   media backend lacks audio buffer output; native media uses FFmpeg and a shared playback clock.
-- Software H.264 recording, replay and existing network controls. Encoders remain probed at
-  runtime; a missing implementation is an error.
+- Software H.264 and Apple VideoToolbox hardware H.264/HEVC recording, replay and existing
+  network controls. Encoders remain probed at runtime; a missing implementation is an error.
 - A relocatable app/DMG packaging target that includes the workers, Qt, media dependencies,
   FFmpeg and FFprobe. Signing is local ad hoc signing, not Developer ID/notarization.
 
 Window/game capture, Blackmagic SDK capture, device audio monitoring, system/browser audio,
 VST selection and projectors remain unavailable in this macOS build. Existing projects retain
-those sources/settings and report unsupported paths. A native GPU compositor, hardware media
-acceptance and release signing remain later gates; the Qt UI's Metal backend does not imply
-Metal scene composition.
+those sources/settings and report unsupported paths. Broader hardware media acceptance,
+GPU-resident encoder input and release signing remain later gates.
+
+## Metal scene composition
+
+Normal runs try a native Metal compute executor on an available unified-memory GPU. It consumes
+the same resolved scene plan as CPU/Vulkan, preserving placement rules and gap reporting.
+Packed RGBA/BGRA sources, scaling, cropping, quarter-turns, flips, opacity, supported blend modes,
+groups and precomps compose in premultiplied scene-linear RGBA16F. A GPU pass produces sRGB
+preview and recording pixels. Runtime shaders are compiled by the system Metal compiler.
+
+Scenes with video filters use the existing CPU executor, with a notice in the renderer log;
+their filter semantics are preserved. Unsupported devices or Metal failures fall back to CPU.
+`MUNKICAST_RENDER_BACKEND=cpu` forces CPU; `gpu` requires a working GPU rather than falling back
+after a device/command failure. Offscreen checks default to CPU unless GPU is explicitly required.
+Working textures are reused per canvas and bounded to 512 MiB per frame.
+
+Source upload and preview/recording readback still copy host pixels. The preview transport and
+VideoToolbox encoder remain compatible with host RGBA; this is GPU composition with hardware
+encoding, with a host transfer between those stages. Native capture-texture import, Metal filter
+kernels and GPU-resident VideoToolbox input remain future work.
+
+```sh
+MUNKICAST_TEST_METAL=1 ctest --preset macos -R '^test_metal$' --output-on-failure
+MUNKICAST_TEST_VIDEOTOOLBOX=1 MUNKICAST_RENDER_BACKEND=gpu QT_QPA_PLATFORM=offscreen \
+  build/macos/tests/unit/test_macos_media
+```
+
+Validated on Apple M2 Max: CPU/Metal comparisons cover all seven supported blend modes,
+quarter-turns, flips, BGRA input, crop, transparent precomps and preview scaling. Metal API
+validation reports no errors. A three-layer 1080p test with a full-size source upload and
+preview/full output readback measured 4.51 ms median and 5.15 ms p95 with validation enabled;
+this is a compositor check, not a whole-show performance guarantee. The renderer also records
+decodable 1080p59.94 H.264/HEVC with Metal and VideoToolbox together. The full native suite
+passes 26/26 checks with both hardware acceptance flags enabled.
+
+## Apple hardware encoding
+
+In **Encoder Flow**, select the video encoder, then choose **H.264 (Apple Hardware)** or
+**HEVC (Apple Hardware)**. Both support constant or variable bitrate and a keyframe interval.
+H.264 supports the existing RTMP path; HEVC is available for recording. Existing projects keep
+their selected encoder; software H.264 remains available.
+
+FFmpeg's VideoToolbox backend uses Apple's media hardware. Opening a hardware selection
+requires a working hardware encoder at runtime, with software fallback explicitly disabled.
+The automatic encoder ladder tries VideoToolbox before x264 on macOS. Metal handles supported
+scene composition; RGB to NV12 conversion for the encoder still runs on the CPU.
+
+Hardware acceptance records and decodes H.264 and HEVC through the renderer at 1920x1080,
+60000/1001 fps, in both bitrate modes. It checks codec, frame size, frame-rate metadata and
+Rec.709 colour. Enable it explicitly on a machine with hardware encoding:
+
+```sh
+MUNKICAST_TEST_VIDEOTOOLBOX=1 ctest --preset macos -R test_macos_media --output-on-failure
+```
+
+Validated on this Apple Silicon host: all four hardware recording combinations decode
+correctly, and the full native suite passes 26/26 checks with hardware acceptance enabled.
+The updated app passes 243 Mach-O dependency checks, strict signature verification and DMG
+checksum verification.
 
 ## Build dependencies
 

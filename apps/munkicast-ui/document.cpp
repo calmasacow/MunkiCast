@@ -3556,6 +3556,10 @@ QVariantList Document::codecs() const {
         const char* title;
     };
     static constexpr Entry kCodecs[] = {
+#ifdef __APPLE__
+        {"h264", "videotoolbox", "H.264 (Apple Hardware)"},
+        {"hevc", "videotoolbox", "HEVC (Apple Hardware)"},
+#endif
         {"h264", "nvenc", "H.264 (NVENC)"},    {"h264", "qsv", "H.264 (QuickSync)"},
         {"h264", "vaapi", "H.264 (VAAPI)"},    {"h264", "x264", "H.264 (x264)"},
         {"hevc", "nvenc", "HEVC (NVENC)"},     {"hevc", "qsv", "HEVC (QuickSync)"},

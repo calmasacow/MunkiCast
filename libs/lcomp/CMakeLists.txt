@@ -3,10 +3,8 @@
 #
 # The scene walk and the preview that carries its picture to another process.
 #
-# No Qt, no GPU, no capture. A colour, an image (PNG, JPEG, or WebP), a group and a precomp can
-# be drawn here, and everything else is reported as a gap rather than approximated (ADR-0040).
-# The encode target is still a Vulkan composite in the render process; this library does not
-# own a device.
+# No Qt or capture. Shared scene plans feed the CPU executor, the native macOS Metal executor,
+# or the Vulkan executor in lrhi. Each renderer owns its executor and device (ADR-0042).
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBPNG  REQUIRED IMPORTED_TARGET libpng)
@@ -25,6 +23,11 @@ add_library(lcomp STATIC
     src/preview.cpp
 )
 add_library(munkicast::lcomp ALIAS lcomp)
+if(APPLE)
+    target_sources(lcomp PRIVATE src/metal.mm)
+    set_source_files_properties(src/metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(lcomp PRIVATE "-framework Metal" "-framework Foundation")
+endif()
 target_compile_definitions(lcomp PRIVATE MUNKICAST_VST_EXE="$<TARGET_FILE:munkicast-vst>")
 add_dependencies(lcomp munkicast-vst)
 

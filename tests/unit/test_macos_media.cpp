@@ -5,6 +5,7 @@
 #include <lcapture/screen.hpp>
 #include <lcapture/video.hpp>
 #include <lcapture/audio.hpp>
+#include <lencode/encoder.hpp>
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -102,12 +103,30 @@ ldoc::Project red_project() {
 }
 }
 
-LTEST_CASE(the_native_renderer_opens_an_apfs_project_and_records_decodable_h264) {
+namespace {
+void record_native_project(const std::string& implementation, const std::string& codec = "h264",
+                           const std::string& rate = "cbr") {
     auto project = red_project();
+    const int width = implementation == "videotoolbox" ? 1920 : 256;
+    const int height = implementation == "videotoolbox" ? 1080 : 144;
+    project.canvases[0].width = width; project.canvases[0].height = height;
+    project.canvases[0].fps = {60000, 1001};
+    project.sources[0].settings["width"] = static_cast<std::int64_t>(width);
+    project.sources[0].settings["height"] = static_cast<std::int64_t>(height);
     ldoc::Encode encode;
     encode.id = ldoc::Id::generate();
     encode.canvas = project.canvases[0].id;
-    encode.encoder.implementation = "x264";
+    encode.encoder.implementation = implementation;
+    encode.encoder.codec = codec;
+    encode.encoder.rate_control = rate;
+    if (implementation == "videotoolbox") {
+        // Stale software presets must not leak into a selected hardware encoder.
+        encode.encoder.preset = "medium";
+        const auto cfg = munkicast::encode::runtime_config(encode, {}, project.canvases[0], "");
+        CHECK(!cfg.video_options.contains("preset"));
+        CHECK_EQ(cfg.force_tier, codec + "_videotoolbox");
+        CHECK_EQ(cfg.video_options.at("constant_bit_rate"), rate == "cbr" ? "1" : "0");
+    }
     project.encodes = {encode};
     const auto root = std::filesystem::temp_directory_path() / ("munkicast-macos-" + project.id.to_string());
     struct Cleanup {
@@ -120,7 +139,8 @@ LTEST_CASE(the_native_renderer_opens_an_apfs_project_and_records_decodable_h264)
     Renderer renderer;
     const auto frame = renderer.commit(opened->project);
     REQUIRE(frame.status == lcomp::PictureStatus::Complete);
-    REQUIRE(frame.pixels.size() == 32 * 32 * 4);
+    REQUIRE(frame.pixels.size() == static_cast<std::size_t>(frame.width) *
+                                      static_cast<std::size_t>(frame.height) * 4);
     CHECK(frame.pixels[0] == 255 && frame.pixels[1] == 0 && frame.pixels[2] == 0);
     const auto path = root / "recording.mkv";
     renderer.record(true, encode.id, path);
@@ -132,7 +152,10 @@ LTEST_CASE(the_native_renderer_opens_an_apfs_project_and_records_decodable_h264)
     REQUIRE(avformat_find_stream_info(file, nullptr) >= 0);
     const int video = av_find_best_stream(file, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     REQUIRE(video >= 0);
-    CHECK_EQ(file->streams[video]->codecpar->codec_id, AV_CODEC_ID_H264);
+    CHECK_EQ(file->streams[video]->codecpar->codec_id,
+             codec == "hevc" ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+    CHECK_NEAR(av_q2d(file->streams[video]->avg_frame_rate), 60000.0 / 1001, 0.001);
+    CHECK_EQ(file->streams[video]->codecpar->color_space, AVCOL_SPC_BT709);
     auto* decoder = avcodec_alloc_context3(nullptr);
     REQUIRE(decoder);
     struct Decoder { AVCodecContext** value; ~Decoder() { avcodec_free_context(value); } } decoder_guard{&decoder};
@@ -152,9 +175,28 @@ LTEST_CASE(the_native_renderer_opens_an_apfs_project_and_records_decodable_h264)
         av_packet_unref(packet);
     }
     CHECK(have_frame);
-    CHECK(decoded->width == 32 && decoded->height == 32);
+    CHECK(decoded->width == width && decoded->height == height);
+    if (have_frame) {
+        // Rec.709 limited-range red, after RGB conversion, hardware encoding and decoding.
+        CHECK(std::abs(decoded->data[0][0] - 63) < 8);
+        CHECK(std::abs(decoded->data[1][0] - 102) < 8);
+        CHECK(std::abs(decoded->data[2][0] - 240) < 8);
+    }
     av_frame_free(&decoded);
     av_packet_free(&packet);
+}
+}
+
+LTEST_CASE(the_native_renderer_opens_an_apfs_project_and_records_decodable_h264) {
+    record_native_project("x264");
+}
+
+LTEST_CASE(native_hardware_encoders_record_decodable_h264_and_hevc_when_requested) {
+    if (!std::getenv("MUNKICAST_TEST_VIDEOTOOLBOX")) return;
+    record_native_project("videotoolbox");
+    record_native_project("videotoolbox", "h264", "vbr");
+    record_native_project("videotoolbox", "hevc");
+    record_native_project("videotoolbox", "hevc", "vbr");
 }
 
 LTEST_CASE(the_native_source_worker_delivers_text_through_shared_memory) {

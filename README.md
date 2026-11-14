@@ -173,8 +173,9 @@ Linux presets use Unix Makefiles: `linux`, `linux-debug`, `linux-ci` (warnings a
 for rollback; `linux-ffmpeg-9.1` remains a compatibility alias.
 
 Apple Silicon builds use the Ninja-based `macos` preset; `macos-core` builds only portable
-libraries and their tests. The macOS app uses native Qt windows, CPU composition, FFmpeg media
-and recording, ScreenCaptureKit display capture, and AVFoundation video/audio device capture. See the
+libraries and their tests. The macOS app uses native Qt windows, Metal composition, FFmpeg media
+and recording (including Apple hardware H.264/HEVC encoding), ScreenCaptureKit display capture,
+and AVFoundation video/audio device capture. See the
 [macOS port notes](docs/porting/macos-apple-silicon.md) for dependencies, packaging, permission
 requirements and features that remain unavailable.
 

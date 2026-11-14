@@ -461,6 +461,7 @@ Item {
                 ChoiceField {
                     width: parent.width
                     objectName: "encodePreset"
+                    visible: panel.implementation !== "videotoolbox"
                     label: panel.implementation === "x264" ? qsTr("CPU Usage Preset")
                                                            : qsTr("Preset")
                     labelWidth: 150

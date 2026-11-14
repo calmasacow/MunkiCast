@@ -63,6 +63,8 @@ const char* tier_name(VideoTier t) {
         return "h264_nvenc";
     case VideoTier::X264:
         return "libx264";
+    case VideoTier::VideoToolbox:
+        return "h264_videotoolbox";
     default:
         return "none";
     }
@@ -557,6 +559,12 @@ AVCodecContext* try_video(const char* name, const RuntimeConfig& cfg, AVFormatCo
         avcodec_free_context(&c);
         return nullptr;
     }
+    if (std::string_view{name}.ends_with("_videotoolbox")) {
+        // A hardware selection must never be satisfied by VideoToolbox's software encoder.
+        av_dict_set(&options, "allow_sw", "0", 0);
+        av_dict_set(&options, "require_sw", "0", 0);
+        av_dict_set(&options, "realtime", "1", 0);
+    }
     const int r = avcodec_open2(c, codec, &options);
     const std::string unused =
         av_dict_count(options) ? av_dict_get(options, "", nullptr, AV_DICT_IGNORE_SUFFIX)->key : "";
@@ -668,11 +676,16 @@ EncoderPtr encoder_open(const RuntimeConfig& cfg, std::string& error) {
     };
 
     std::vector<Rung> ladder = {
+#ifdef __APPLE__
+        {VideoTier::VideoToolbox, "h264_videotoolbox"},
+#else
         {VideoTier::Nvenc, "h264_nvenc"},
+#endif
         {VideoTier::X264, "libx264"},
     };
     if (!cfg.force_tier.empty()) {
         const auto tier = cfg.force_tier.ends_with("_nvenc") ? VideoTier::Nvenc
+                          : cfg.force_tier.ends_with("_videotoolbox") ? VideoTier::VideoToolbox
                           : cfg.force_tier == "libx264"      ? VideoTier::X264
                                                              : VideoTier::None;
         ladder = {{tier, cfg.force_tier.c_str()}};

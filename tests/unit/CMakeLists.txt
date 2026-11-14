@@ -39,9 +39,11 @@ if(MUNKICAST_MACOS_CORE_ONLY)
 endif()
 
 if(APPLE)
+    munkicast_unit_test(test_metal munkicast::lcomp)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(MACOS_TEST_FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil)
-    munkicast_unit_test(test_macos_media munkicast::lcomp munkicast::ldoc munkicast::lcapture PkgConfig::MACOS_TEST_FFMPEG)
+    munkicast_unit_test(test_macos_media munkicast::lcomp munkicast::ldoc munkicast::lcapture
+        munkicast::lencode PkgConfig::MACOS_TEST_FFMPEG)
     target_compile_definitions(test_macos_media PRIVATE
         MUNKICAST_RENDER="$<TARGET_FILE:munkicast-render>"
         MUNKICAST_IMAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/images")

@@ -23,7 +23,9 @@
 #include <lcapture/video.hpp>
 #include <lcapture/video_buffer.hpp>
 #include <lcore/log.hpp>
-#ifndef __APPLE__
+#ifdef __APPLE__
+#include <lcomp/metal.hpp>
+#else
 #include <lrhi/composite.hpp>
 #endif
 #include <map>
@@ -57,13 +59,6 @@ class Renderer {
         const char* platform = std::getenv("QT_QPA_PLATFORM");
         cpu_ = (mode && std::strcmp(mode, "cpu") == 0) ||
                (!require_gpu_ && platform && std::strcmp(platform, "offscreen") == 0);
-#ifdef __APPLE__
-        if (require_gpu_) {
-            lc::error("GPU rendering is unavailable in this macOS build; use the CPU backend.");
-            std::exit(1);
-        }
-        cpu_ = true;
-#endif
     }
 
     ~Renderer() {
@@ -238,7 +233,14 @@ class Renderer {
                     lcomp::timer_flag(source.settings, "restartOnActivate", true) == restart)
                     worker_session(source);
 #ifdef __APPLE__
-        bool gpu = false;
+        std::erase_if(gpus_, [&](const auto& entry) { return !project.canvas(entry.first); });
+        auto& gpu = gpus_[canvas];
+        if (gpu_failed_) gpu.reset();
+        if (!cpu_ && !gpu_failed_ && !gpu) {
+            std::string error;
+            gpu = lcomp::MetalCompositor::create(error);
+            if (!gpu) fail_gpu(error);
+        }
 #else
         std::erase_if(gpus_, [&](const auto& entry) { return !project.canvas(entry.first); });
         auto& gpu = gpus_[canvas];
@@ -303,6 +305,18 @@ class Renderer {
         (void)display_output;
         (void)t_entry;
         (void)t_plan;
+        if (gpu) {
+            if (lcomp::MetalCompositor::supports(plan)) {
+                std::string error;
+                auto result = gpu->render(plan, max_edge, error, full_output);
+                if (result) return std::move(*result);
+                fail_gpu(error);
+                gpu.reset();
+            } else if (!metal_filter_notice_) {
+                lc::info("Metal composite: scenes with filters use the CPU executor");
+                metal_filter_notice_ = true;
+            }
+        }
 #endif
         auto picture = lcomp::execute_cpu(plan);
         if (full_output)
@@ -603,7 +617,9 @@ class Renderer {
     // GPU compositing converts camera YUV itself; the CPU path still needs BGRA.
     munkicast::capture::VideoOptions capture_options(const ldoc::Source& source) const {
         auto options = video_options(source);
+#ifndef __APPLE__
         options.raw_yuv = !cpu_ && !gpu_failed_;
+#endif
         return options;
     }
     static bool deactivate_video_when_hidden(const ldoc::Source& source) {
@@ -768,6 +784,8 @@ class Renderer {
     Projectors projectors_; // Must release exported display images before device_.
 #endif
 #ifdef __APPLE__
+    std::map<ldoc::Id, std::unique_ptr<lcomp::MetalCompositor>> gpus_;
+    bool metal_filter_notice_ = false;
     std::map<ldoc::Id, std::string> screen_errors_;
 #endif
     bool reopen_video_ = false;
@@ -776,16 +794,18 @@ class Renderer {
     bool device_failed_ = false, capture_failed_ = false;
 #endif
 
-#ifndef __APPLE__
     void fail_gpu(const std::string& error) {
         lc::warn("GPU composite unavailable: {}; using CPU", error);
         gpu_failed_ = true;
         reopen_video_ = true; // Raw YUV cameras reopen delivering BGRA for the CPU path.
+#ifndef __APPLE__
         capture_failed_ = error.find("(-4)") != std::string::npos;
+#endif
         if (require_gpu_)
             std::_Exit(1);
     }
 
+#ifndef __APPLE__
     bool device() {
         if (device_ || device_failed_)
             return bool(device_);

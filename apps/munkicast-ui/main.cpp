@@ -2079,6 +2079,25 @@ int main(int argc, char** argv) {
                     if (parser.isSet(shot_opt)) {
                         grab().save(parser.value(shot_opt) + QStringLiteral("/encode-view.png"));
                     }
+#ifdef __APPLE__
+                    for (const auto* codec : {"h264", "hevc"}) {
+                        document.setEncodeEncoder(id, QString::fromLatin1(codec),
+                                                  QStringLiteral("videotoolbox"));
+                        settle();
+                        auto* preset = qobject_cast<QQuickItem*>(field("encodePreset"));
+                        auto* control = field("encodeRateControl");
+                        report(document.encodeSettings(id).value("implementation") == "videotoolbox" &&
+                                   preset && !preset->isVisible() && control &&
+                                   control->property("choices").toStringList() == QStringList{"cbr", "vbr"},
+                               "Apple hardware encoders expose bitrate controls without software presets");
+                        if (control) {
+                            QMetaObject::invokeMethod(control, "committed", Q_ARG(QString, QStringLiteral("vbr")));
+                            settle();
+                            report(document.encodeSettings(id).value("rateControl") == "vbr",
+                                   "Apple hardware rate control persists through the editor");
+                        }
+                    }
+#endif
                     document.runCommand(ldoc::SetEncode{original});
                     settle();
                 }

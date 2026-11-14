@@ -21,6 +21,7 @@ enum class VideoTier {
     Vulkan, ///< h264_vulkan on OUR VkDevice - no interop in the hot path
     Nvenc,  ///< h264_nvenc, software frames (costs an upload)
     X264,   ///< libx264 - the floor, always present
+    VideoToolbox, ///< Apple's hardware video encoder, with software fallback disabled
 };
 
 const char* tier_name(VideoTier t);
