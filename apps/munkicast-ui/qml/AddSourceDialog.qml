@@ -173,6 +173,7 @@ Item {
 
             ListView {
                 id: typeList
+                objectName: "addSourceTypeList"
 
                 anchors.fill: parent
                 anchors.topMargin: 4

@@ -14,11 +14,11 @@
 
 if(WIN32)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Gui Multimedia)
-    add_library(lcapture STATIC src/desktop_win32.cpp src/devices_win32.cpp)
+    add_library(lcapture STATIC src/desktop_win32.cpp src/devices_win32.cpp src/audio_win32.cpp)
     add_library(munkicast::lcapture ALIAS lcapture)
     target_include_directories(lcapture PUBLIC include)
     target_link_libraries(lcapture PUBLIC munkicast::flags munkicast::lcore
-        PRIVATE Qt6::Gui Qt6::Multimedia d3d11 dxgi)
+        PRIVATE Qt6::Gui Qt6::Multimedia d3d11 dxgi ole32 mmdevapi strmiids oleaut32)
     return()
 endif()
 find_package(PkgConfig REQUIRED)

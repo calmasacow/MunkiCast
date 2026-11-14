@@ -285,8 +285,11 @@ Item {
                 // would only add a frame of blank between updates.
                 asynchronous: false
                 cache: false
-                source: dialog.previewKey !== "" && Preview.hasFrame(dialog.previewKey)
-                        ? "image://program/" + dialog.previewKey + "/" + Preview.generation : ""
+                source: {
+                    // Read generation before hasFrame so the first arriving frame updates this binding.
+                    const url = "image://program/" + dialog.previewKey + "/" + Preview.generation;
+                    return dialog.previewKey !== "" && Preview.hasFrame(dialog.previewKey) ? url : "";
+                }
             }
 
             // What the card says before the first frame: a camera still opening, or one that

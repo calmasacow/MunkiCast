@@ -18,15 +18,6 @@ import MunkiCast
 /// under four hundred "Change bus level" entries.
 Item {
     id: panel
-    enabled: Qt.platform.os !== "windows"
-    opacity: enabled ? 1 : 0.45
-    Text {
-        anchors.centerIn: parent
-        z: 100
-        visible: Qt.platform.os === "windows"
-        text: qsTr("Audio unavailable in the Windows MVP")
-        color: Theme.c.text
-    }
 
     /// Whether hidden strips are drawn. A view toggle, so it lives here rather than in the
     /// document: it is what one operator is looking at now, not a property of the show

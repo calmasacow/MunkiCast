@@ -17,11 +17,19 @@
 #include <utility>
 
 class AudioSources {
+    static bool capture_video(const ldoc::Source& source) {
+        return source.type == "source.v4l2"
+#ifdef _WIN32
+               || source.type == "source.blackmagic"
+#endif
+            ;
+    }
     struct Session {
         ldoc::Source source;
         std::mutex mu;
         float left = 0, right = 0;
         bool available = false;
+        std::string capture_error;
         std::deque<float> pcm;
         std::chrono::steady_clock::time_point received;
 
@@ -47,14 +55,16 @@ class AudioSources {
         explicit Session(const ldoc::Source& src)
             : source(src), thread([this](std::stop_token stop) {
                   if (source.type != "source.audio-input" && source.type != "source.audio-output" &&
-                      source.type != "source.v4l2")
+                      !capture_video(source))
                       return;
-                  const bool video = source.type == "source.v4l2";
+                  const bool video = capture_video(source);
                   std::string device = "default", error;
                   if (auto it = source.settings.find(video ? "audioDevice" : "device");
                       it != source.settings.end())
                       if (auto value = std::get_if<std::string>(&it->second))
                           device = *value;
+                  if (device == "none")
+                      return;
                   while (!stop.stop_requested()) {
                       error.clear();
                       std::string selected = device;
@@ -74,16 +84,35 @@ class AudioSources {
                               video);
                       if (!capture) {
                           lc::warn("audio {}: {}", source.name, error);
+#ifdef _WIN32
+                          {
+                              std::lock_guard lock(mu);
+                              this->capture_error = error;
+                          }
+#endif
+#ifndef _WIN32
                           if (!video)
                               return;
+#endif
+
                           for (int i = 0; i < 150 && !stop.stop_requested(); ++i)
                               std::this_thread::sleep_for(std::chrono::milliseconds(20));
                           continue;
                       }
+#ifdef _WIN32
+                      {
+                          std::lock_guard lock(mu);
+                          this->capture_error.clear();
+                      }
+#endif
                       const auto opened = std::chrono::steady_clock::now();
                       while (!stop.stop_requested()) {
                           std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#ifdef _WIN32
+                          {
+#else
                           if (video) {
+#endif
                               std::lock_guard lock(mu);
                               if (std::chrono::steady_clock::now() - std::max(opened, received) >
                                   std::chrono::seconds(3))
@@ -91,7 +120,8 @@ class AudioSources {
                           }
                       }
                   }
-              }) {}
+              }) {
+        }
 
         ~Session() {
             thread.request_stop();
@@ -378,6 +408,17 @@ class AudioSources {
     }
 
   public:
+#ifdef _WIN32
+    std::vector<lcomp::CaptureState> capture_states() {
+        std::vector<lcomp::CaptureState> result;
+        for (const auto& [id, session] : sessions_) {
+            std::lock_guard lock(session->mu);
+            if (!session->capture_error.empty())
+                result.push_back({id, 0, 0, session->capture_error});
+        }
+        return result;
+    }
+#endif
     /// Match buffered capture video with its own audio. Never persist this internal effect.
     void set_capture_delay(const ldoc::Source& source, std::chrono::nanoseconds delay) {
         std::lock_guard lock(mu_);
@@ -452,7 +493,7 @@ class AudioSources {
             };
             if (session &&
                 (session->source.type != source.type ||
-                 (source.type == "source.v4l2"
+                 (capture_video(source)
                       ? setting(session->source, "audioDevice") != setting(source, "audioDevice") ||
                             setting(session->source, "device") != setting(source, "device")
                       : session->source.settings != source.settings)))
@@ -462,7 +503,7 @@ class AudioSources {
             return session;
         };
         for (const auto& source : project.sources) {
-            if (source.type != "source.v4l2" || !ldoc::has_audio(source))
+            if (!capture_video(source) || !ldoc::has_audio(source))
                 continue;
             const auto it = source.settings.find("deactivateWhenHidden");
             const auto* deactivate =

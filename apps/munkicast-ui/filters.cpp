@@ -229,7 +229,7 @@ QVariantList Document::filterTypes(const QString& owner) const {
     const bool audio = !source || ldoc::has_audio(*source);
     for (const auto& info : lcomp::filter_catalog()) {
 #ifdef _WIN32
-        if (info.audio)
+        if (info.type == "filter.vst" || info.type == "filter.noise-suppression")
             continue;
 #endif
         if ((info.audio && !audio) || (!info.audio && audioOnly))

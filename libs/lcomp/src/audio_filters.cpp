@@ -9,8 +9,10 @@
 #include <lcomp/vst.hpp>
 #include <map>
 #include <numbers>
+#ifndef _WIN32
 #include <rnnoise.h>
 #include <speex/speex_preprocess.h>
+#endif
 
 namespace lcomp {
 struct AudioFilters::Impl {
@@ -20,18 +22,24 @@ struct AudioFilters::Impl {
         double envelope = 0, gain = 1, hold = 0, rms = 0;
         bool open = false;
         std::array<std::array<double, 11>, 2> eq{};
+#ifndef _WIN32
         std::array<DenoiseState*, 2> rn{};
         std::array<SpeexPreprocessState*, 2> speex{};
+#endif
         std::deque<float> delay;
+#ifndef _WIN32
         std::unique_ptr<VstWorker> vst;
+#endif
 
         ~State() {
+#ifndef _WIN32
             for (auto* p : rn)
                 if (p)
                     rnnoise_destroy(p);
             for (auto* p : speex)
                 if (p)
                     speex_preprocess_state_destroy(p);
+#endif
         }
     };
 
@@ -46,7 +54,7 @@ std::expected<void, std::string>
 AudioFilters::process(std::span<float> samples, std::span<const ldoc::Effect> effects,
                       const std::function<std::span<const float>(const ldoc::Id&)>& sidechain) {
     const auto fail = [&](std::string error) -> std::expected<void, std::string> {
-        std::ranges::fill(samples, 0);
+        std::ranges::fill(samples, 0.0f);
         return std::unexpected(std::move(error));
     };
     if (samples.size() != 960)
@@ -87,12 +95,16 @@ AudioFilters::process(std::span<float> samples, std::span<const ldoc::Effect> ef
         const auto amp = [](double db) { return std::pow(10.0, db / 20); };
         const auto coefficient = [](double ms) { return ms <= 0 ? 0 : std::exp(-1 / (ms * 48)); };
         if (e.type == "filter.vst") {
+#ifdef _WIN32
+            return fail("VST is unavailable in this Windows build");
+#else
             if (filter_text(e, "path").empty())
                 return fail("Choose a Linux VST2 plugin");
             if (!state.vst)
                 state.vst = std::make_unique<VstWorker>(e);
             if (!state.vst->process(samples, e.params))
                 return fail("VST plugin warming up, unavailable, or failed");
+#endif
         } else if (e.type == "filter.video-delay") {
             const auto length = static_cast<std::size_t>(n("delay_ms")) * 96;
             if (state.delay.size() != length)
@@ -127,6 +139,9 @@ AudioFilters::process(std::span<float> samples, std::span<const ldoc::Effect> ef
                 s[8] = input;
             }
         } else if (e.type == "filter.noise-suppression") {
+#ifdef _WIN32
+            return fail("Noise suppression is unavailable in this Windows build");
+#else
             const bool rn = filter_text(e, "method") == "rnnoise";
             if (rn && rnnoise_get_frame_size() != 480)
                 return fail("RNNoise frame size is unsupported");
@@ -161,6 +176,7 @@ AudioFilters::process(std::span<float> samples, std::span<const ldoc::Effect> ef
                         samples[i * 2 + ch] = input[i] / 32768.0f;
                 }
             }
+#endif
         } else {
             std::span<const float> detector = samples;
             const auto side = filter_text(e, "sidechain");

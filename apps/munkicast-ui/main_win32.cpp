@@ -17,7 +17,13 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QEventLoop>
+#include <QFileInfo>
+#include <QJSValue>
+#include <QJsonDocument>
+#include <QMouseEvent>
 #include <QQmlApplicationEngine>
+#include <QQuickItem>
 #include <QQuickWindow>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -75,8 +81,12 @@ int main(int argc, char** argv) {
     const QCommandLineOption layout_opt("layout", "Workspace layout.", "path");
     const QCommandLineOption shot_opt("check-shot", "Save workspace screenshot with --check.",
                                       "file");
-    parser.addOptions({check_opt, native_opt, project_opt, layout_opt, shot_opt});
+    const QCommandLineOption capture_opt("check-capture-card",
+                                         "Verify live Elgato pixels during --check-native.");
+    parser.addOptions({check_opt, native_opt, project_opt, layout_opt, shot_opt, capture_opt});
     parser.process(app);
+    if (parser.isSet(capture_opt) && !native_check)
+        return fail("--check-capture-card requires --check-native");
     QTemporaryDir checkLayout;
     const auto layout_path =
         parser.isSet(layout_opt) ? std::filesystem::path(parser.value(layout_opt).toStdWString())
@@ -296,26 +306,241 @@ int main(int argc, char** argv) {
         if (!document.exportCollection(saved, false) || !document.openCollection(saved))
             return fail("Workspace project save/reopen failed");
         document.activateScene(scene);
+        auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        if (!window)
+            return fail("Workspace window unavailable");
+        const auto settle = [] {
+            QEventLoop events;
+            QTimer::singleShot(80, &events, &QEventLoop::quit);
+            events.exec();
+        };
+        const auto find = [](auto&& self, QQuickItem* root, const QString& name) -> QQuickItem* {
+            if (root->objectName() == name)
+                return root;
+            for (auto* child : root->childItems())
+                if (auto* found = self(self, child, name))
+                    return found;
+            return nullptr;
+        };
+        const auto item = [&](const char* name) {
+            return find(find, window->contentItem(), QString::fromLatin1(name));
+        };
+        const auto click = [&](QQuickItem* target) {
+            if (!target || !target->isVisible() || !target->isEnabled())
+                return false;
+            const auto point =
+                target->mapToScene(QPointF(target->width() / 2, target->height() / 2));
+            for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+                QMouseEvent event(type, point, window->mapToGlobal(point), Qt::LeftButton,
+                                  type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                                  Qt::NoModifier);
+                QCoreApplication::sendEvent(window, &event);
+            }
+            settle();
+            return true;
+        };
+        settle();
+        for (qsizetype index = 0; const auto& kind : document.sourceTypes()) {
+            const auto type = kind.toMap().value("id").toString();
+            if (!click(item("addSourceButton")))
+                return fail("Add Source button disabled or missing");
+            auto* picker = item("addSourceDialog");
+            auto* list = item("addSourceTypeList");
+            if (!picker || !picker->isVisible() || !list)
+                return fail("Add Source button did not open the source dialog");
+            list->setProperty("contentY",
+                              std::min(double(index * 30),
+                                       std::max(0.0, list->property("contentHeight").toDouble() -
+                                                         list->height())));
+            settle();
+            QQuickItem* row = nullptr;
+            const auto find_row = [&](auto&& self, QQuickItem* root) -> void {
+                if (root->objectName() == QLatin1String("addSourceType")) {
+                    auto data = root->property("modelData");
+                    if (data.metaType() == QMetaType::fromType<QJSValue>())
+                        data = data.value<QJSValue>().toVariant();
+                    if (data.toMap().value("id").toString() == type)
+                        row = root;
+                }
+                for (auto* child : root->childItems())
+                    self(self, child);
+            };
+            find_row(find_row, list);
+            if (!click(row) || picker->property("selectedType").toString() != type)
+                return fail(qPrintable("Source type cannot be selected: " + type));
+            if (type == QLatin1String("source.v4l2") && parser.isSet(shot_opt)) {
+                const auto path = parser.value(shot_opt) + QStringLiteral("-sources.png");
+                if (!window->grabWindow().save(path))
+                    return fail("Source dialog screenshot failed");
+            }
+            const auto before = document.projectForBindings().sources.size();
+            if (!click(item("addNewSourceTile")))
+                return fail("Add new source tile disabled or missing");
+            auto* settings = item("sourceSettingsDialog");
+            if (document.projectForBindings().sources.size() != before + 1 || picker->isVisible() ||
+                !settings || !settings->isVisible() ||
+                settings->property("typeId").toString() != type)
+                return fail(qPrintable("Source creation/settings failed: " + type));
+            const auto sourceId = settings->property("sourceId").toString();
+            if (type == QLatin1String("source.slideshow")) {
+                QImage fixture(64, 64, QImage::Format_RGBA8888);
+                fixture.fill(QColor("#e73529"));
+                const auto path = checkCollections.path() + QStringLiteral("/slide.png");
+                if (!fixture.save(path) ||
+                    !QMetaObject::invokeMethod(settings, "setValue",
+                                               Q_ARG(QVariant, QStringLiteral("files")),
+                                               Q_ARG(QVariant, path)) ||
+                    !click(item("sourceSettingsOkButton")) || !click(item("sourceSettingsButton")))
+                    return fail("Slideshow UI apply/reopen failed");
+                auto* live = item("sourceSettingsLive");
+                bool shown = false;
+                for (int attempt = 0; attempt < 125 && !shown; ++attempt) {
+                    settle();
+                    const auto frame =
+                        preview.snapshot(settings->property("previewKey").toString());
+                    shown = live && live->isVisible() && !frame.isNull() &&
+                            frame.pixelColor(frame.width() / 2, frame.height() / 2) ==
+                                QColor("#e73529");
+                }
+                if (!shown)
+                    return fail("First worker frame did not appear in the settings UI");
+                std::fprintf(stderr, "Settings UI first worker frame: PASS\n");
+            }
+            if (type == QLatin1String("source.v4l2")) {
+                for (const auto& field : document.sourceSettingsSchema(type)) {
+                    const auto schema = field.toMap();
+                    if (schema.value("key") == QLatin1String("device"))
+                        for (const auto& label : schema.value("choiceLabels").toMap())
+                            std::fprintf(stderr, "Video Capture device choice: %s\n",
+                                         qPrintable(label.toString()));
+                }
+                if (parser.isSet(capture_opt)) {
+                    QString device;
+                    for (const auto& field : document.sourceSettingsSchema(type)) {
+                        const auto schema = field.toMap();
+                        if (schema.value("key") != QLatin1String("device"))
+                            continue;
+                        const auto labels = schema.value("choiceLabels").toMap();
+                        for (auto it = labels.cbegin(); it != labels.cend(); ++it)
+                            if (it.value().toString().contains("Game Capture 4K60 Pro MK.2"))
+                                device = it.key();
+                    }
+                    if (device.isEmpty() ||
+                        !QMetaObject::invokeMethod(settings, "setValue",
+                                                   Q_ARG(QVariant, QStringLiteral("device")),
+                                                   Q_ARG(QVariant, device)) ||
+                        !click(item("sourceSettingsOkButton")) ||
+                        !click(item("sourceSettingsButton")) || !settings->isVisible())
+                        return fail("Elgato selection/apply/reopen failed");
+                    const auto key = settings->property("previewKey").toString();
+                    bool pixels = false;
+                    auto* live = item("sourceSettingsLive");
+                    for (int attempt = 0; attempt < 250 && (!pixels || !live || !live->isVisible());
+                         ++attempt) {
+                        settle();
+                        const auto frame = preview.snapshot(key);
+                        if (frame.isNull())
+                            continue;
+                        const auto first = frame.pixel(0, 0);
+                        for (int y = 0; y < frame.height() && !pixels; y += 31)
+                            for (int x = 0; x < frame.width() && !pixels; x += 31)
+                                pixels = frame.pixel(x, y) != first;
+                    }
+                    if (!pixels || !live || !live->isVisible()) {
+                        const auto frame = preview.snapshot(key);
+                        std::fprintf(stderr,
+                                     "Elgato UI key=%s pixels=%d visible=%d frame=%dx%d caption=%s "
+                                     "stats=%s\n",
+                                     qPrintable(key), pixels, live && live->isVisible(),
+                                     frame.width(), frame.height(),
+                                     qPrintable(preview.caption(key)),
+                                     QJsonDocument::fromVariant(preview.captureStats())
+                                         .toJson(QJsonDocument::Compact)
+                                         .constData());
+                        if (parser.isSet(shot_opt))
+                            window->grabWindow().save(parser.value(shot_opt) + "-failure.png");
+                        return fail("Elgato live picture did not reach the settings UI");
+                    }
+                    std::fprintf(stderr, "Elgato UI select/apply/live picture: PASS\n");
+                }
+                if (parser.isSet(shot_opt) &&
+                    !window->grabWindow().save(parser.value(shot_opt) + "-capture.png"))
+                    return fail("Capture settings screenshot failed");
+            }
+            if (!click(item("sourceSettingsCancelButton")) || settings->isVisible())
+                return fail("Source settings could not be closed");
+            document.removeSourceAndUses(sourceId);
+            settle();
+            std::fprintf(stderr, "Source dialog select/create/settings: %s PASS\n",
+                         qPrintable(type));
+            ++index;
+        }
         auto* timer = new QTimer(&app);
-        QObject::connect(timer, &QTimer::timeout, &app, [&, attempts = 0]() mutable {
-            const auto image = preview.snapshot({});
-            const bool pixels =
-                !image.isNull() &&
-                image.pixelColor(image.width() / 2, image.height() / 2) == QColor("#3b82f6");
-            ++attempts;
-            if (attempts < 10 || (!pixels && attempts < 150))
-                return;
-            const bool passed = preview.rendererAttached() && pixels &&
-                                qobject_cast<QQuickWindow*>(engine.rootObjects().first());
-            bool screenshot = true;
-            if (passed && parser.isSet(shot_opt))
-                screenshot = qobject_cast<QQuickWindow*>(engine.rootObjects().first())
-                                 ->grabWindow()
-                                 .save(parser.value(shot_opt));
-            std::fprintf(stderr, "Windows workspace save/reopen/render smoke: %s\n",
-                         passed && screenshot ? "PASS" : "FAIL");
-            app.exit(passed && screenshot ? 0 : 1);
-        });
+        QObject::connect(
+            timer, &QTimer::timeout, &app,
+            [&, attempts = 0, phase = 0, recorded_ticks = 0,
+             recordPath =
+                 checkCollections.path() + QStringLiteral("/Workspace-recording.mp4")]() mutable {
+                const auto image = preview.snapshot({});
+                const bool pixels =
+                    !image.isNull() &&
+                    image.pixelColor(image.width() / 2, image.height() / 2) == QColor("#3b82f6");
+                ++attempts;
+                if (attempts > 200) {
+                    std::fprintf(stderr, "Windows workspace recording smoke: timed out\n");
+                    app.exit(1);
+                    return;
+                }
+                if (attempts < 10 || (!pixels && attempts < 150))
+                    return;
+                const bool passed = preview.rendererAttached() && pixels &&
+                                    qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+                if (!passed) {
+                    app.exit(1);
+                    return;
+                }
+                if (phase == 0) {
+                    if (parser.isSet(shot_opt) &&
+                        !qobject_cast<QQuickWindow*>(engine.rootObjects().first())
+                             ->grabWindow()
+                             .save(parser.value(shot_opt))) {
+                        app.exit(1);
+                        return;
+                    }
+                    const auto target = document.recordingEncodeId();
+                    if (target.isEmpty()) {
+                        std::fprintf(stderr,
+                                     "Windows workspace AAC recording target unavailable\n");
+                        app.exit(1);
+                        return;
+                    }
+                    const auto canvasId = QString::fromStdString(
+                        document.projectForBindings().canvases.front().id.to_string());
+                    document.setCanvasSize(canvasId, 64, 64);
+                    document.setCanvasFps(canvasId, 30, 1);
+                    preview.startRecording(target, recordPath);
+                    phase = 1;
+                    return;
+                }
+                if (preview.recordingPending())
+                    return;
+                if (phase == 1) {
+                    if (!preview.recording()) {
+                        app.exit(1);
+                        return;
+                    }
+                    if (++recorded_ticks < 5)
+                        return;
+                    preview.stopRecording(document.recordingEncodeId());
+                    phase = 2;
+                    return;
+                }
+                const bool recorded = !preview.recording() && QFileInfo(recordPath).size() > 1000;
+                std::fprintf(stderr,
+                             "Windows workspace save/reopen/render/AAC recording smoke: %s\n",
+                             recorded ? "PASS" : "FAIL");
+                app.exit(recorded ? 0 : 1);
+            });
         timer->start(100);
     }
     return app.exec();

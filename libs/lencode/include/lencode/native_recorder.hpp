@@ -6,7 +6,8 @@
 namespace lencode {
 class NativeRecorder {
   public:
-    NativeRecorder();
+    NativeRecorder(std::function<void(const ldoc::Id&)> select_audio = {},
+                   std::function<std::vector<float>()> audio_samples = {});
     ~NativeRecorder();
     lcomp::RecordState control(const lcomp::RecordRequest&, const ldoc::Project&);
     bool wants(const ldoc::Id&) const;

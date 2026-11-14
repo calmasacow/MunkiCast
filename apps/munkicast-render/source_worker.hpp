@@ -5,6 +5,7 @@
 #include <functional>
 #include <lcomp/preview.hpp>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 // ponytail: one process per retained source; pool by decoding policy if cold startup is next.
@@ -18,11 +19,18 @@ class SourceWorker {
 
     void set_active(bool active) { active_.store(active); }
 
+    lcomp::CaptureState status() const {
+        std::lock_guard lock(status_mu_);
+        return status_;
+    }
+
     void restart() { restart_.fetch_add(1); }
 
     void stop() { thread_.request_stop(); }
 
   private:
+    mutable std::mutex status_mu_;
+    lcomp::CaptureState status_;
     std::atomic<bool> active_{true};
     bool priority_ = false;
     std::atomic<std::int64_t> restart_{0};

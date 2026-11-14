@@ -1196,7 +1196,16 @@ void Preview::startRecording(const QString& encodeId, const QString& path) {
     recording_encode_ = id.value_or(ldoc::Id::nil());
     const auto* canvas = encode ? latest_.canvas(encode->canvas) : nullptr;
     recording_rate_ = canvas ? canvas->fps : ldoc::Fps{};
+#ifdef _WIN32
+    const auto output = std::ranges::find_if(latest_.outputs, [&](const auto& destination) {
+        return id && destination.encode == *id &&
+               destination.destination.kind == ldoc::DestinationKind::File;
+    });
+    send_record(encodeId, path, true,
+                output == latest_.outputs.end() ? ldoc::Id::nil() : output->id);
+#else
     send_record(encodeId, path, true);
+#endif
 }
 
 void Preview::startStreaming(const QString& outputId) {

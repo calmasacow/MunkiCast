@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "audio_sources.hpp"
 #include "lcapture/desktop_win32.hpp"
 #include "lcomp/countdown.hpp"
 #include "lcomp/preview.hpp"
 #include "lencode/native_recorder.hpp"
+#include "source_worker.hpp"
 
 #include <QCoreApplication>
 #include <charconv>
@@ -43,11 +45,53 @@ int main(int argc, char** argv) {
         };
 
         std::map<std::string, Capture> captures;
+        AudioSources audio;
+
+        struct Worker {
+            ldoc::Source source;
+            std::mutex mu;
+            std::shared_ptr<const lcomp::PreviewFrame> frame;
+            std::unique_ptr<SourceWorker> process;
+        };
+
+        std::map<ldoc::Id, std::unique_ptr<Worker>> workers;
         std::set<std::string> touched;
+        std::set<ldoc::Id> touched_workers;
         const lcomp::FrameSource frames =
             [&](const ldoc::Source& source) -> lcomp::CapturedPicture {
-            if (source.type != "source.screen")
-                return {};
+            if (source.type != "source.screen") {
+                if (source.type == "source.audio-input" || source.type == "source.audio-output")
+                    return {};
+                touched_workers.insert(source.id);
+                auto& worker = workers[source.id];
+                if (worker && (worker->source.settings != source.settings ||
+                               worker->source.type != source.type))
+                    worker.reset();
+                if (!worker) {
+                    worker = std::make_unique<Worker>();
+                    worker->source = source;
+                    auto* state = worker.get();
+                    worker->process = std::make_unique<SourceWorker>(
+                        source,
+                        [state](auto frame) {
+                            std::lock_guard lock(state->mu);
+                            state->frame = std::move(frame);
+                        },
+                        [&, id = source.id](auto pcm) { audio.ingest(id, pcm); });
+                }
+                worker->process->set_active(true);
+                std::lock_guard lock(worker->mu);
+                if (!worker->frame)
+                    return {};
+                lcomp::CapturedPicture picture;
+                picture.width = worker->frame->width;
+                picture.height = worker->frame->height;
+                picture.pixels = worker->frame->bytes().data();
+                picture.size = worker->frame->bytes().size();
+                picture.owner = worker->frame;
+                picture.bgra = false;
+                return picture;
+            }
             const auto key = source.id.to_string();
             touched.insert(key);
             auto& capture = captures[key];
@@ -92,7 +136,8 @@ int main(int argc, char** argv) {
             picture.owner = std::move(frame);
             return picture;
         };
-        lencode::NativeRecorder recorder;
+        lencode::NativeRecorder recorder([&](const auto& bus) { audio.tap(bus); },
+                                         [&] { return audio.drain_tap(); });
         lcomp::RecordHooks recording;
         recording.control = [&](const auto& r, const auto& p) { return recorder.control(r, p); };
         recording.wants = [&](const auto& id) { return recorder.wants(id); };
@@ -105,13 +150,43 @@ int main(int argc, char** argv) {
                 std::erase_if(captures,
                               [&](const auto& item) { return !touched.contains(item.first); });
                 touched.clear();
+                std::erase_if(workers, [&](const auto& item) {
+                    if (touched_workers.contains(item.first))
+                        return false;
+                    const auto& source = item.second->source;
+                    const bool shutdown = lcomp::timer_flag(
+                        source.settings, source.type == "source.v4l2"      ? "deactivateWhenHidden"
+                                         : source.type == "source.browser" ? "shutdownWhenHidden"
+                                                                           : "closeWhenInactive");
+                    if (!shutdown)
+                        item.second->process->set_active(false);
+                    return shutdown;
+                });
+                touched_workers.clear();
             },
-            {}, {}, {}, {}, recording,
+            {}, {},
+            [&](const auto& project) {
+                std::erase_if(workers,
+                              [&](const auto& item) { return !project.source(item.first); });
+                return audio.meters(project);
+            },
+            {}, recording,
             [&] {
                 std::vector<lcomp::CaptureState> states;
                 for (const auto& [key, capture] : captures)
                     if (auto id = ldoc::Id::parse(key))
                         states.push_back({*id, 0, 0, capture.error});
+                const auto audio_states = audio.capture_states();
+                for (const auto& [id, worker] : workers) {
+                    auto state = worker->process->status();
+                    for (const auto& input : audio_states)
+                        if (input.source == id)
+                            state.error += (state.error.empty() ? "" : "; ") + input.error;
+                    states.push_back(std::move(state));
+                }
+                for (const auto& state : audio_states)
+                    if (!workers.contains(state.source))
+                        states.push_back(state);
                 return states;
             });
         if (!served) {

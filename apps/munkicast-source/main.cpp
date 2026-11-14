@@ -1,7 +1,20 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _WIN32
 #include "alpha_video.hpp"
 #include "decklink.hpp"
+#else
+// ponytail: Windows uses Qt decoders; add libvpx for transparent WebM alpha.
+#include <QCamera>
+#include <QCameraDevice>
+#include <QCameraFormat>
+#include <QCapturableWindow>
+#include <QMediaCaptureSession>
+#include <QMediaDevices>
+#include <QWindowCapture>
+#include <windows.h>
+
+#endif
 
 #include <QApplication>
 #include <QAudioBuffer>
@@ -32,7 +45,9 @@
 #include <lcomp/preview.hpp>
 #include <mutex>
 #include <thread>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 namespace {
 class Content : public QObject {
@@ -40,7 +55,15 @@ class Content : public QObject {
     QSize size_;
     QImage image_;
     std::unique_ptr<QMediaPlayer> player_;
+#ifndef _WIN32
     std::unique_ptr<AlphaVideo> alpha_;
+#else
+    std::unique_ptr<QMediaCaptureSession> capture_;
+    std::unique_ptr<QCamera> camera_;
+    std::unique_ptr<QWindowCapture> window_;
+    QTimer camera_watchdog_;
+    QElapsedTimer camera_arrival_;
+#endif
     QElapsedTimer media_position_clock_;
     qint64 media_position_ = 0;
     bool active_ = true;
@@ -57,10 +80,19 @@ class Content : public QObject {
     std::unique_ptr<QAudioBufferOutput> audio_;
     std::vector<float> audio_pending_;
     std::mutex audio_mu_;
+#ifndef _WIN32
     std::unique_ptr<munkicast::capture::AudioSink> browser_sink_;
+#endif
     std::unique_ptr<munkicast::capture::AudioCapture> browser_audio_;
+#ifndef _WIN32
     std::unique_ptr<Decklink> decklink_;
+#endif
+    std::string error_;
+    double negotiated_fps_ = 0;
+    std::uint64_t received_ = 0;
+    QElapsedTimer received_clock_;
     std::atomic<bool> vendor_frame_pending_{false};
+    std::atomic<bool> camera_frame_pending_{false};
     std::uint64_t generation_ = 0;
     std::unique_ptr<QVideoSink> video_;
     QTimer slides_;
@@ -106,7 +138,9 @@ class Content : public QObject {
         valid_ = !image.isNull();
         if (valid_ && !active_ && flag("restartOnActivate", true)) {
             if (player_) player_->pause();
+#ifndef _WIN32
             if (alpha_) alpha_->pause();
+#endif
             if (movie_) movie_->setPaused(true);
         }
         if (valid_ &&
@@ -115,8 +149,12 @@ class Content : public QObject {
             qWarning("source frame exceeds image budget");
             valid_ = false;
         }
-        if (valid_ && (image.size() == size_ || source_.type == "source.media" ||
-                       source_.type == "source.playlist")) {
+        if (valid_ && (image.size() == size_ ||
+#ifdef _WIN32
+                       source_.type == "source.v4l2" || source_.type == "source.blackmagic" ||
+                       source_.type == "source.window" || source_.type == "source.game" ||
+#endif
+                       source_.type == "source.media" || source_.type == "source.playlist")) {
             image_ = image.convertToFormat(QImage::Format_RGBA8888);
             dirty = true;
             return;
@@ -179,7 +217,9 @@ class Content : public QObject {
 
     void play_file() try {
         media_position_clock_.invalidate();
+#ifndef _WIN32
         alpha_.reset();
+#endif
         movie_.reset();
         if (player_)
             player_->stop();
@@ -233,6 +273,7 @@ class Content : public QObject {
             movie_->start();
             return;
         }
+#ifndef _WIN32
         if (suffix == "webm") {
             auto alpha = std::make_unique<AlphaVideo>();
             if (alpha->open(path))
@@ -251,6 +292,9 @@ class Content : public QObject {
                 [this](const QImage& image) { publish(image); }, finished);
             return;
         }
+#else
+        const double speed = std::clamp(number("speedPercent", 100), 25, 400) / 100.0;
+#endif
         if (!allow_player_) {
             waiting_for_player_ = true;
             return;
@@ -258,16 +302,22 @@ class Content : public QObject {
         waiting_for_player_ = false;
         ensure_player();
         player_->setPlaybackRate(speed);
+#ifndef _WIN32
         player_->setVideoSink(alpha_ ? nullptr : video_.get());
+#endif
         player_->setSource(QUrl::fromLocalFile(path));
         player_->play();
+#ifndef _WIN32
         if (alpha_)
             alpha_->start(
                 player_->playbackRate(), [this] { return media_position(); },
                 [this](const QImage& image) { publish(image); }, finished);
+#endif
     } catch (const std::exception& error) {
         qWarning("media source: %s", error.what());
+#ifndef _WIN32
         alpha_.reset();
+#endif
         movie_.reset();
         publish({});
     }
@@ -288,7 +338,12 @@ class Content : public QObject {
         audio_ = std::make_unique<QAudioBufferOutput>(format);
         player_->setAudioBufferOutput(audio_.get());
         connect(player_.get(), &QMediaPlayer::tracksChanged, this, [this] {
-            player_->setActiveVideoTrack(alpha_ || player_->videoTracks().isEmpty() ? -1 : 0);
+#ifndef _WIN32
+            const bool alpha = bool(alpha_);
+#else
+            const bool alpha = false;
+#endif
+            player_->setActiveVideoTrack(alpha || player_->videoTracks().isEmpty() ? -1 : 0);
         });
         connect(
             audio_.get(), &QAudioBufferOutput::audioBufferReceived, this,
@@ -308,18 +363,159 @@ class Content : public QObject {
         connect(player_.get(), &QMediaPlayer::errorOccurred, this,
                 [this](auto, const QString& error) {
                     qWarning("media source: %s", qPrintable(error));
+                    error_ = error.toStdString();
                     publish({});
                 });
         connect(player_.get(), &QMediaPlayer::mediaStatusChanged, this, [this](auto status) {
-            if (status == QMediaPlayer::EndOfMedia && !alpha_ && !movie_)
+#ifndef _WIN32
+            const bool alpha = bool(alpha_);
+#else
+            const bool alpha = false;
+#endif
+            if (status == QMediaPlayer::EndOfMedia && !alpha && !movie_)
                 media_finished();
         });
     }
 
+#ifdef _WIN32
+    void configure_capture() {
+        camera_watchdog_.stop();
+        capture_ = std::make_unique<QMediaCaptureSession>();
+        video_ = std::make_unique<QVideoSink>();
+        capture_->setVideoSink(video_.get());
+        const auto generation = generation_;
+        connect(
+            video_.get(), &QVideoSink::videoFrameChanged, this,
+            [this, generation](const QVideoFrame& frame) {
+                if (camera_frame_pending_.exchange(true))
+                    return;
+                // ponytail: one pending CPU conversion; use GPU conversion for sustained 4K/60.
+                // Bound conversion work before it reaches the GUI event queue. At 4K the
+                // converter can run slower than the camera; transport must still get serviced.
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, generation, frame] {
+                        if (generation == generation_) {
+                            ++received_;
+                            camera_arrival_.restart();
+                            error_.clear();
+                            publish(frame.toImage());
+                        }
+                        camera_frame_pending_ = false;
+                    },
+                    Qt::QueuedConnection);
+            },
+            Qt::DirectConnection);
+        if (source_.type == "source.window" || source_.type == "source.game") {
+            if (!flag("captureConsent", false))
+                throw std::runtime_error("Window capture requires consent in source settings");
+            const auto identity = QString::fromStdString(text("window"));
+            const auto parts = identity.split(':');
+            bool handle_valid = false, pid_valid = false;
+            const auto handle = reinterpret_cast<HWND>(parts.value(0).toULongLong(&handle_valid));
+            const auto pid = parts.value(1).toULong(&pid_valid);
+            DWORD owner = 0;
+            GetWindowThreadProcessId(handle, &owner);
+            wchar_t title[1024]{};
+            GetWindowTextW(handle, title, 1024);
+            if (!handle_valid || !pid_valid || owner != pid || !IsWindow(handle) || !title[0])
+                throw std::runtime_error("Selected window closed; choose it again");
+            const auto caption = QString::fromWCharArray(title);
+            const auto windows = QWindowCapture::capturableWindows();
+            const auto matches =
+                std::count_if(windows.begin(), windows.end(),
+                              [&](const auto& item) { return item.description() == caption; });
+            if (matches != 1)
+                throw std::runtime_error(
+                    "Window title is ambiguous; give the window a unique title");
+            for (qsizetype i = 0; i < windows.size(); ++i) {
+                if (caption != windows[i].description())
+                    continue;
+                window_ = std::make_unique<QWindowCapture>();
+                capture_->setWindowCapture(window_.get());
+                connect(window_.get(), &QWindowCapture::errorOccurred, this,
+                        [this](auto, const QString& message) {
+                            error_ = message.toStdString();
+                            publish({});
+                        });
+                window_->setWindow(windows[i]);
+                window_->start();
+                return;
+            }
+            throw std::runtime_error("Selected window is unavailable; choose it again");
+        }
+        const auto identity = QByteArray::fromStdString(text("device"));
+        for (const auto& device : QMediaDevices::videoInputs()) {
+            if (device.id() != identity)
+                continue;
+            if (source_.type == "source.blackmagic" &&
+                !device.description().contains("Blackmagic", Qt::CaseInsensitive) &&
+                !device.description().contains("DeckLink", Qt::CaseInsensitive))
+                throw std::runtime_error("Select a Blackmagic Windows capture driver");
+            QCameraFormat selected;
+            const auto resolution = QString::fromStdString(text("resolution", "Auto"));
+            const auto parts = resolution.split('x');
+            const bool explicit_size = parts.size() == 2;
+            const auto rate_text = QString::fromStdString(text("frameRate", "Auto"));
+            bool explicit_rate = false;
+            const double rate = rate_text.toDouble(&explicit_rate);
+            const auto format_name = text("videoFormat", "Auto");
+            for (const auto& format : device.videoFormats()) {
+                if (explicit_size &&
+                    format.resolution() != QSize(parts[0].toInt(), parts[1].toInt()))
+                    continue;
+                if (explicit_rate &&
+                    (rate < format.minFrameRate() - 0.01 || rate > format.maxFrameRate() + 0.01))
+                    continue;
+                if (format_name != "Auto" &&
+                    format_name !=
+                        QVideoFrameFormat::pixelFormatToString(format.pixelFormat()).toStdString())
+                    continue;
+                // The driver puts its preferred/current mode first. Explicit fields filter it;
+                // never replace a requested rate with a nearby unsupported rate.
+                selected = format;
+                break;
+            }
+            if (selected.isNull())
+                throw std::runtime_error("Device does not support the selected capture mode");
+            negotiated_fps_ = selected.maxFrameRate();
+            camera_ = std::make_unique<QCamera>(device);
+            camera_->setCameraFormat(selected);
+            connect(camera_.get(), &QCamera::errorOccurred, this,
+                    [this](auto, const QString& message) {
+                        error_ = message.toStdString();
+                        publish({});
+                    });
+            capture_->setCamera(camera_.get());
+            camera_arrival_.start();
+            camera_watchdog_.start(1000);
+            camera_->start();
+            return;
+        }
+        throw std::runtime_error("Selected video device is unavailable");
+    }
+#endif
+
   public:
+    lcomp::CaptureState capture_state() const {
+        const auto elapsed = received_clock_.isValid() ? received_clock_.elapsed() : 0;
+        return {source_.id, static_cast<std::uint32_t>(negotiated_fps_ * 1000),
+                elapsed > 0 ? static_cast<std::uint32_t>(received_ * 1000000 /
+                                                         static_cast<std::uint64_t>(elapsed))
+                            : 0,
+                error_};
+    }
     std::atomic<bool> dirty{true};
 
     Content() {
+#ifdef _WIN32
+        connect(&camera_watchdog_, &QTimer::timeout, this, [this] {
+            if (camera_ && camera_arrival_.isValid() && camera_arrival_.elapsed() > 5000) {
+                error_ = "Capture device stopped delivering frames";
+                publish({});
+            }
+        });
+#endif
         connect(&countdown_timer_, &QTimer::timeout, this, [this] { draw_text(); });
         connect(&slides_, &QTimer::timeout, this, [this] {
             if (files_.empty())
@@ -337,10 +533,18 @@ class Content : public QObject {
     }
 
     ~Content() override {
+#ifndef _WIN32
         decklink_.reset();
+#else
+        camera_.reset();
+        window_.reset();
+        capture_.reset();
+#endif
         web_.reset();
         browser_audio_.reset();
+#ifndef _WIN32
         browser_sink_.reset();
+#endif
     }
 
     /// Draw a caption giving every digit the same advance, so a clock does not move as its
@@ -510,12 +714,16 @@ class Content : public QObject {
         if (active) {
             media_position_clock_.start();
             if (player_) player_->play();
+#ifndef _WIN32
             if (alpha_) alpha_->resume();
+#endif
             if (movie_) movie_->setPaused(false);
         } else {
             media_position_clock_.start();
             if (player_) { player_->pause(); player_->setPosition(0); }
+#ifndef _WIN32
             if (alpha_) alpha_->rewind();
+#endif
             if (movie_) { movie_->jumpToFrame(0); movie_->setPaused(true); }
         }
     }
@@ -539,7 +747,10 @@ class Content : public QObject {
             if (restarted) {
                 media_position_clock_.start();
                 if (player_) { player_->setPosition(0); if (active_) player_->play(); }
-                if (alpha_) alpha_->rewind();
+#ifndef _WIN32
+                if (alpha_)
+                    alpha_->rewind();
+#endif
                 if (movie_) { movie_->jumpToFrame(0); movie_->setPaused(!active_); }
             }
             return;
@@ -551,20 +762,34 @@ class Content : public QObject {
         countdown_last_.assign(1, '\0');
         countdown_epoch_ = QDateTime::currentMSecsSinceEpoch();
         countdown_clock_.start();
+#ifndef _WIN32
         alpha_.reset();
+#endif
         movie_.reset();
+#ifndef _WIN32
         decklink_.reset();
+#else
+        camera_.reset();
+        window_.reset();
+        capture_.reset();
+#endif
         ++generation_;
         web_frames_.stop();
         web_.reset();
         browser_audio_.reset();
+#ifndef _WIN32
         browser_sink_.reset();
+#endif
         if (player_)
             player_->stop();
         {
             std::lock_guard lock(audio_mu_);
             audio_pending_.clear();
         }
+        error_.clear();
+        negotiated_fps_ = 0;
+        received_ = 0;
+        received_clock_.start();
         source_ = source;
         size_ = QSize(number("width", 1920), number("height", 1080));
         if (size_.width() < 1 || size_.height() < 1 || size_.width() > 4096 ||
@@ -576,6 +801,7 @@ class Content : public QObject {
             countdown_widest_ = widest_countdown_caption();
             draw_text();
             if (flag("countdown.enabled", false)) countdown_timer_.start(100);
+#ifndef _WIN32
         } else if (source.type == "source.blackmagic") {
             std::string error;
             const auto generation = generation_;
@@ -596,22 +822,35 @@ class Content : public QObject {
                 [this](std::span<const float> pcm) { append_audio(pcm); }, error);
             if (!decklink_)
                 throw std::runtime_error(error);
+#else
+        } else if (source.type == "source.v4l2" || source.type == "source.blackmagic" ||
+                   source.type == "source.window" || source.type == "source.game") {
+            configure_capture();
+#endif
         } else if (source.type == "source.browser") {
             const QUrl url(QString::fromStdString(text("url")));
             if (!url.isValid() ||
                 (url.scheme() != "https" && url.scheme() != "http" && url.scheme() != "file"))
                 throw std::runtime_error("browser URL must use http, https or file");
             if (ldoc::has_audio(source)) {
-                const std::string sink = "munkicast_browser_" + std::to_string(getpid());
                 std::string audio_error;
+#ifdef _WIN32
+                browser_audio_ = munkicast::capture::AudioCapture::open(
+                    "process:" + std::to_string(QCoreApplication::applicationPid()), true,
+                    [this](auto pcm) { append_audio(pcm); }, audio_error, true);
+#else
+                const std::string sink = "munkicast_browser_" + std::to_string(getpid());
                 browser_sink_ = munkicast::capture::AudioSink::open(sink, audio_error);
                 if (browser_sink_) {
                     qputenv("PULSE_SINK", QByteArray::fromStdString(sink));
                     browser_audio_ = munkicast::capture::AudioCapture::open(
                         sink + ".monitor", false, [this](auto pcm) { append_audio(pcm); }, audio_error);
                 }
-                if (!browser_audio_)
+#endif
+                if (!browser_audio_) {
+                    error_ = "Browser audio: " + audio_error;
                     qWarning("browser audio: %s", audio_error.c_str());
+                }
             }
             web_ = std::make_unique<QWebEngineView>();
             web_->setAttribute(Qt::WA_TranslucentBackground, flag("transparentBackground", true));
@@ -678,6 +917,18 @@ class Content : public QObject {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc != 2 || !std::string_view(argv[1]).starts_with("--channel-handle="))
+        return 2;
+    std::uintptr_t value = 0;
+    const auto spec = std::string_view(argv[1]).substr(17);
+    const auto parsed = std::from_chars(spec.data(), spec.data() + spec.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != spec.data() + spec.size() || !value)
+        return 2;
+    const auto handle = reinterpret_cast<HANDLE>(value);
+    if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0))
+        return 2;
+#else
     const char* spec = std::getenv("MUNKICAST_CHANNEL_FD");
     int fd = -1;
     if (!spec)
@@ -685,6 +936,7 @@ int main(int argc, char** argv) {
     auto parsed = std::from_chars(spec, spec + std::strlen(spec), fd);
     if (parsed.ec != std::errc{} || *parsed.ptr || fd < 0)
         return 2;
+#endif
     // ponytail: Qt 6.12 image conversion uses a separate eight-thread GUI pool
     // per worker. Media sources already have concurrent decoder threads.
     qputenv("QT_NO_GUI_THREADPOOL", "1");
@@ -692,15 +944,24 @@ int main(int argc, char** argv) {
     qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
             qgetenv("QTWEBENGINE_CHROMIUM_FLAGS") +
                 " --disable-gpu --autoplay-policy=no-user-gesture-required");
+#ifdef _WIN32
+    qputenv("QT_QPA_FONTDIR", qgetenv("WINDIR") + "/Fonts");
+    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+#endif
     QApplication app(argc, argv);
     QImageReader::setAllocationLimit(128);
     Content content;
     std::thread transport([&] {
         try {
             auto result = lcomp::serve_preview(
-                lipc::Channel{lipc::Fd{fd}}, {}, {}, [&] { return content.dirty.exchange(false); },
-                [&](const ldoc::Project& project, const ldoc::Id&, std::uint32_t, lcomp::Picture*, bool,
-                    std::chrono::steady_clock::time_point) {
+#ifdef _WIN32
+                lipc::Channel{lipc::Resource{handle}}, {}, {},
+#else
+                lipc::Channel{lipc::Fd{fd}}, {}, {},
+#endif
+                [&] { return content.dirty.exchange(false); },
+                [&](const ldoc::Project& project, const ldoc::Id&, std::uint32_t, lcomp::Picture*,
+                    bool, std::chrono::steady_clock::time_point) {
                     lcomp::Picture frame;
                     std::string error;
                     QMetaObject::invokeMethod(
@@ -727,6 +988,14 @@ int main(int argc, char** argv) {
                         &content, [&] { packet = content.take_audio(); },
                         Qt::BlockingQueuedConnection);
                     return packet;
+                },
+                {},
+                [&] {
+                    lcomp::CaptureState state;
+                    QMetaObject::invokeMethod(
+                        &content, [&] { state = content.capture_state(); },
+                        Qt::BlockingQueuedConnection);
+                    return std::vector{state};
                 });
             if (!result)
                 qWarning("source worker: %s", result.error().c_str());

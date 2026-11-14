@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <codecapi.h>
+#include <deque>
 #include <format>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -39,6 +40,12 @@ struct NativeRecorder::Impl {
     ComPtr<IMFSinkWriter> writer;
     ComPtr<IMFByteStream> stream;
     DWORD index = 0;
+    DWORD audio_index = 0;
+    bool audio = false;
+    std::uint64_t audio_frames = 0;
+    std::deque<float> pending_audio;
+    std::function<void(const ldoc::Id&)> select_audio;
+    std::function<std::vector<float>()> audio_samples;
     ldoc::Id canvas;
     int width = 0, height = 0;
     LONGLONG duration = 0;
@@ -52,11 +59,20 @@ struct NativeRecorder::Impl {
         // The MP4 sink finalizes and closes its byte stream; flushing that closed stream fails.
         stream.Reset();
         state.running = state.recording = false;
+        if (select_audio)
+            select_audio(ldoc::Id::nil());
+        audio = false;
+        pending_audio.clear();
         checked(result, "finalize recording (partial file retained)");
     }
 };
 
-NativeRecorder::NativeRecorder() : impl_(std::make_unique<Impl>()) {}
+NativeRecorder::NativeRecorder(std::function<void(const ldoc::Id&)> select_audio,
+                               std::function<std::vector<float>()> audio_samples)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->select_audio = std::move(select_audio);
+    impl_->audio_samples = std::move(audio_samples);
+}
 
 NativeRecorder::~NativeRecorder() {
     try {
@@ -97,13 +113,21 @@ lcomp::RecordState NativeRecorder::control(const lcomp::RecordRequest& request,
         if (encode->encoder.keyframe_interval_ms < 0 ||
             encode->encoder.keyframe_interval_ms > 600000)
             throw std::runtime_error("Invalid keyframe interval");
+        const ldoc::AudioEncode* audio = nullptr;
         if (!request.output.is_nil()) {
             const auto output =
                 std::ranges::find(project.outputs, request.output, &ldoc::Output::id);
             if (output == project.outputs.end() ||
-                output->destination.kind != ldoc::DestinationKind::File || output->audio_encode)
-                throw std::runtime_error(
-                    "Windows MVP output must be a video-only file destination");
+                output->destination.kind != ldoc::DestinationKind::File)
+                throw std::runtime_error("Windows output must be a file destination");
+            if (output->audio_encode) {
+                audio = project.audio_encode(*output->audio_encode);
+                if (!audio || audio->codec != "aac" || !project.bus(audio->bus) ||
+                    !audio->extra.empty() || audio->bitrate_kbps < 96 ||
+                    audio->bitrate_kbps > 320 || !impl_->select_audio || !impl_->audio_samples)
+                    throw std::runtime_error(
+                        "Windows audio recording requires AAC 96..320 kbps and a connected bus");
+            }
         }
         if (encode->encoder.bitrate_kbps <= 0 || encode->encoder.bitrate_kbps > 1000000)
             throw std::runtime_error("Invalid video bitrate");
@@ -182,7 +206,38 @@ lcomp::RecordState NativeRecorder::control(const lcomp::RecordRequest& request,
                 "set keyframe interval");
         checked(impl_->writer->SetInputMediaType(impl_->index, input.Get(), parameters.Get()),
                 "negotiate native encoder");
+        impl_->audio = audio != nullptr;
+        impl_->audio_frames = 0;
+        impl_->pending_audio.clear();
+        if (audio) {
+            ComPtr<IMFMediaType> output_type, input_type;
+            checked(MFCreateMediaType(&output_type), "create AAC type");
+            checked(output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio), "select audio");
+            checked(output_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC), "select AAC");
+            checked(output_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2), "set AAC channels");
+            checked(output_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000), "set AAC rate");
+            checked(output_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16), "set AAC depth");
+            checked(output_type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                                           static_cast<UINT32>(audio->bitrate_kbps) * 125),
+                    "set AAC bitrate");
+            checked(output_type->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0), "select raw AAC");
+            checked(impl_->writer->AddStream(output_type.Get(), &impl_->audio_index),
+                    "add AAC output");
+            checked(MFCreateMediaType(&input_type), "create PCM type");
+            checked(input_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio), "select PCM audio");
+            checked(input_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM), "select PCM16");
+            checked(input_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2), "set PCM channels");
+            checked(input_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000), "set PCM rate");
+            checked(input_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16), "set PCM depth");
+            checked(input_type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4), "set PCM alignment");
+            checked(input_type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000),
+                    "set PCM byte rate");
+            checked(impl_->writer->SetInputMediaType(impl_->audio_index, input_type.Get(), nullptr),
+                    "negotiate AAC encoder");
+        }
         checked(impl_->writer->BeginWriting(), "start recording");
+        if (audio)
+            impl_->select_audio(audio->bus);
         impl_->started = std::chrono::steady_clock::now();
         impl_->state.running = impl_->state.recording = true;
     } catch (const std::exception& error) {
@@ -247,6 +302,47 @@ NativeRecorder::frame(const ldoc::Id& canvas, const lcomp::Picture& picture,
         checked(sample->SetSampleTime(std::max<LONGLONG>(stamp, 0)), "set sample timestamp");
         checked(sample->SetSampleDuration(impl_->duration), "set sample duration");
         checked(impl_->writer->WriteSample(impl_->index, sample.Get()), "encode video frame");
+        if (impl_->audio) {
+            const auto pcm = impl_->audio_samples();
+            for (const float value : pcm)
+                impl_->pending_audio.push_back(std::isfinite(value) ? value : 0);
+            while (impl_->pending_audio.size() > 96000)
+                impl_->pending_audio.pop_front();
+            const auto target = static_cast<std::uint64_t>(
+                (std::max<LONGLONG>(stamp, 0) + impl_->duration) * 48000 / 10000000);
+            if (target > impl_->audio_frames) {
+                const auto frames = std::min<std::uint64_t>(target - impl_->audio_frames, 48000);
+                ComPtr<IMFMediaBuffer> audio_buffer;
+                checked(MFCreateMemoryBuffer(static_cast<DWORD>(frames * 4), &audio_buffer),
+                        "allocate PCM sample");
+                BYTE* bytes = nullptr;
+                checked(audio_buffer->Lock(&bytes, nullptr, nullptr), "map PCM sample");
+                auto* samples = reinterpret_cast<short*>(bytes);
+                for (std::size_t i = 0; i < frames * 2; ++i) {
+                    const float value =
+                        impl_->pending_audio.empty() ? 0 : impl_->pending_audio.front();
+                    samples[i] = static_cast<short>(
+                        std::lround(std::clamp(value, -1.0f, 0.999969f) * 32768));
+                    if (!impl_->pending_audio.empty())
+                        impl_->pending_audio.pop_front();
+                }
+                checked(audio_buffer->Unlock(), "unmap PCM sample");
+                checked(audio_buffer->SetCurrentLength(static_cast<DWORD>(frames * 4)),
+                        "set PCM length");
+                ComPtr<IMFSample> audio_sample;
+                checked(MFCreateSample(&audio_sample), "create audio sample");
+                checked(audio_sample->AddBuffer(audio_buffer.Get()), "attach PCM");
+                checked(audio_sample->SetSampleTime(
+                            static_cast<LONGLONG>(impl_->audio_frames * 10000000 / 48000)),
+                        "set audio timestamp");
+                checked(audio_sample->SetSampleDuration(
+                            static_cast<LONGLONG>(frames * 10000000 / 48000)),
+                        "set audio duration");
+                checked(impl_->writer->WriteSample(impl_->audio_index, audio_sample.Get()),
+                        "encode AAC audio");
+                impl_->audio_frames += frames;
+            }
+        }
         ++impl_->state.frames;
         std::error_code error;
         const auto bytes = std::filesystem::file_size(impl_->path, error);
