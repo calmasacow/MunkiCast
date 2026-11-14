@@ -41,6 +41,10 @@ class Recorder {
         return encoder_ && munkicast::encode::encoder_takes_device_frames(*encoder_);
     }
 
+    [[nodiscard]] std::array<std::uint32_t, 2> device_output_size() const {
+        return takes_device_frames() ? output_size_ : std::array<std::uint32_t, 2>{};
+    }
+
     /// Which canvas is being recorded, or nil. The preview loop asks this to decide whether a
     /// canvas has to be composited at full size as well as preview size.
     [[nodiscard]] const ldoc::Id& canvas() const { return canvas_; }
@@ -191,6 +195,7 @@ class Recorder {
         canvas_ = canvas->id;
         width_ = cfg.source_width;
         height_ = cfg.source_height;
+        output_size_ = {cfg.width, cfg.height};
         frame_rate_ = static_cast<double>(cfg.fps_num) / cfg.fps_den;
         video_origin_ = -1;
         last_video_slot_ = -1;
@@ -389,6 +394,7 @@ class Recorder {
     ldoc::Id canvas_ = ldoc::Id::nil();
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
+    std::array<std::uint32_t, 2> output_size_{};
     std::chrono::steady_clock::time_point started_{};
     std::uint64_t frames_ = 0, missed_ = 0, encode_lag_ = 0, encode_blocked_slots_ = 0;
     double frame_rate_ = 0;

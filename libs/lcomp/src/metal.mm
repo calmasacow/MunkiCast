@@ -78,6 +78,28 @@ kernel void output_rgba(texture2d<float, access::write> target [[texture(0)]],
     float4 s = source.read(pos * uint2(source.get_width(), source.get_height()) / size);
     target.write(float4(srgb(s.a > 0 ? s.rgb / s.a : float3(0)), s.a), pos);
 }
+float3 encoded_pixel(texture2d<float, access::read> source, int2 pos) {
+    pos = clamp(pos, int2(0), int2(source.get_width(), source.get_height()) - 1);
+    float4 pixel = source.read(uint2(pos));
+    return clamp(srgb(pixel.a > 0 ? pixel.rgb / pixel.a : float3(0)), 0.f, 1.f);
+}
+float3 resized_pixel(texture2d<float, access::read> source, uint2 pos, uint2 size) {
+    uint2 source_size(source.get_width(), source.get_height());
+    if (all(source_size == size)) return encoded_pixel(source, int2(pos));
+    float2 scale = float2(source_size) / float2(size);
+    float2 centre = (float2(pos) + .5f) * scale - .5f;
+    // Widen the triangle on downscales to suppress aliasing, matching a bilinear low-pass.
+    float2 radius = max(scale, 1.f);
+    int2 first = int2(ceil(centre - radius)), last = int2(floor(centre + radius));
+    float3 sum(0);
+    float total = 0;
+    for (int y = first.y; y <= last.y; ++y) for (int x = first.x; x <= last.x; ++x) {
+        float2 weight = max(1.f - abs(float2(x, y) - centre) / radius, 0.f);
+        float w = weight.x * weight.y;
+        if (w > 0) { sum += encoded_pixel(source, int2(x, y)) * w; total += w; }
+    }
+    return sum / total;
+}
 kernel void output_nv12(texture2d<float, access::write> luma [[texture(0)]],
                         texture2d<float, access::write> chroma [[texture(1)]],
                         texture2d<float, access::read> source [[texture(2)]],
@@ -87,8 +109,7 @@ kernel void output_nv12(texture2d<float, access::write> luma [[texture(0)]],
     const float3 weights(.2126f, .7152f, .0722f);
     for (uint y = 0; y < 2; ++y) for (uint x = 0; x < 2; ++x) {
         uint2 pos = block * 2 + uint2(x, y);
-        float4 pixel = source.read(pos);
-        float3 rgb = clamp(srgb(pixel.a > 0 ? pixel.rgb / pixel.a : float3(0)), 0.f, 1.f);
+        float3 rgb = resized_pixel(source, pos, uint2(luma.get_width(), luma.get_height()));
         average += rgb * .25f;
         luma.write(float4((16.f + 219.f * dot(rgb, weights)) / 255.f), pos);
     }
@@ -151,7 +172,7 @@ struct MetalCompositor::State {
     }
 
     std::shared_ptr<NativeFrame> native_frame(int w, int h) {
-        if ((w % 2) || (h % 2)) return {};
+        if (!valid_size(w, h) || (w % 2) || (h % 2)) return {};
         if (!cache && CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &cache))
             return {};
         if (!pool || w != pool_width || h != pool_height) {
@@ -333,7 +354,8 @@ bool MetalCompositor::supports(const DrawPlan& plan) {
 }
 
 std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32_t max_edge,
-                                               std::string& error, Picture* full_output, bool nv12_output) {
+                                               std::string& error, Picture* full_output,
+                                               std::array<std::uint32_t, 2> nv12_size) {
     error.clear();
     @autoreleasepool {
         if (!supports(plan)) { error = "This scene requires CPU filters or source conversion"; return {}; }
@@ -359,15 +381,16 @@ std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32
         if (!preview) return {};
         id<MTLTexture> full = nil;
         std::shared_ptr<NativeFrame> native;
-        if (full_output && nv12_output) {
-            native = s.native_frame(plan.width, plan.height);
+        if (full_output && nv12_size[0] && nv12_size[1]) {
+            if (nv12_size[0] <= kMaxPreviewEdge && nv12_size[1] <= kMaxPreviewEdge)
+                native = s.native_frame(static_cast<int>(nv12_size[0]), static_cast<int>(nv12_size[1]));
             if (native) {
                 auto encoder = [command computeCommandEncoder];
                 if (!encoder) { error = "Cannot create Metal NV12 encoder"; return {}; }
                 [encoder setTexture:CVMetalTextureGetTexture(native->luma) atIndex:0];
                 [encoder setTexture:CVMetalTextureGetTexture(native->chroma) atIndex:1];
                 [encoder setTexture:canvas atIndex:2];
-                dispatch(encoder, s.nv12, plan.width / 2, plan.height / 2);
+                dispatch(encoder, s.nv12, nv12_size[0] / 2, nv12_size[1] / 2);
             } else if (!s.nv12_notice) {
                 lc::info("Metal NV12 surface unavailable; using host recording frames");
                 s.nv12_notice = true;

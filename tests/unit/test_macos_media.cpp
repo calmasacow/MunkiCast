@@ -105,7 +105,7 @@ ldoc::Project red_project() {
 
 namespace {
 void record_native_project(const std::string& implementation, const std::string& codec = "h264",
-                           const std::string& rate = "cbr") {
+                           const std::string& rate = "cbr", bool resize = false) {
     auto project = red_project();
     const int width = implementation == "videotoolbox" ? 1920 : 256;
     const int height = implementation == "videotoolbox" ? 1080 : 144;
@@ -119,6 +119,10 @@ void record_native_project(const std::string& implementation, const std::string&
     encode.encoder.implementation = implementation;
     encode.encoder.codec = codec;
     encode.encoder.rate_control = rate;
+    if (resize) {
+        encode.rescale = ldoc::Vec2{1280, 720};
+        encode.encoder.extra["rescale_filter"] = std::string{"bilinear"};
+    }
     if (implementation == "videotoolbox") {
         // Stale software presets must not leak into a selected hardware encoder.
         encode.encoder.preset = "medium";
@@ -175,7 +179,7 @@ void record_native_project(const std::string& implementation, const std::string&
         av_packet_unref(packet);
     }
     CHECK(have_frame);
-    CHECK(decoded->width == width && decoded->height == height);
+    CHECK(decoded->width == (resize ? 1280 : width) && decoded->height == (resize ? 720 : height));
     if (have_frame) {
         // Rec.709 limited-range red, after RGB conversion, hardware encoding and decoding.
         CHECK(std::abs(decoded->data[0][0] - 63) < 8);
@@ -197,6 +201,8 @@ LTEST_CASE(native_hardware_encoders_record_decodable_h264_and_hevc_when_requeste
     record_native_project("videotoolbox", "h264", "vbr");
     record_native_project("videotoolbox", "hevc");
     record_native_project("videotoolbox", "hevc", "vbr");
+    record_native_project("videotoolbox", "h264", "cbr", true);
+    record_native_project("videotoolbox", "hevc", "vbr", true);
 }
 
 LTEST_CASE(the_native_source_worker_delivers_text_through_shared_memory) {

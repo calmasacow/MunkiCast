@@ -1233,9 +1233,10 @@ bool encoder_is_nv12(Encoder& enc) {
 bool encoder_takes_device_frames(const Encoder& enc) {
     if (!enc.vctx) return false;
 #ifdef __APPLE__
-    // ponytail: rescaled outputs use the CPU conversion path until Metal gets an output size.
+    // ponytail: bicubic/Lanczos resizing stays on CPU until matching Metal kernels are validated.
     if (enc.vctx->pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX)
-        return enc.cfg.width == enc.cfg.source_width && enc.cfg.height == enc.cfg.source_height;
+        return (enc.cfg.width == enc.cfg.source_width && enc.cfg.height == enc.cfg.source_height) ||
+               (enc.cfg.rescale_filter != "bicubic" && enc.cfg.rescale_filter != "lanczos");
 #endif
     return enc.vctx->pix_fmt == AV_PIX_FMT_CUDA;
 }

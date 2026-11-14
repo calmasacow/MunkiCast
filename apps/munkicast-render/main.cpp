@@ -264,6 +264,8 @@ class Renderer {
         const auto t_plan = std::chrono::steady_clock::now();
         auto plan = lcomp::plan_canvas(project, canvas, frames);
         next_animated_ = next_animated_ || lcomp::animated_plan(plan);
+        const auto device_size = full_output && device_output ? device_output() :
+            std::array<std::uint32_t, 2>{};
 #ifndef __APPLE__
         if (gpu) {
             std::string error;
@@ -272,7 +274,7 @@ class Renderer {
                 std::vector<munkicast::rhi::PresentationTarget>{};
             const auto t_render = std::chrono::steady_clock::now();
             auto result = gpu->render(plan, max_edge, error, full_output, displays,
-                                      full_output && device_output && device_output());
+                                      device_size[0] != 0);
             const auto t_present = std::chrono::steady_clock::now();
             projectors_.present(canvas, result && result->status != lcomp::PictureStatus::Unsupported);
             if (static const bool bench = std::getenv("MUNKICAST_BENCHMARK") != nullptr; bench) {
@@ -309,7 +311,7 @@ class Renderer {
             if (lcomp::MetalCompositor::supports(plan)) {
                 std::string error;
                 auto result = gpu->render(plan, max_edge, error, full_output,
-                                          full_output && device_output && device_output());
+                                          device_size);
                 if (result) return std::move(*result);
                 fail_gpu(error);
                 gpu.reset();
@@ -329,8 +331,8 @@ class Renderer {
     Projectors& projectors() { return projectors_; }
 #endif
 
-    /// Whether full-size output should stay on the GPU as NV12 for the encoder.
-    std::function<bool()> device_output;
+    /// Native NV12 encoder size, or zero when the output needs host frames.
+    std::function<std::array<std::uint32_t, 2>()> device_output;
 
     std::array<std::uint8_t, 16> gpu_uuid() {
 #ifdef __APPLE__
@@ -931,7 +933,7 @@ int main() {
     Renderer renderer(audio);
     Recorder recorder(audio);
     recorder.gpu_uuid = [&renderer] { return renderer.gpu_uuid(); };
-    renderer.device_output = [&recorder] { return recorder.takes_device_frames(); };
+    renderer.device_output = [&recorder] { return recorder.device_output_size(); };
     lcomp::RecordHooks record;
     record.control = [&recorder](const lcomp::RecordRequest& request, const ldoc::Project& p) {
         return recorder.control(request, p);

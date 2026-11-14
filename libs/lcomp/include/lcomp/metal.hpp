@@ -3,12 +3,13 @@
 #pragma once
 
 #include <lcomp/composite.hpp>
+#include <array>
 
 namespace lcomp {
 
 /// Native Metal executor for the shared scene plan. Outputs remain compatible with preview IPC
-/// and encoders accepting host RGBA. With nv12_output, a full-size output can instead retain
-/// an IOSurface-backed NV12 buffer for VideoToolbox. One instance owns one canvas's textures.
+/// and encoders accepting host RGBA. With nv12_size, the output instead retains an IOSurface
+/// NV12 buffer at the requested size, using bilinear resizing. One instance owns one canvas.
 class MetalCompositor {
   public:
     static std::unique_ptr<MetalCompositor> create(std::string& error);
@@ -16,7 +17,7 @@ class MetalCompositor {
     [[nodiscard]] static bool supports(const DrawPlan& plan);
     [[nodiscard]] std::optional<Picture> render(const DrawPlan& plan, std::uint32_t max_edge,
                                                std::string& error, Picture* full_output = nullptr,
-                                               bool nv12_output = false);
+                                               std::array<std::uint32_t, 2> nv12_size = {});
 
   private:
     MetalCompositor();

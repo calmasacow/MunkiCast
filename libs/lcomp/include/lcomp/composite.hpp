@@ -107,6 +107,7 @@ struct Picture {
     std::shared_ptr<const DeviceNv12> nv12{};
 #ifdef __APPLE__
     /// Metal-written, IOSurface-backed NV12. The lease prevents reuse during hardware encode.
+    /// Its dimensions may differ from the canvas when the encoder requests output resizing.
     std::shared_ptr<__CVBuffer> apple_nv12{};
 #endif
 
