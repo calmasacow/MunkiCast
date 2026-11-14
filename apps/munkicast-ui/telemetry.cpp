@@ -1,22 +1,33 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include <algorithm>
 #include "telemetry.hpp"
 
 #include <QDateTime>
 #include <QFile>
+#include <QLibrary>
 #include <QQmlEngine>
-
+#include <algorithm>
 #include <array>
 
+#ifdef _WIN32
+#include <QStorageInfo>
+#include <windows.h>
+
+#include <psapi.h>
+#else
 #include <dlfcn.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#endif
 
 namespace munkicast::ui {
 
 QVariantList Telemetry::encodingGpus() const {
+#ifdef _WIN32
+    // Media Foundation chooses its encoder adapter; CUDA ordinals do not apply.
+    return {};
+#else
     // NVENC's GPU indices are CUDA ordinals, which can differ from NVML/Vulkan ordering.
     // ponytail: enumerate once per process; refresh this list if live GPU hotplug is needed.
     static const QVariantList devices = [] {
@@ -41,6 +52,7 @@ QVariantList Telemetry::encodingGpus() const {
         return result;
     }();
     return devices;
+#endif
 }
 
 namespace {
@@ -66,8 +78,8 @@ struct NvmlMemory {
 
 /// NVML, opened at run time.
 ///
-/// `dlopen` rather than linking: a machine with no NVIDIA driver must still build and run this
-/// program, and on such a machine the library simply is not there. Binding the handful of
+/// Runtime loading rather than linking: a machine with no NVIDIA driver must still build and run
+/// this program, and on such a machine the library simply is not there. Binding the handful of
 /// entry points we use by name also means a driver that is too old to have one of them costs
 /// that one figure rather than the whole panel.
 ///
@@ -75,7 +87,7 @@ struct NvmlMemory {
 /// unsuffixed names still exist but are the older ABI with different struct layouts, and mixing
 /// them is how this kind of code ends up reading garbage.
 struct Telemetry::Nvml {
-    void* handle = nullptr;
+    QLibrary library;
     void* device = nullptr;
     bool ready = false;
 
@@ -89,14 +101,12 @@ struct Telemetry::Nvml {
     int (*get_encoder_utilization)(void*, unsigned int*, unsigned int*) = nullptr;
 
     template <typename Fn> void bind(Fn& slot, const char* name) {
-        slot = reinterpret_cast<Fn>(::dlsym(handle, name));
+        slot = reinterpret_cast<Fn>(library.resolve(name));
     }
 
     ~Nvml() {
         if (ready && shutdown)
             shutdown();
-        if (handle)
-            ::dlclose(handle);
     }
 };
 
@@ -104,8 +114,16 @@ Telemetry::Telemetry(QObject* parent) : QObject(parent) {
     disk_path_ = g_disk_path;
 
     nvml_ = std::make_unique<Nvml>();
-    nvml_->handle = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!nvml_->handle) {
+#ifdef _WIN32
+    // Load only the installed system driver, never a DLL beside a project or in PATH.
+    std::array<wchar_t, MAX_PATH> system{};
+    const auto length = ::GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
+    if (length > 0 && length < system.size())
+        nvml_->library.setFileName(QString::fromWCharArray(system.data()) + "/nvml.dll");
+#else
+    nvml_->library.setFileName(QStringLiteral("libnvidia-ml.so.1"));
+#endif
+    if (nvml_->library.fileName().isEmpty() || !nvml_->library.load()) {
         gpu_note_ = QStringLiteral("No NVIDIA management library on this machine.");
     } else {
         nvml_->bind(nvml_->init, "nvmlInit_v2");
@@ -117,10 +135,12 @@ Telemetry::Telemetry(QObject* parent) : QObject(parent) {
         nvml_->bind(nvml_->get_memory, "nvmlDeviceGetMemoryInfo");
         nvml_->bind(nvml_->get_encoder_utilization, "nvmlDeviceGetEncoderUtilization");
 
-        if (!nvml_->init || nvml_->init() != kNvmlSuccess) {
+        if (!nvml_->init || !nvml_->shutdown || nvml_->init() != kNvmlSuccess) {
             gpu_note_ = QStringLiteral("The NVIDIA management library would not initialise.");
         } else {
             nvml_->ready = true;
+            // ponytail: machine statistics name the first NVIDIA adapter; match a renderer
+            // UUID if per-renderer telemetry is added for mixed-adapter systems.
             unsigned int count = 0;
             if (nvml_->device_count && nvml_->device_count(&count) == kNvmlSuccess &&
                 count > 0 && nvml_->device_by_index &&
@@ -137,8 +157,7 @@ Telemetry::Telemetry(QObject* parent) : QObject(parent) {
         }
     }
 
-    // One second, which is what every other tool that shows these numbers uses, and slow enough
-    // that reading /proc does not itself show up in the CPU figure.
+    // Sample once a second so gathering statistics stays outside the frame budget.
     timer_.setInterval(1000);
     connect(&timer_, &QTimer::timeout, this, &Telemetry::sample);
     timer_.start();
@@ -171,6 +190,59 @@ void Telemetry::sample() {
     emit sampled();
 }
 
+#ifdef _WIN32
+void Telemetry::read_cpu() {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    cpu_ok_ = false;
+    if (!::GetProcessTimes(::GetCurrentProcess(), &created, &exited, &kernel, &user))
+        return;
+    const auto ticks = [](FILETIME value) {
+        return (std::uint64_t{value.dwHighDateTime} << 32) | value.dwLowDateTime;
+    };
+    const auto total = ticks(kernel) + ticks(user);
+    const auto wall = static_cast<std::int64_t>(::GetTickCount64());
+    if (last_cpu_wall_ms_ && wall > last_cpu_wall_ms_ && total >= last_cpu_ticks_) {
+        cpu_percent_ = static_cast<double>(total - last_cpu_ticks_) /
+                       (static_cast<double>(wall - last_cpu_wall_ms_) * 100.0);
+        cpu_ok_ = true;
+    }
+    last_cpu_ticks_ = total;
+    last_cpu_wall_ms_ = wall;
+}
+
+void Telemetry::read_system_cpu() {
+    FILETIME idle{}, kernel{}, user{};
+    system_cpu_ok_ = false;
+    if (!::GetSystemTimes(&idle, &kernel, &user))
+        return;
+    const auto ticks = [](FILETIME value) {
+        return (std::uint64_t{value.dwHighDateTime} << 32) | value.dwLowDateTime;
+    };
+    const auto total = ticks(kernel) + ticks(user), busy = total - ticks(idle);
+    if (last_system_total_ && total > last_system_total_ && busy >= last_system_busy_) {
+        system_cpu_percent_ = 100.0 * static_cast<double>(busy - last_system_busy_) /
+                              static_cast<double>(total - last_system_total_);
+        system_cpu_ok_ = true;
+    }
+    last_system_total_ = total;
+    last_system_busy_ = busy;
+}
+
+void Telemetry::read_memory() {
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof counters;
+    memory_ok_ = ::GetProcessMemoryInfo(::GetCurrentProcess(), &counters, sizeof counters) != 0;
+    if (memory_ok_)
+        memory_bytes_ = counters.WorkingSetSize;
+}
+
+void Telemetry::read_disk() {
+    const QStorageInfo storage(disk_path_.isEmpty() ? QStringLiteral(".") : disk_path_);
+    disk_ok_ = storage.isValid() && storage.isReady() && storage.bytesAvailable() >= 0;
+    if (disk_ok_)
+        disk_free_ = static_cast<std::uint64_t>(storage.bytesAvailable());
+}
+#else
 void Telemetry::read_cpu() {
     QFile stat{QStringLiteral("/proc/self/stat")};
     if (!stat.open(QIODevice::ReadOnly))
@@ -283,25 +355,34 @@ void Telemetry::read_disk() {
     disk_ok_ = true;
 }
 
+#endif
+
 void Telemetry::read_gpu() {
-    if (!gpu_ok_ || !nvml_ || !nvml_->device)
+    gpu_ok_ = encoder_ok_ = false;
+    gpu_percent_ = encoder_percent_ = 0;
+    vram_used_ = vram_total_ = 0;
+    if (!nvml_ || !nvml_->device)
         return;
 
     NvmlUtilization util{};
-    if (nvml_->get_utilization &&
-        nvml_->get_utilization(nvml_->device, &util) == kNvmlSuccess)
-        gpu_percent_ = util.gpu;
-
     NvmlMemory mem{};
-    if (nvml_->get_memory && nvml_->get_memory(nvml_->device, &mem) == kNvmlSuccess) {
+    if (nvml_->get_utilization && nvml_->get_memory &&
+        nvml_->get_utilization(nvml_->device, &util) == kNvmlSuccess && util.gpu <= 100 &&
+        nvml_->get_memory(nvml_->device, &mem) == kNvmlSuccess && mem.total > 0 &&
+        mem.used <= mem.total) {
+        gpu_percent_ = util.gpu;
         vram_used_ = mem.used;
         vram_total_ = mem.total;
+        gpu_ok_ = true;
+        gpu_note_.clear();
+    } else {
+        gpu_note_ = QStringLiteral("The NVIDIA driver cannot report GPU load or VRAM usage.");
     }
 
-    unsigned int encoder = 0;
-    unsigned int sampling_us = 0;
+    unsigned int encoder = 0, sampling_us = 0;
     if (nvml_->get_encoder_utilization &&
-        nvml_->get_encoder_utilization(nvml_->device, &encoder, &sampling_us) == kNvmlSuccess) {
+        nvml_->get_encoder_utilization(nvml_->device, &encoder, &sampling_us) == kNvmlSuccess &&
+        encoder <= 100) {
         encoder_percent_ = encoder;
         encoder_ok_ = true;
     }

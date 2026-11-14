@@ -32,6 +32,7 @@
 #include <QTimer>
 #include <QtWebEngineQuick/qquickwebengineprofile.h>
 #include <QtWebEngineQuick/qtwebenginequickglobal.h>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 
@@ -53,7 +54,9 @@ int fail(const char* message) {
 int main(int argc, char** argv) {
     bool check = false, native_check = false;
     for (int i = 1; i < argc; ++i) {
-        check |= std::string_view(argv[i]) == "--check";
+        check |= std::string_view(argv[i]) == "--check" ||
+                 std::string_view(argv[i]) == "--check-telemetry" ||
+                 std::string_view(argv[i]) == "--check-gpu-telemetry";
         native_check |= std::string_view(argv[i]) == "--check-native";
     }
     check |= native_check;
@@ -87,11 +90,53 @@ int main(int argc, char** argv) {
                                          "Verify live Elgato pixels during --check-native.");
     const QCommandLineOption websocket_opt(
         "check-websocket", "Validate Windows OBS WebSocket transport with --check.");
-    parser.addOption(websocket_opt);
+    const QCommandLineOption telemetry_opt("check-telemetry", "Validate native machine telemetry.");
+    const QCommandLineOption gpu_telemetry_opt(
+        "check-gpu-telemetry", "Validate telemetry requiring an installed NVIDIA GPU.");
+    parser.addOptions({websocket_opt, telemetry_opt, gpu_telemetry_opt});
     parser.addOptions({check_opt, native_opt, project_opt, layout_opt, shot_opt, capture_opt});
     parser.process(app);
     if (parser.isSet(capture_opt) && !native_check)
         return fail("--check-capture-card requires --check-native");
+    if (parser.isSet(telemetry_opt) || parser.isSet(gpu_telemetry_opt)) {
+        munkicast::ui::Telemetry::configure(QDir::currentPath());
+        munkicast::ui::Telemetry telemetry;
+        QEventLoop interval;
+        QTimer::singleShot(1100, &interval, &QEventLoop::quit);
+        interval.exec();
+        telemetry.sample();
+        const auto percentage = [](double value) {
+            return std::isfinite(value) && value >= 0 && value <= 100;
+        };
+        if (!telemetry.cpuAvailable() || !std::isfinite(telemetry.cpuPercent()) ||
+            telemetry.cpuPercent() < 0 || !telemetry.systemCpuAvailable() ||
+            !percentage(telemetry.systemCpuPercent()) || !telemetry.memoryAvailable() ||
+            telemetry.memoryBytes() <= 0 || !telemetry.diskAvailable() ||
+            telemetry.diskFreeBytes() <= 0)
+            return fail("Native CPU/memory/disk telemetry failed");
+        if (telemetry.gpuAvailable()) {
+            if (telemetry.gpuName().isEmpty() || !percentage(telemetry.gpuPercent()) ||
+                telemetry.vramTotalBytes() <= 0 || telemetry.vramUsedBytes() < 0 ||
+                telemetry.vramUsedBytes() > telemetry.vramTotalBytes())
+                return fail("Invalid GPU telemetry");
+        } else if (telemetry.gpuNote().isEmpty()) {
+            return fail("Unavailable GPU telemetry must explain why");
+        }
+        if (telemetry.encoderAvailable() && !percentage(telemetry.encoderPercent()))
+            return fail("Invalid encoder telemetry");
+        std::fprintf(stderr,
+                     "GPU telemetry: available=%d name=%s gpu=%.1f encoder_available=%d "
+                     "encoder=%.1f VRAM=%.0f/%.0f note=%s\n",
+                     telemetry.gpuAvailable(), qPrintable(telemetry.gpuName()),
+                     telemetry.gpuPercent(), telemetry.encoderAvailable(),
+                     telemetry.encoderPercent(), telemetry.vramUsedBytes(),
+                     telemetry.vramTotalBytes(), qPrintable(telemetry.gpuNote()));
+        if (parser.isSet(gpu_telemetry_opt) &&
+            (!telemetry.gpuAvailable() || !telemetry.encoderAvailable()))
+            return fail("NVIDIA GPU/encoder telemetry required for this hardware check");
+        std::fprintf(stderr, "Native telemetry: PASS\n");
+        return 0;
+    }
     QTemporaryDir checkLayout;
     const auto layout_path =
         parser.isSet(layout_opt) ? std::filesystem::path(parser.value(layout_opt).toStdWString())

@@ -15,13 +15,11 @@
 if(WIN32)
     set(platform_main main_win32.cpp)
     set(platform_dialog filedialog_win32.cpp)
-    set(platform_telemetry telemetry_win32.cpp)
     set(platform_websocket replaywebsocket.cpp)
     find_package(Qt6 6.8 REQUIRED COMPONENTS WebSockets)
 else()
     set(platform_main main.cpp)
     set(platform_dialog filedialog.cpp)
-    set(platform_telemetry telemetry.cpp)
     set(platform_websocket replaywebsocket.cpp)
     find_package(Qt6 REQUIRED COMPONENTS DBus QuickShapes)
 endif()
@@ -62,7 +60,7 @@ qt_add_executable(munkicast-ui
     preferences.hpp
     preview.hpp
     rowmodel.hpp
-    ${platform_telemetry}
+    telemetry.cpp
     telemetry.hpp
     theme.cpp
     theme.hpp
@@ -263,6 +261,8 @@ else()
             MUNKICAST_WINDOWS_CHECK_PYTHON="${Python3_EXECUTABLE}")
         add_test(NAME windows_websocket_self_check COMMAND munkicast-ui --check --check-websocket)
         set_tests_properties(windows_websocket_self_check PROPERTIES TIMEOUT 35)
+        add_test(NAME windows_telemetry_self_check COMMAND munkicast-ui --check-telemetry)
+        set_tests_properties(windows_telemetry_self_check PROPERTIES TIMEOUT 15)
         add_test(NAME windows_shell_self_check COMMAND munkicast-ui --check)
         set_tests_properties(windows_shell_self_check PROPERTIES TIMEOUT 90)
     endif()
