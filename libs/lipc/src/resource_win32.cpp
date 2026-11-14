@@ -44,13 +44,21 @@ std::expected<Resource, std::string> make_shared_memory(const char*, std::size_t
 
 std::expected<void*, std::string> map_memory(const Resource& resource, std::size_t size,
                                              bool writable, bool populate) {
-    (void)populate;
     if (size == 0 || size > 512ull * 1024 * 1024)
         return std::unexpected("invalid mapping length");
     void* view =
         ::MapViewOfFile(resource.get(), writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, size);
     if (!view)
         return std::unexpected(why("map file mapping"));
+    if (populate) {
+        // Resolve shared-frame page faults on the receiving worker, before publishing the
+        // immutable lease to the render thread (the Windows equivalent of MAP_POPULATE).
+        SYSTEM_INFO info{};
+        ::GetSystemInfo(&info);
+        const auto* pages = static_cast<const volatile unsigned char*>(view);
+        for (std::size_t offset = 0; offset < size; offset += info.dwPageSize)
+            (void)pages[offset];
+    }
     return view;
 }
 

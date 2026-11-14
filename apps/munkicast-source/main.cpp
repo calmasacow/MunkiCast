@@ -379,7 +379,8 @@ class Content : public QObject {
                     this,
                     [this, generation, frame] {
                         if (generation == generation_) {
-                            ++received_;
+                            if (++received_ == 1)
+                                received_clock_.start();
                             camera_arrival_.restart();
                             error_.clear();
                             publish(capture_conversion_.image(frame));
@@ -483,7 +484,7 @@ class Content : public QObject {
     lcomp::CaptureState capture_state() const {
         const auto elapsed = received_clock_.isValid() ? received_clock_.elapsed() : 0;
         return {source_.id, static_cast<std::uint32_t>(negotiated_fps_ * 1000),
-                elapsed > 0 ? static_cast<std::uint32_t>(received_ * 1000000 /
+                elapsed > 0 ? static_cast<std::uint32_t>((received_ - 1) * 1000000 /
                                                          static_cast<std::uint64_t>(elapsed))
                             : 0,
                 error_};
@@ -768,7 +769,7 @@ class Content : public QObject {
         error_.clear();
         negotiated_fps_ = 0;
         received_ = 0;
-        received_clock_.start();
+        received_clock_.invalidate();
         source_ = source;
         size_ = QSize(number("width", 1920), number("height", 1080));
         if (size_.width() < 1 || size_.height() < 1 || size_.width() > 4096 ||

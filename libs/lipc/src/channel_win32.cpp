@@ -338,14 +338,14 @@ std::expected<bool, std::string> Channel::wait(int timeout_ms) const {
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                               deadline - std::chrono::steady_clock::now())
                               .count();
-        if (left <= 0)
-            return false;
         const DWORD waited = ::WaitForMultipleObjects(
-            count, events, FALSE, static_cast<DWORD>(std::min<std::int64_t>(left, 20)));
+            count, events, FALSE, static_cast<DWORD>(std::clamp<std::int64_t>(left, 0, 20)));
         if (waited == WAIT_OBJECT_0)
             return true;
         if (waited == WAIT_FAILED)
             return std::unexpected("pipe wait failed");
+        if (left <= 0)
+            return false;
     }
 }
 } // namespace lipc

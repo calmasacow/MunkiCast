@@ -205,7 +205,7 @@ build-tree path. This is an unsigned local portable stage, not an installer or a
 | Settings first-frame refresh | Fixed the QML binding's missing initial generation dependency; generated slideshow regression passes without hardware |
 | Elgato through actual UI | Passed `package-final/munkicast-ui.exe --check-native --check-capture-card`; exact card selection, Apply, reopen, live settings picture, detected mode; `delivered-source-dialog.png-capture.png` |
 | Native Windows window/graphics screenshot | Passed packaged `--check-native`; `delivered-source-dialog.png` |
-| Long live-output / driver performance soak | Outstanding |
+| 1080p60 live-output soak | Passed 120 seconds on Elgato/Quadro P1000: 7169 frames, 59.74 fps, 32 missed; full H.264/AAC decode; longer reconnect/hotplug/driver qualification remains open |
 | Clean Windows machine / N edition Media Feature Pack / driver matrix | Outstanding |
 | Installer, signing, redistribution review | Outstanding; no release performed |
 | Linux runtime/sanitizers | No Linux runner/WSL available locally; original graph/presets retained, source review only |
@@ -244,7 +244,8 @@ the actual stable launch folder's native desktop/QML checks.
 `parity-elgato-soak.log` records two minutes of live 4K input feeding the GPU compositor and a
 640x360/30 H.264/AAC recording: 3601 encoded frames, 1272161280 decoded video bytes,
 46039040 decoded float PCM bytes, audio peak 0.567145. This is a bounded local stability test;
-longer reconnect/hotplug and 4K60 qualification remain open. Run it with:
+this historical low-resolution run does not qualify 1080p60. The current soak explicitly requests
+1920x1080 at 60 fps for both capture and output. Run it with:
 
 ```powershell
 ./build/windows-x64/bin/test_windows_product.exe E:/Development/munkicast/build/windows-x64/bin/munkicast-render.exe --capture-soak
@@ -253,8 +254,8 @@ longer reconnect/hotplug and 4K60 qualification remain open. Run it with:
 The manual projector test reads actual red pixels from the desktop, resizes the native window
 and closes it with Escape. The cursor check compares real desktop pixels with cursor off/on.
 Camera-only arrival measured 57.9 fps; parallel 4K conversion averaged 10.5 ms versus 38.9 ms
-initially. End-to-end capture remains about 33 fps, despite negotiating 60 fps. No full-rate
-4K60 claim is made. Native renderer tests exercise fades, preloaded transparent stingers,
+initially. Historical end-to-end 4K capture measured about 33 fps despite negotiating 60 fps.
+The operator's acceptance target on this machine is **1920x1080 at 60 fps**; 4K60 is outside scope. Native renderer tests exercise fades, preloaded transparent stingers,
 RTMP H.264 packets, replay, and interrupted recordings. Native VST tests cover parameter
 processing, state restore and deliberate worker crash. WebSocket tests cover authenticated
 JSON/MessagePack requests, batching and malformed-envelope rejection, bound to loopback in tests.
@@ -271,11 +272,57 @@ these DLLs, VST worker and added license notices. Redistribution review remains 
 - [x] Vulkan compositor and native projectors with visible-pixel acceptance.
 - [x] Native stingers/fades, OBS JSON/MessagePack, VST2, RNNoise/SpeexDSP, transparent WebM.
 - [x] Desktop cursor including RDP; rotated SDR frame handling implemented.
-- [ ] Shared GPU capture/encoder transport and sustained 4K60; current native delivery is about 33 fps.
+- [ ] Shared GPU capture/encoder transport (optional optimization; 4K60 is outside this machine's target).
 - [ ] HDR with explicit color handling; physical rotation/HDR acceptance.
-- [ ] Sustained capture/recording, reconnect and hotplug qualification.
+- [x] Sustained 1920x1080/60 capture/recording: 120-second real HDMI acceptance, fully decoded video/audio.
+- [ ] Longer reconnect and hotplug qualification.
 - [ ] Clean Windows, additional hardware/driver qualification, Linux regressions/sanitizers.
 - [ ] Installer, signing and dependency redistribution review.
 
 External acceptance requires the relevant hardware, clean machine, Linux runner and signing certificate.
 Implementation and local evidence are tracked separately from those release gates.
+
+## 1080p60 target acceptance
+
+This machine targets **1920x1080 at 60 fps**, including the Elgato capture request, canvas,
+encoder and actual UI capture-card check. Capture-rate reporting starts at the first camera
+frame, excluding device startup. The worker measured 59.848 fps with HDMI audio present.
+
+The native output clock previously serialized Vulkan composition and Media Foundation encoding.
+It now overlaps one owned frame's encode with the next composition, using two reusable readback
+buffers. Recording controls join the pending task before changing outputs; pending errors remain
+visible. FFmpeg 7.1 uses its initialized threaded frame scaler with borrowed source pixels.
+Windows immutable mappings populate their pages on the receiving thread before publication.
+Zero-time pipe polling now observes already-completed overlapped reads, keeping controls
+responsive when output misses a deadline. A focused polling regression covers this case.
+
+`1080p-recording.log` records 180 frames in three seconds with no missed frames, followed by
+video/audio decoding. `1080p-soak.log` records 7169 frames over 120 seconds (59.74 fps), 32 missed
+frames, 22463631360 decoded NV12 video bytes and 46088192 decoded float PCM bytes; audio peak
+0.561016. This meets the explicit minimum of 59 encoded frames per second over the test; it is
+not a zero-drop guarantee. These ignored build logs and generated recordings remain local.
+The hardware test also verifies 1920x1080 decoded dimensions, every encoded frame and end of
+stream. `MUNKICAST_RENDER_LOG` optionally redirects native worker diagnostics to a specified
+file, useful when workers do not inherit a console.
+
+Final follow-up validation: `1080p-ctest.log` records 25/25 passing tests. With PATH restricted
+to Windows system directories, `1080p-portable-product.log` records all ten product cases passing;
+`1080p-portable-source.log` records 180 real 1920x1080 capture frames, negotiated 60 fps,
+received 59.960 fps and non-silent HDMI audio. `1080p-portable-capture.log` records 181 output
+frames with zero misses, exact decoded dimensions/frame count and both streams reaching end
+of stream. `1080p-portable-ui.log` records all 15 source dialog selections/creation/settings,
+actual Elgato select/Apply/reopen/live picture at the requested mode, and workspace
+save/reopen/render/AAC recording. `1080p-native-ui.png-capture.png` is the live settings evidence.
+All existing launch folders are refreshed again for this follow-up; use
+`build/windows-x64/package-final/munkicast-ui.exe`.
+
+Removed the stale Windows MVP QML restrictions on streaming, replay, stinger setup/editing and
+projector menus, plus the outdated window title. Native UI acceptance now opens/closes the real
+stinger setup window, verifies configured streaming/replay buttons enable, and verifies projector
+menu choices exist. Backend acceptance separately covers actual RTMP packets, replay files,
+alpha stinger rendering and visible native projector pixels. This prevents a working backend
+from remaining inaccessible through the delivered UI.
+
+`1080p-delivered-controls.log` verifies these UI controls and live 1080p60 Elgato capture again
+from the refreshed stable launch folder, with the SDK removed from PATH. Final Windows CTest
+still passes 25/25 after the QML availability fixes.

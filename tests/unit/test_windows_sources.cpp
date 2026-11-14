@@ -375,7 +375,13 @@ int main(int argc, char** argv) {
             QCamera camera(device);
             if (device.videoFormats().empty())
                 return 1;
-            camera.setCameraFormat(device.videoFormats().front());
+            const auto formats = device.videoFormats();
+            const auto mode = std::ranges::find_if(formats, [](const auto& format) {
+                return format.resolution() == QSize(1920, 1080) && format.maxFrameRate() >= 59.99;
+            });
+            if (mode == formats.end())
+                return 1;
+            camera.setCameraFormat(*mode);
             QMediaCaptureSession session;
             QVideoSink sink;
             session.setCamera(&camera);
@@ -435,6 +441,8 @@ int main(int argc, char** argv) {
                 continue;
             auto source = make_source("source.v4l2");
             source.settings["device"] = camera.id().toStdString();
+            source.settings["resolution"] = std::string("1920x1080");
+            source.settings["frameRate"] = std::string("60");
             std::string error;
             const auto paired =
                 munkicast::capture::video_audio_device(camera.id().toStdString(), error);
@@ -459,12 +467,14 @@ int main(int argc, char** argv) {
                 std::printf("Elgato audio failed: %s\n", error.c_str());
                 return 1;
             }
-            const auto result = capture(source, 1, false, 60);
+            const auto result = capture(source, 1, false, 180);
             std::printf("Elgato video: %dx%d frames=%zu negotiated=%.3f received=%.3f error=%s\n",
                         result.width, result.height, result.delivered,
                         result.status.negotiated / 1000.0, result.status.received / 1000.0,
                         result.status.error.c_str());
-            if (result.frames.empty() || result.delivered < 60 || !result.status.error.empty())
+            if (result.frames.empty() || result.delivered < 180 || result.width != 1920 ||
+                result.height != 1080 || result.status.negotiated < 59990 ||
+                !result.status.error.empty())
                 return 1;
             const auto& pixels = result.frames.front();
             QImage image(pixels.data(), result.width, result.height, result.width * 4,

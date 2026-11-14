@@ -13,6 +13,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <lrhi/composite.hpp>
 #include <map>
 #include <mfapi.h>
@@ -20,6 +21,10 @@
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
+    const auto log_path = qEnvironmentVariable("MUNKICAST_RENDER_LOG").toStdWString();
+    FILE* diagnostics = nullptr;
+    if (!log_path.empty() && ::_wfreopen_s(&diagnostics, log_path.c_str(), L"ab", stderr) != 0)
+        return 2;
     if (argc != 2 || !std::string_view(argv[1]).starts_with("--channel-handle="))
         return 2;
     const auto spec = std::string_view(argv[1]).substr(17);
@@ -163,17 +168,38 @@ int main(int argc, char** argv) {
                          gpu ? munkicast::rhi::vk_device_name(*device).c_str() : error.c_str());
         }
         WindowsProjectors displays(device.get());
+        // Alternate readback ownership with the encode task; no extra full-frame copy.
+        std::array<std::shared_ptr<std::vector<std::uint8_t>>, 2> recording_pixels;
         const lcomp::CanvasRenderer render_canvas = [&](const auto& project, const auto& canvas,
                                                         std::uint32_t edge, lcomp::Picture* output,
                                                         bool display_output, auto) {
             const auto plan = lcomp::plan_canvas(transitions.project(project), canvas, frames);
             if (gpu) {
+                std::shared_ptr<std::vector<std::uint8_t>> pixels;
+                if (output) {
+                    output->owner.reset();
+                    output->borrowed = nullptr;
+                    for (auto& slot : recording_pixels) {
+                        if (!slot)
+                            slot = std::make_shared<std::vector<std::uint8_t>>();
+                        if (slot.use_count() == 1) {
+                            pixels = slot;
+                            output->pixels.swap(*pixels);
+                            break;
+                        }
+                    }
+                }
                 std::string error;
                 const auto targets = display_output
                                          ? displays.acquire(canvas)
                                          : std::vector<munkicast::rhi::PresentationTarget>{};
                 auto picture = gpu->render(plan, edge, error, output, targets);
                 if (picture) {
+                    if (pixels) {
+                        output->pixels.swap(*pixels);
+                        output->borrowed = pixels->data();
+                        output->owner = std::move(pixels);
+                    }
                     displays.present(canvas);
                     return std::move(*picture);
                 }
@@ -189,13 +215,37 @@ int main(int argc, char** argv) {
             return lcomp::preview_size(std::move(picture), edge);
         };
         Recorder recorder(audio);
+        // One in-flight encode overlaps the next Vulkan composition. Only the encode task
+        // touches Recorder until joined; controls always drain it before changing outputs.
+        std::future<std::optional<lcomp::RecordState>> encoding;
+        ldoc::Id recording_canvas = ldoc::Id::nil();
         lcomp::RecordHooks recording;
-        recording.control = [&](const auto& r, const auto& p) { return recorder.control(r, p); };
-        recording.wants = [&](const auto& id) {
-            return recorder.running() && recorder.canvas() == id;
+        recording.control = [&](const auto& r, const auto& p) {
+            auto pending = encoding.valid() ? encoding.get() : std::nullopt;
+            auto state = recorder.control(r, p);
+            if (pending) {
+                if (!pending->error.empty())
+                    state.error = pending->error + (state.error.empty() ? "" : " " + state.error);
+                if (!pending->clip_path.empty())
+                    state.clip_path = pending->clip_path;
+            }
+            recording_canvas = recorder.running() ? recorder.canvas() : ldoc::Id::nil();
+            return state;
         };
-        recording.frame = [&](const auto& id, const auto& p, auto time) {
-            return recorder.frame(id, p, time);
+        recording.wants = [&](const auto& id) { return recording_canvas == id; };
+        recording.frame = [&](const auto& id, const auto& p,
+                              auto time) -> std::optional<lcomp::RecordState> {
+            auto state = encoding.valid() ? encoding.get() : std::nullopt;
+            if (state && !state->running) {
+                recording_canvas = ldoc::Id::nil();
+                return state;
+            }
+            // ponytail: one owned frame and one task at a time; use a persistent thread only
+            // if thread creation shows up in measured throughput.
+            encoding = std::async(std::launch::async, [&, id, picture = p, time] {
+                return recorder.frame(id, picture, time);
+            });
+            return state;
         };
         lcomp::ProjectorHooks projectors;
         projectors.control = [&](const auto& request, const auto& project) {

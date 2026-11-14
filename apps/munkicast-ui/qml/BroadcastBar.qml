@@ -168,9 +168,9 @@ Item {
                    : Preview.streamingPending ? qsTr("Connecting…") : qsTr("Go Live!")
             active: Preview.streaming
             activeColor: Theme.c.error
-            enabled: Qt.platform.os !== "windows" && !Preview.streamingPending && !Preview.recordingPending
+            enabled: !Preview.streamingPending && !Preview.recordingPending
                      && (Preview.streaming || !!bar.streamTarget.outputId)
-            tip: Qt.platform.os === "windows" ? qsTr("Streaming unavailable in the Windows MVP") : Preview.streaming ? qsTr("Stop the live stream")
+            tip: Preview.streaming ? qsTr("Stop the live stream")
                  : bar.streamTarget.reason || ""
             onClicked: {
                 if (Preview.streaming) Preview.stopStreaming();
@@ -209,9 +209,9 @@ Item {
             height: 28
             objectName: "replayButton"
             label: Preview.replayActive ? qsTr("Stop Replay") : qsTr("Replay")
-            enabled: Qt.platform.os !== "windows" && (bar.replayEnabled || Preview.replayActive) && !Preview.replaySaving && !Preview.outputPending
+            enabled: (bar.replayEnabled || Preview.replayActive) && !Preview.replaySaving && !Preview.outputPending
             active: Preview.replayActive
-            tip: Qt.platform.os === "windows" ? qsTr("Replay unavailable in the Windows MVP") : Preview.replayActive ? qsTr("Stop the replay buffer") : qsTr("Start the replay buffer")
+            tip: Preview.replayActive ? qsTr("Stop the replay buffer") : qsTr("Start the replay buffer")
             onClicked: {
                 if (Preview.replayActive) Preview.stopReplay();
                 else Preview.startReplay();

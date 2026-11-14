@@ -790,13 +790,21 @@ EncoderPtr encoder_open(const RuntimeConfig& cfg, std::string& error) {
         return nullptr;
     }
 #ifdef _WIN32
-    // Qt 6.8 ships FFmpeg 7.1: its frame scaler requires initialized geometry.
-    enc->sws = sws_getCachedContext(
-        enc->sws, static_cast<int>(enc->cfg.source_width), static_cast<int>(enc->cfg.source_height),
-        cfg.source_rgba ? AV_PIX_FMT_RGBA : AV_PIX_FMT_BGRA, enc->vframe->width,
-        enc->vframe->height, static_cast<AVPixelFormat>(enc->vframe->format), scale_flags, nullptr,
-        nullptr, nullptr);
-    if (!enc->sws ||
+    // FFmpeg 7.1 needs geometry before initializing its threaded frame scaler.
+    for (const auto& [name, value] :
+         {std::pair{"srcw", static_cast<int>(enc->cfg.source_width)},
+          {"srch", static_cast<int>(enc->cfg.source_height)},
+          {"dstw", enc->vframe->width},
+          {"dsth", enc->vframe->height},
+          {"src_format", int(cfg.source_rgba ? AV_PIX_FMT_RGBA : AV_PIX_FMT_BGRA)},
+          {"dst_format", enc->vframe->format},
+          {"threads", int(std::clamp(std::thread::hardware_concurrency(), 1u, 8u))}}) {
+        if (av_opt_set_int(enc->sws, name, value, 0) < 0) {
+            error = "cannot configure Windows video color conversion";
+            return nullptr;
+        }
+    }
+    if (sws_init_context(enc->sws, nullptr, nullptr) < 0 ||
         sws_setColorspaceDetails(enc->sws, sws_getCoefficients(SWS_CS_ITU709), 1,
                                  sws_getCoefficients(SWS_CS_ITU709), 0, 0, 1 << 16, 1 << 16) < 0) {
         error = "cannot initialize Windows video color conversion";
@@ -1087,8 +1095,14 @@ bool encoder_video(Encoder& enc, const std::uint8_t* bgra, std::size_t stride, s
     source.color_primaries = enc.vframe->color_primaries;
     source.color_trc = enc.vframe->color_trc;
 #ifdef _WIN32
-    const int converted = sws_scale(enc.sws, source.data, source.linesize, 0, source.height,
-                                    enc.vframe->data, enc.vframe->linesize);
+    // Borrow the caller's pixels until the synchronous scaler releases its reference.
+    source.extended_data = source.data;
+    source.buf[0] = av_buffer_create(
+        source.data[0], stride * source.height, [](void*, std::uint8_t*) {}, nullptr,
+        AV_BUFFER_FLAG_READONLY);
+    const int converted =
+        source.buf[0] ? sws_scale_frame(enc.sws, enc.vframe, &source) : AVERROR(ENOMEM);
+    av_frame_unref(&source);
 #else
     const int converted = sws_scale_frame(enc.sws, enc.vframe, &source);
 #endif

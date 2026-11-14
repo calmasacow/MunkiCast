@@ -42,13 +42,31 @@ LTEST_CASE(native_messages_and_mappings_release_queued_resources) {
             auto message = pair->second.receive();
             REQUIRE(message);
             REQUIRE(message->fds.size() == 1);
-            auto read = lipc::map_memory(message->fds.front(), 4096, false);
+            auto read = lipc::map_memory(message->fds.front(), 4096, false, true);
             REQUIRE(read);
             CHECK_EQ(*static_cast<unsigned char*>(*read), 42);
             lipc::unmap_memory(*read, 4096);
         }
     }
     CHECK_EQ(handles(), before);
+}
+
+LTEST_CASE(zero_timeout_poll_observes_an_already_pending_read) {
+    auto pair = lipc::Channel::pair();
+    REQUIRE(pair);
+    REQUIRE(!pair->first.wait(0).value_or(true));
+    const std::byte data[]{std::byte{42}};
+    REQUIRE(pair->second.send(data));
+    bool ready = false;
+    for (int attempt = 0; attempt < 100 && !ready; ++attempt) {
+        ready = pair->first.wait(0).value_or(false);
+        if (!ready)
+            ::Sleep(1);
+    }
+    REQUIRE(ready);
+    const auto message = pair->first.receive();
+    REQUIRE(message);
+    CHECK(message->payload == std::vector<std::byte>(std::begin(data), std::end(data)));
 }
 
 LTEST_CASE(a_supervised_native_renderer_returns_real_scene_pixels) {

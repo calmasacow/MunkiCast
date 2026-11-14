@@ -376,6 +376,31 @@ int main(int argc, char** argv) {
             return true;
         };
         settle();
+        if (!click(item("addStinger")))
+            return fail("Stinger setup is disabled");
+        QWindow* stinger = nullptr;
+        for (auto* candidate : QGuiApplication::topLevelWindows())
+            if (candidate->objectName() == QLatin1String("stingerDialog"))
+                stinger = candidate;
+        if (!stinger || !stinger->isVisible() || !stinger->close())
+            return fail("Stinger setup cannot open/close");
+        auto* bar = item("broadcastBar");
+        if (!bar || !bar->setProperty("streamTarget", QVariantMap{{"outputId", "check"}}) ||
+            !bar->setProperty("replayEnabled", true) || !item("goLiveButton") ||
+            !item("goLiveButton")->isEnabled() || !item("replayButton") ||
+            !item("replayButton")->isEnabled() || !QMetaObject::invokeMethod(bar, "refresh"))
+            return fail("Configured streaming/replay actions are disabled");
+        QVariant projectorRows;
+        if (!QMetaObject::invokeMethod(item("programOverlay"), "projectorRows",
+                                       Q_RETURN_ARG(QVariant, projectorRows)))
+            return fail("Projector menu missing");
+        if (projectorRows.metaType() == QMetaType::fromType<QJSValue>())
+            projectorRows = projectorRows.value<QJSValue>().toVariant();
+        if (projectorRows.toList().isEmpty() ||
+            projectorRows.toList().first().toMap().value("children").toList().isEmpty())
+            return fail("Projector choices disabled");
+        std::fprintf(stderr, "Stinger/streaming/replay/projector UI availability: PASS\n");
+        settle();
         for (qsizetype index = 0; const auto& kind : document.sourceTypes()) {
             const auto type = kind.toMap().value("id").toString();
             if (!click(item("addSourceButton")))
@@ -465,6 +490,12 @@ int main(int argc, char** argv) {
                         !QMetaObject::invokeMethod(settings, "setValue",
                                                    Q_ARG(QVariant, QStringLiteral("device")),
                                                    Q_ARG(QVariant, device)) ||
+                        !QMetaObject::invokeMethod(settings, "setValue",
+                                                   Q_ARG(QVariant, QStringLiteral("resolution")),
+                                                   Q_ARG(QVariant, QStringLiteral("1920x1080"))) ||
+                        !QMetaObject::invokeMethod(settings, "setValue",
+                                                   Q_ARG(QVariant, QStringLiteral("frameRate")),
+                                                   Q_ARG(QVariant, QStringLiteral("60"))) ||
                         !click(item("sourceSettingsOkButton")) ||
                         !click(item("sourceSettingsButton")) || !settings->isVisible())
                         return fail("Elgato selection/apply/reopen failed");

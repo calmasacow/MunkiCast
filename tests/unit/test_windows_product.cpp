@@ -548,9 +548,9 @@ LTEST_CASE(native_renderer_fades_and_plays_preloaded_alpha_stingers) {
 static void elgato_product_capture() {
     auto project = ldoc::make_default_project("Elgato acceptance");
     auto& canvas = project.canvases.front();
-    canvas.width = 640;
-    canvas.height = 360;
-    canvas.fps = {30, 1};
+    canvas.width = 1920;
+    canvas.height = 1080;
+    canvas.fps = {60, 1};
     ldoc::Source source;
     source.id = ldoc::Id::generate();
     source.name = "Elgato HDMI";
@@ -559,13 +559,15 @@ static void elgato_product_capture() {
         if (device.name.find("4K60") != std::string::npos)
             source.settings["device"] = device.path;
     REQUIRE(source.settings.contains("device"));
+    source.settings["resolution"] = std::string("1920x1080");
+    source.settings["frameRate"] = std::string("60");
     source.settings["audioDevice"] = std::string("default");
     project.sources.push_back(source);
     auto node = ldoc::make_node(ldoc::NodeKind::Source, "Elgato HDMI");
     auto& placed = std::get<ldoc::SourceData>(node.data);
     placed.source = source.id;
     placed.audio.bus = project.buses.front().id;
-    node.transform.scale = {640.0 / 3840, 360.0 / 2160};
+    node.transform.scale = {1, 1};
     project.scenes.front().roots.push_back(node);
     project.decks.front().program_scene = project.scenes.front().id;
     ldoc::Encode video;
@@ -620,16 +622,25 @@ static void elgato_product_capture() {
     request.encode = video.id;
     request.output = output.id;
     request.path.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+    std::printf("Elgato 1920x1080@60: starting recording\n");
+    std::fflush(stdout);
     REQUIRE(link.send_record(request));
     const auto started = until(link, lcomp::PreviewEvent::Kind::Record).record;
     REQUIRE_MSG(started.running, "{}", started.error);
+    std::printf("Elgato 1920x1080@60: recording for %u seconds\n", capture_seconds);
+    std::fflush(stdout);
     ::Sleep(capture_seconds * 1000);
     request.start = false;
     REQUIRE(link.send_record(request));
     const auto stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
     REQUIRE_MSG(!stopped.running && stopped.error.empty(), "{}", stopped.error);
-    REQUIRE_MSG(stopped.frames >= capture_seconds * 29,
-                "Expected at least 29 fps: frames={} seconds={}", stopped.frames, capture_seconds);
+    std::printf("Elgato output frames=%llu missed=%llu encode_lag=%llu\n",
+                static_cast<unsigned long long>(stopped.frames),
+                static_cast<unsigned long long>(stopped.missed),
+                static_cast<unsigned long long>(stopped.encode_lag));
+    std::fflush(stdout);
+    REQUIRE_MSG(stopped.frames >= capture_seconds * 59,
+                "Expected at least 59 fps: frames={} seconds={}", stopped.frames, capture_seconds);
     link.quit();
     REQUIRE(child->wait(5000));
     ComPtr<IMFSourceReader> reader;
@@ -645,7 +656,17 @@ static void elgato_product_capture() {
             type->SetGUID(MF_MT_SUBTYPE, video_stream ? MFVideoFormat_NV12 : MFAudioFormat_Float)));
         REQUIRE(SUCCEEDED(
             reader->SetCurrentMediaType(static_cast<DWORD>(stream), nullptr, type.Get())));
-        std::size_t bytes_decoded = 0;
+        if (video_stream) {
+            ComPtr<IMFMediaType> negotiated;
+            REQUIRE(
+                SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(stream), &negotiated)));
+            UINT32 width = 0, height = 0;
+            REQUIRE(
+                SUCCEEDED(MFGetAttributeSize(negotiated.Get(), MF_MT_FRAME_SIZE, &width, &height)));
+            CHECK(width == 1920 && height == 1080);
+        }
+        std::size_t bytes_decoded = 0, samples_decoded = 0;
+        bool end_of_stream = false;
         float peak = 0;
         for (unsigned i = 0; i < capture_seconds * 100 + 200; ++i) {
             ComPtr<IMFSample> sample;
@@ -653,8 +674,10 @@ static void elgato_product_capture() {
             LONGLONG timestamp = 0;
             REQUIRE(SUCCEEDED(reader->ReadSample(static_cast<DWORD>(stream), 0, nullptr, &flags,
                                                  &timestamp, &sample)));
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                end_of_stream = true;
                 break;
+            }
             if (!sample)
                 continue;
             ComPtr<IMFMediaBuffer> buffer;
@@ -663,11 +686,14 @@ static void elgato_product_capture() {
             DWORD length = 0;
             REQUIRE(SUCCEEDED(buffer->Lock(&bytes, nullptr, &length)));
             bytes_decoded += length;
+            ++samples_decoded;
             if (!video_stream)
                 for (std::size_t j = 0; j < length / sizeof(float); ++j)
                     peak = std::max(peak, std::abs(reinterpret_cast<float*>(bytes)[j]));
             REQUIRE(SUCCEEDED(buffer->Unlock()));
         }
+        REQUIRE(end_of_stream);
+        REQUIRE(!video_stream || samples_decoded == stopped.frames);
         REQUIRE(bytes_decoded > 48000);
         REQUIRE(video_stream || peak > 0.00001f);
         std::printf("Elgato recorded %s: decoded=%zu bytes peak=%f\n",
