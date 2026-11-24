@@ -80,6 +80,14 @@ kernel void composite(texture2d<float, access::read_write> target [[texture(0)]]
     }
     target.write(s + b * (1 - s.a), uint2(pos));
 }
+float4 yuv_pixel(float Y, float U, float V, uint matrix) {
+    const bool bt709 = (matrix & 1u) != 0, full = (matrix & 2u) != 0;
+    const float yn = full ? Y / 255.f : (Y - 16.f) / 219.f;
+    const float u = (U - 128.f) / (full ? 255.f : 224.f), v = (V - 128.f) / (full ? 255.f : 224.f);
+    const float3 rgb = bt709 ? float3(yn + 1.5748f * v, yn - .1873f * u - .4681f * v, yn + 1.8556f * u)
+                             : float3(yn + 1.402f * v, yn - .344136f * u - .714136f * v, yn + 1.772f * u);
+    return float4(clamp(rgb, 0.f, 1.f), 1.f);
+}
 // Camera YUV to straight RGBA8, matching swscale. Port of lrhi/shaders/yuv.comp.
 // layout: 1 YUYV, 2 I420, 3 NV12; matrix bit 0 = BT.709, bit 1 = full range.
 kernel void yuv_rgba(texture2d<float, access::write> target [[texture(0)]],
@@ -98,12 +106,17 @@ kernel void yuv_rgba(texture2d<float, access::write> target [[texture(0)]],
         if (format.x == 2) { U = yuv[luma + c]; V = yuv[luma + luma / 4u + c]; }
         else { const uint at = luma + (y >> 1) * w + (x & ~1u); U = yuv[at]; V = yuv[at + 1u]; }
     }
-    const bool bt709 = (format.y & 1u) != 0, full = (format.y & 2u) != 0;
-    const float yn = full ? Y / 255.f : (Y - 16.f) / 219.f;
-    const float u = (U - 128.f) / (full ? 255.f : 224.f), v = (V - 128.f) / (full ? 255.f : 224.f);
-    const float3 rgb = bt709 ? float3(yn + 1.5748f * v, yn - .1873f * u - .4681f * v, yn + 1.8556f * u)
-                             : float3(yn + 1.402f * v, yn - .344136f * u - .714136f * v, yn + 1.772f * u);
-    target.write(float4(clamp(rgb, 0.f, 1.f), 1.f), pos);
+    target.write(yuv_pixel(Y, U, V, format.y), pos);
+}
+// Capture IOSurface NV12, sampled in place: Y plane R8, CbCr plane RG8 at half size.
+kernel void nv12_rgba(texture2d<float, access::write> target [[texture(0)]],
+                      texture2d<float, access::read> luma [[texture(1)]],
+                      texture2d<float, access::read> chroma [[texture(2)]],
+                      constant uint2& format [[buffer(1)]], uint2 pos [[thread_position_in_grid]]) {
+    if (pos.x >= target.get_width() || pos.y >= target.get_height()) return;
+    const float Y = luma.read(pos).r * 255.f;
+    const float2 uv = chroma.read(pos / 2).rg * 255.f;
+    target.write(yuv_pixel(Y, uv.x, uv.y, format.y), pos);
 }
 kernel void output_rgba(texture2d<float, access::write> target [[texture(0)]],
                         texture2d<float, access::read> source [[texture(1)]],
@@ -355,7 +368,7 @@ struct Upload {
 struct MetalCompositor::State {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> clear, composite, composite_wide, output, nv12, filter, yuv;
+    id<MTLComputePipelineState> clear, composite, composite_wide, output, nv12, filter, yuv, surface_nv12;
     CVMetalTextureCacheRef cache = nullptr;
     CVPixelBufferPoolRef pool = nullptr;
     int pool_width = 0, pool_height = 0;
@@ -379,6 +392,11 @@ struct MetalCompositor::State {
     std::vector<Upload> spares;
     std::vector<id<MTLBuffer>> yuv_buffers;
     std::size_t yuv_cursor = 0;
+    std::vector<CVMetalTextureRef> imported;
+    void release_imported() {
+        for (auto texture : imported) CFRelease(texture);
+        imported.clear();
+    }
     struct Auxiliary {
         std::shared_ptr<Picture> pixels;
         id<MTLTexture> texture;
@@ -394,6 +412,7 @@ struct MetalCompositor::State {
     std::vector<id<MTLTexture>> retired, recycled;
 
     ~State() {
+        release_imported();
         if (pool) CVPixelBufferPoolRelease(pool);
         if (cache) CFRelease(cache);
     }
@@ -560,6 +579,43 @@ struct MetalCompositor::State {
         return target;
     }
 
+    // Capture IOSurface NV12, viewed through the texture cache: no host copy at all.
+    id<MTLTexture> import_surface(const DrawOp& op, std::string& error) {
+        auto* buffer = static_cast<CVPixelBufferRef>(const_cast<void*>(op.device_image));
+        const auto type = CVPixelBufferGetPixelFormatType(buffer);
+        const auto w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer);
+        if ((type != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+             type != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) || CVPixelBufferGetPlaneCount(buffer) != 2 ||
+            w != static_cast<std::size_t>(op.image.width) || h != static_cast<std::size_t>(op.image.height) ||
+            w % 2 || h % 2) {
+            error = "Unsupported Metal capture surface"; return nil;
+        }
+        if (!cache && CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &cache)) {
+            error = "Cannot create Metal texture cache"; return nil;
+        }
+        CVMetalTextureRef planes[2] = {nullptr, nullptr};
+        const MTLPixelFormat formats[2] = {MTLPixelFormatR8Unorm, MTLPixelFormatRG8Unorm};
+        for (std::size_t i = 0; i < 2; ++i)
+            if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, buffer, nullptr,
+                    formats[i], CVPixelBufferGetWidthOfPlane(buffer, i),
+                    CVPixelBufferGetHeightOfPlane(buffer, i), i, &planes[i]) != kCVReturnSuccess) {
+                for (auto plane : planes) if (plane) CFRelease(plane);
+                error = "Cannot map Metal capture surface"; return nil;
+            }
+        // The CVMetalTextures must live until the GPU finishes reading the surface.
+        for (auto plane : planes) imported.push_back(plane);
+        auto target = texture(op.image.width, op.image.height, MTLPixelFormatRGBA8Unorm, false, error);
+        auto pass = target ? encoder(error) : nil;
+        if (!pass) return nil;
+        const std::array<std::uint32_t, 2> format{3, op.yuv_matrix};
+        [pass setTexture:target atIndex:0];
+        [pass setTexture:CVMetalTextureGetTexture(planes[0]) atIndex:1];
+        [pass setTexture:CVMetalTextureGetTexture(planes[1]) atIndex:2];
+        [pass setBytes:format.data() length:sizeof(format) atIndex:1];
+        dispatch(pass, surface_nv12, op.image.width, op.image.height);
+        return target;
+    }
+
     id<MTLTexture> auxiliary(const std::shared_ptr<Picture>& pixels, std::string& error) {
         const auto hit = std::ranges::find_if(auxiliaries, [&](const auto& entry) {
             return entry.pixels == pixels;
@@ -694,6 +750,7 @@ struct MetalCompositor::State {
             p.crop = op.crop;
             const auto& owner = op.frame_owner ? op.frame_owner : inherited;
             const auto host_image = [&]() -> int {
+                if (op.device_image) return valid_size(op.image.width, op.image.height) ? 1 : 0;
                 if (!op.image.read_from() || !valid_size(op.image.width, op.image.height)) return 0;
                 if (op.yuv) {
                     // CapturedPicture sizes were checked by plan_canvas; planes are packed.
@@ -717,7 +774,8 @@ struct MetalCompositor::State {
                 const int ready = host_image();
                 if (ready < 0) return nil;
                 if (!ready) continue;
-                auto raw = op.yuv ? convert_yuv(op, error) : source(op, owner, error);
+                auto raw = op.device_image ? import_surface(op, error) :
+                           op.yuv ? convert_yuv(op, error) : source(op, owner, error);
                 if (!raw) return nil;
                 input = filter_pass(raw, resolve_filter(op.filters.front(), op.image.width,
                                                         op.image.height, plan.time_ns), 1, error);
@@ -753,7 +811,8 @@ struct MetalCompositor::State {
                 const int ready = host_image();
                 if (ready < 0) return nil;
                 if (!ready) continue;
-                input = op.yuv ? convert_yuv(op, error) : source(op, owner, error);
+                input = op.device_image ? import_surface(op, error) :
+                        op.yuv ? convert_yuv(op, error) : source(op, owner, error);
                 if (!input) return nil;
             }
             encoder = this->encoder(error);
@@ -833,7 +892,8 @@ std::unique_ptr<MetalCompositor> MetalCompositor::create(std::string& error) {
         for (const auto& [name, pipeline] : {
                  std::pair{"clear_canvas", &s.clear},
                  std::pair{"output_rgba", &s.output}, std::pair{"output_nv12", &s.nv12},
-                 std::pair{"filter", &s.filter}, std::pair{"yuv_rgba", &s.yuv}}) {
+                 std::pair{"filter", &s.filter}, std::pair{"yuv_rgba", &s.yuv},
+                 std::pair{"nv12_rgba", &s.surface_nv12}}) {
             auto function = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
             *pipeline = [s.device newComputePipelineStateWithFunction:function error:&why];
             if (!*pipeline) { error = message(why); return {}; }
@@ -844,9 +904,9 @@ std::unique_ptr<MetalCompositor> MetalCompositor::create(std::string& error) {
 }
 
 bool MetalCompositor::supports(const DrawPlan& plan) {
-    // ponytail: device images are not imported yet; those scenes use the CPU.
+    // Device images are capture IOSurfaces (NV12), imported in place.
     for (const auto& op : plan.ops)
-        if (op.device_image || (op.nested && !supports(*op.nested))) return false;
+        if ((op.device_image && op.yuv != 3) || (op.nested && !supports(*op.nested))) return false;
     return true;
 }
 
@@ -855,7 +915,7 @@ std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32
                                                std::array<std::uint32_t, 2> nv12_size) {
     error.clear();
     @autoreleasepool {
-        if (!supports(plan)) { error = "This scene requires CPU device-image import"; return {}; }
+        if (!supports(plan)) { error = "This scene has a device image Metal cannot import"; return {}; }
         Picture picture;
         picture.width = plan.width; picture.height = plan.height;
         picture.status = plan.status; picture.gaps = plan.gaps;
@@ -876,7 +936,10 @@ std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32
         s.command = [s.queue commandBuffer];
         if (!s.command) { error = "Cannot create Metal command buffer"; return {}; }
         // Abandoned frames must not leave an open encoder on the next command buffer.
-        struct Finish { State& s; ~Finish() { s.end_compute(); s.command = nil; } } finish{s};
+        struct Finish {
+            State& s;
+            ~Finish() { s.end_compute(); s.command = nil; s.release_imported(); }
+        } finish{s};
         auto canvas = s.scene(plan, false, 0, {}, error);
         if (!canvas) return {};
         const int edge = std::max(plan.width, plan.height);

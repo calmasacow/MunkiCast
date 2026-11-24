@@ -9,6 +9,9 @@
 #include <string>
 #include <vector>
 
+#ifdef __APPLE__
+struct __CVBuffer;
+#endif
 namespace munkicast::capture {
 struct VideoDevice {
     std::string path, name;
@@ -38,6 +41,11 @@ struct VideoFrame {
     std::vector<std::uint8_t> pixels;
     VideoLayout layout = VideoLayout::Bgra;
     bool bt709 = false, full_range = false;
+#ifdef __APPLE__
+    /// Raw NV12 only: the retained capture CVPixelBuffer instead of copied `pixels`, which then
+    /// stay empty. IOSurface-backed, so the Metal compositor samples it without a host copy.
+    std::shared_ptr<__CVBuffer> surface{};
+#endif
 };
 class VideoCapture {
   public:

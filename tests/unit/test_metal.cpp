@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -441,6 +442,85 @@ LTEST_CASE(metal_maps_oversized_rects_like_the_cpu) {
         REQUIRE_MSG(out, "{}", error);
         compare(*out, lcomp::execute_cpu(p));
     }
+}
+
+LTEST_CASE(metal_samples_capture_iosurfaces_like_copied_planes) {
+    if (!std::getenv("MUNKICAST_TEST_METAL")) return;
+    std::string error;
+    auto gpu = lcomp::MetalCompositor::create(error);
+    REQUIRE_MSG(gpu, "{}", error);
+    constexpr int w = 64, h = 36;
+    std::vector<std::uint8_t> planes(w * h * 3 / 2);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) planes[y * w + x] = static_cast<std::uint8_t>(16 + (x * 3 + y * 2) % 220);
+    for (int i = 0; i < w * h / 2; i += 2) {
+        planes[w * h + i] = static_cast<std::uint8_t>(60 + i % 120);
+        planes[w * h + i + 1] = static_cast<std::uint8_t>(200 - i % 140);
+    }
+    for (const auto type : {kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange}) {
+        CVPixelBufferRef buffer = nullptr;
+        const void* keys[] = {kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey};
+        auto empty = CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
+                                        &kCFTypeDictionaryValueCallBacks);
+        const void* values[] = {empty, kCFBooleanTrue};
+        auto attributes = CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks);
+        REQUIRE(CVPixelBufferCreate(nullptr, w, h, type, attributes, &buffer) == kCVReturnSuccess);
+        CFRelease(attributes); CFRelease(empty);
+        struct Release { CVPixelBufferRef b; ~Release() { CVPixelBufferRelease(b); } } release{buffer};
+        // Padded rows, as AVFoundation delivers them.
+        REQUIRE(CVPixelBufferLockBaseAddress(buffer, 0) == kCVReturnSuccess);
+        for (std::size_t plane = 0; plane < 2; ++plane) {
+            auto* to = static_cast<std::uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer, plane));
+            const auto stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+            const auto rows = CVPixelBufferGetHeightOfPlane(buffer, plane);
+            for (std::size_t y = 0; y < rows; ++y)
+                std::memcpy(to + y * stride, planes.data() + (plane ? w * h : 0) + y * w, w);
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        const std::uint8_t matrix = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? 3 : 1;
+        auto p = show(w, h);
+        for (const bool filtered : {false, true}) {
+            p.sources[0].effects.clear();
+            if (filtered) {
+                ldoc::Effect correction;
+                correction.id = ldoc::Id::generate();
+                correction.type = "filter.color-correction";
+                correction.params["saturation"] = 0.3;
+                p.sources[0].effects = {correction};
+            }
+            const auto copied = lcomp::plan_canvas(p, p.canvases[0].id, [&](const auto&) {
+                lcomp::CapturedPicture picture{w, h, planes.data(), planes.size(), nullptr};
+                picture.yuv = 3; picture.yuv_matrix = matrix;
+                return picture;
+            });
+            const auto surface = lcomp::plan_canvas(p, p.canvases[0].id, [&](const auto&) {
+                lcomp::CapturedPicture picture{w, h, nullptr, 0, buffer};
+                picture.yuv = 3; picture.yuv_matrix = matrix;
+                return picture;
+            });
+            REQUIRE(lcomp::MetalCompositor::supports(surface));
+            const auto expected = gpu->render(copied, 0, error);
+            REQUIRE_MSG(expected, "{}", error);
+            const auto actual = gpu->render(surface, 0, error);
+            REQUIRE_MSG(actual, "{}", error);
+            CHECK(actual->pixels == expected->pixels);
+        }
+    }
+    // A device image that is not a supported surface is an error, never a silent black frame.
+    auto p = show(w, h);
+    const auto plan = lcomp::plan_canvas(p, p.canvases[0].id, [&](const auto&) {
+        CVPixelBufferRef bgra = nullptr;
+        REQUIRE(CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA, nullptr, &bgra) == kCVReturnSuccess);
+        static std::shared_ptr<__CVBuffer> keep;
+        keep.reset(bgra, [](__CVBuffer* b) { CVPixelBufferRelease(b); });
+        lcomp::CapturedPicture picture{w, h, nullptr, 0, bgra};
+        picture.yuv = 3;
+        return picture;
+    });
+    CHECK(!gpu->render(plan, 0, error));
+    CHECK(!error.empty());
 }
 
 LTEST_CASE(metal_composes_1080p_with_reusable_textures) {

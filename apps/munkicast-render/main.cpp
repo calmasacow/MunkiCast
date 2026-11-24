@@ -749,6 +749,14 @@ class Renderer {
             picture.yuv = static_cast<std::uint8_t>(image->layout);
             picture.yuv_matrix = static_cast<std::uint8_t>((image->bt709 ? 1 : 0) | (image->full_range ? 2 : 0));
         }
+#ifdef __APPLE__
+        // The capture IOSurface itself; Metal samples its planes without a host copy.
+        if (image->surface) {
+            picture.device_image = image->surface.get();
+            picture.pixels = nullptr;
+            picture.size = 0;
+        }
+#endif
         return picture;
     }
 

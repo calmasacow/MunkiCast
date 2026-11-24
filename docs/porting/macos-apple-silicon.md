@@ -48,8 +48,10 @@ Every stock video filter runs on Metal: colour correction, crop, scale (all five
 modes), colour/chroma/luma key, sharpen, mask, LUT, scroll, HDR/SDR tone mapping and render/video
 delay, whether owned by a source, node or scene. The kernel is a port of the Vulkan filter shader
 and matches the CPU executor. With Metal active, AVFoundation capture delivers the device's
-native NV12 (1.5 bytes a pixel) and Metal converts it to RGB, matching swscale; the CPU path
-still receives BGRA. Only device images use the CPU executor, with a notice in the renderer log.
+native NV12 and the renderer keeps the capture IOSurface itself: Metal maps its two planes
+through the CoreVideo texture cache and converts them to RGB in place, matching swscale, with
+no host copy. The six-slot capture pool bounds how many surfaces are held. The CPU path still
+receives BGRA. Device images Metal cannot import are reported as an error.
 Unsupported devices or Metal failures fall back to CPU and reopen capture as BGRA.
 `MUNKICAST_RENDER_BACKEND=cpu` forces CPU; `gpu` requires a working GPU rather than falling back
 after a device/command failure. Offscreen checks default to CPU unless GPU is explicitly required.
@@ -90,7 +92,13 @@ scene ownership, along with all sampling modes, key adjustments, delay history a
 A 10-minute Elgato 4K X soak (1080p60 capture, colour correction, letterbox, HEVC VideoToolbox
 recording) delivered 35,997 frames at 59.99 fps with 4 late frames. Average render was 4.04 ms
 and renderer CPU about 21% of one core, against 5.72 ms and 35% with BGRA capture. With the
-32-bit composite mapping, average render fell to 2.14 ms over 34,560 frames. Run it with:
+32-bit composite mapping, average render fell to 2.14 ms over 34,560 frames. Importing the capture
+IOSurface instead of copying it measured 2.04 ms average render and 22.1% renderer CPU, against
+2.39 ms and 23.4% for the copy, over 120 s each. A bare AVFoundation 1080p60 NV12 capture of the
+same card, with no MunkiCast code, already costs 10.7% of a core (14.9% for BGRA), so most of
+the renderer's remaining CPU is the capture stack itself. macOS also runs system video-effect
+analysis (Vision, hand-gesture Reactions) on every frame of a camera stream in the renderer
+process; `NSCameraReactionEffectGesturesEnabledDefault` did not remove that work on this host. Run it with:
 
 ```sh
 MUNKICAST_TEST_VIDEO_DEVICE='Elgato 4K X' MUNKICAST_TEST_CAPTURE_SOAK=600 \

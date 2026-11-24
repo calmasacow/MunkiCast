@@ -190,7 +190,8 @@ struct CapturedPicture {
     const std::uint8_t* pixels = nullptr;
     std::size_t size = 0;
 
-    /// Borrowed native image description, understood only by the supplying GPU backend.
+    /// Borrowed native image description, understood only by the supplying GPU backend. On
+    /// Apple it is an IOSurface-backed NV12 CVPixelBufferRef, with `yuv` = 3 and no pixels.
     /// Its lease must outlive execution of the draw plan. CPU callers supply pixels instead.
     const void* device_image = nullptr;
 

@@ -94,11 +94,21 @@ bool valid_size(std::size_t width, std::size_t height) {
             const auto matrix = CVBufferCopyAttachment(pixels, kCVImageBufferYCbCrMatrixKey, nullptr);
             frame.bt709 = matrix ? CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2) : height >= 720;
             if (matrix) CFRelease(matrix);
+            frame.surface.reset();
+            bool copied = true;
+            if (nv12 && CVPixelBufferGetIOSurface(pixels)) {
+                // Zero copy: keep AVFoundation's IOSurface; Metal reads it in place. Holding it
+                // delays its recycling, so the six-slot pool also bounds retained capture buffers.
+                frame.pixels.clear();
+                CVPixelBufferRetain(pixels);
+                frame.surface = std::shared_ptr<__CVBuffer>(pixels, [](__CVBuffer* buffer) {
+                    CVPixelBufferRelease(buffer);
+                });
+            } else {
             frame.pixels.resize(nv12 ? width * height * 3 / 2 : width * height * 4);
             if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
                 return;
             // Packed planes: Y rows, then interleaved UV rows at half height.
-            bool copied = true;
             const auto copy_plane = [&](const std::uint8_t* base, std::size_t stride, std::size_t row,
                                         std::size_t rows, std::uint8_t* to) {
                 if (!base || stride < row) { copied = false; return; }
@@ -115,6 +125,7 @@ bool valid_size(std::size_t width, std::size_t height) {
                 copy_plane(static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddress(pixels)),
                            CVPixelBufferGetBytesPerRow(pixels), width * 4, height, frame.pixels.data());
             CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+            }
             if (!copied) return;
             // AVFoundation timestamps use the host clock. Map its age onto steady_clock.
             const double age = CMTimeGetSeconds(CMTimeSubtract(
