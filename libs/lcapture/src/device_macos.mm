@@ -72,10 +72,13 @@ bool valid_size(std::size_t width, std::size_t height) {
     try {
         if (video) {
             auto pixels = CMSampleBufferGetImageBuffer(sample);
-            if (!pixels || CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA)
-                return;
+            if (!pixels) return;
+            const auto type = CVPixelBufferGetPixelFormatType(pixels);
+            const bool nv12 = type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                              type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            if (!nv12 && type != kCVPixelFormatType_32BGRA) return;
             const auto width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels);
-            if (!valid_size(width, height)) return;
+            if (!valid_size(width, height) || (nv12 && (width % 2 || height % 2))) return;
             ++sequence;
             auto slot = std::ranges::find_if(pool, [](const auto& frame) {
                 return !frame || frame.use_count() == 1;
@@ -85,19 +88,34 @@ bool valid_size(std::size_t width, std::size_t height) {
             auto& frame = **slot;
             frame.width = static_cast<int>(width); frame.height = static_cast<int>(height);
             frame.sequence = sequence;
-            frame.pixels.resize(width * height * 4);
+            frame.layout = nv12 ? VideoLayout::Nv12 : VideoLayout::Bgra;
+            frame.full_range = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            // HD and above is BT.709 unless the device tags another matrix.
+            const auto matrix = CVBufferCopyAttachment(pixels, kCVImageBufferYCbCrMatrixKey, nullptr);
+            frame.bt709 = matrix ? CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2) : height >= 720;
+            if (matrix) CFRelease(matrix);
+            frame.pixels.resize(nv12 ? width * height * 3 / 2 : width * height * 4);
             if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
                 return;
-            const auto* base = static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddress(pixels));
-            const auto stride = CVPixelBufferGetBytesPerRow(pixels);
-            if (base && stride == width * 4)
-                std::memcpy(frame.pixels.data(), base, width * height * 4);
-            else if (base && stride > width * 4) {
-                for (std::size_t y = 0; y < height; ++y)
-                    std::memcpy(frame.pixels.data() + y * width * 4, base + y * stride, width * 4);
-            }
+            // Packed planes: Y rows, then interleaved UV rows at half height.
+            bool copied = true;
+            const auto copy_plane = [&](const std::uint8_t* base, std::size_t stride, std::size_t row,
+                                        std::size_t rows, std::uint8_t* to) {
+                if (!base || stride < row) { copied = false; return; }
+                if (stride == row) std::memcpy(to, base, row * rows);
+                else for (std::size_t y = 0; y < rows; ++y) std::memcpy(to + y * row, base + y * stride, row);
+            };
+            if (nv12) {
+                copy_plane(static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixels, 0)),
+                           CVPixelBufferGetBytesPerRowOfPlane(pixels, 0), width, height, frame.pixels.data());
+                copy_plane(static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixels, 1)),
+                           CVPixelBufferGetBytesPerRowOfPlane(pixels, 1), width, height / 2,
+                           frame.pixels.data() + width * height);
+            } else
+                copy_plane(static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddress(pixels)),
+                           CVPixelBufferGetBytesPerRow(pixels), width * 4, height, frame.pixels.data());
             CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
-            if (!base || stride < width * 4) return;
+            if (!copied) return;
             // AVFoundation timestamps use the host clock. Map its age onto steady_clock.
             const double age = CMTimeGetSeconds(CMTimeSubtract(
                 CMClockGetTime(CMClockGetHostTimeClock()), CMSampleBufferGetPresentationTimeStamp(sample)));
@@ -234,8 +252,8 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& id, const st
             error = "macOS does not report HDMI input timing. Select an explicit mode or Use current device mode.";
             return {};
         }
-        if ((!range.empty() && range != "Default") || options.raw_yuv) {
-            error = "macOS capture uses device colour conversion to BGRA; select Default colour range.";
+        if (!range.empty() && range != "Default") {
+            error = "macOS capture uses the device's colour range; select Default colour range.";
             return {};
         }
         if (options.timeout_frames < 2 || options.timeout_frames > 120) {
@@ -309,7 +327,10 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& id, const st
         }
         state->fps = 1 / seconds;
         state->video = [AVCaptureVideoDataOutput new];
-        state->video.videoSettings = @{(__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
+        // Raw YUV leaves conversion to the GPU compositor: 1.5 bytes a pixel instead of 4 and
+        // no CPU colour conversion in AVFoundation.
+        state->video.videoSettings = @{(__bridge NSString*)kCVPixelBufferPixelFormatTypeKey:
+            @(options.raw_yuv ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA)};
         state->video.alwaysDiscardsLateVideoFrames = YES;
         if (![state->session canAddOutput:state->video]) { error = "Cannot attach video capture output."; return {}; }
         [state->session addOutput:state->video];

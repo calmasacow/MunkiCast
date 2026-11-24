@@ -47,8 +47,10 @@ preview and recording pixels. Runtime shaders are compiled by the system Metal c
 Every stock video filter runs on Metal: colour correction, crop, scale (all five sampling
 modes), colour/chroma/luma key, sharpen, mask, LUT, scroll, HDR/SDR tone mapping and render/video
 delay, whether owned by a source, node or scene. The kernel is a port of the Vulkan filter shader
-and matches the CPU executor. Only device images and camera YUV still use the CPU executor, with
-a notice in the renderer log. Unsupported devices or Metal failures fall back to CPU.
+and matches the CPU executor. With Metal active, AVFoundation capture delivers the device's
+native NV12 (1.5 bytes a pixel) and Metal converts it to RGB, matching swscale; the CPU path
+still receives BGRA. Only device images use the CPU executor, with a notice in the renderer log.
+Unsupported devices or Metal failures fall back to CPU and reopen capture as BGRA.
 `MUNKICAST_RENDER_BACKEND=cpu` forces CPU; `gpu` requires a working GPU rather than falling back
 after a device/command failure. Offscreen checks default to CPU unless GPU is explicitly required.
 Working textures are reused per canvas and bounded to 512 MiB per frame.
@@ -80,7 +82,16 @@ validation reports no errors. A three-layer 1080p test with a full-size source u
 preview/full output readback measured 1.32 ms median and 1.78 ms p95 (previously 4.4 ms); with
 720p native NV12 output instead, 1.25 ms median (previously 3.2 ms). This is a compositor check,
 not a whole-show performance guarantee. Every stock filter matches the CPU at source, node and
-scene ownership, along with all sampling modes, key adjustments, delay history and scroll. The renderer also records
+scene ownership, along with all sampling modes, key adjustments, delay history and scroll.
+
+A 10-minute Elgato 4K X soak (1080p60 capture, colour correction, letterbox, HEVC VideoToolbox
+recording) delivered 35,997 frames at 59.99 fps with 4 late frames. Average render was 4.04 ms
+and renderer CPU about 21% of one core, against 5.72 ms and 35% with BGRA capture. Run it with:
+
+```sh
+MUNKICAST_TEST_VIDEO_DEVICE='Elgato 4K X' MUNKICAST_TEST_CAPTURE_SOAK=600 \
+  QT_QPA_PLATFORM=offscreen MUNKICAST_RENDER_BACKEND=gpu build/macos/tests/unit/test_macos_media
+``` The renderer also records
 decodable 1080p59.94 H.264/HEVC with native Metal-to-VideoToolbox surfaces in both bitrate
 modes, including bilinear 1080p-to-720p output resizing. Native-surface checks decode all 64
 changing frames per codec at native, half and double resolution, verify NV12 colour and chroma

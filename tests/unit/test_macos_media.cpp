@@ -429,9 +429,11 @@ LTEST_CASE(native_capture_card_records_filtered_1080p60_without_render_lag_when_
     renderer.record(false, encode.id, path);
     const auto frames = after.rendered_frames - before.rendered_frames;
     const auto lag = after.render_lag_frames - before.render_lag_frames;
-    std::fprintf(stderr, "       soak %ds: %llu frames (%.2f fps), %llu lagged, last render %.2f ms\n",
+    // render_ns is the renderer's cumulative render time; report the per-frame average.
+    const double average_ms = frames ? double(after.render_ns - before.render_ns) / double(frames) / 1e6 : 0;
+    std::fprintf(stderr, "       soak %ds: %llu frames (%.2f fps), %llu lagged, %.2f ms average render\n",
                  seconds, static_cast<unsigned long long>(frames), double(frames) / seconds,
-                 static_cast<unsigned long long>(lag), after.render_ns / 1e6);
+                 static_cast<unsigned long long>(lag), average_ms);
     CHECK_MSG(frames >= static_cast<std::uint64_t>(seconds) * 59, "rendered only {} frames", frames);
     CHECK_MSG(lag * 1000 <= frames, "{} of {} frames lagged", lag, frames);
     AVFormatContext* file = nullptr;

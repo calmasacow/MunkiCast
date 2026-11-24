@@ -74,6 +74,31 @@ kernel void composite(texture2d<float, access::read_write> target [[texture(0)]]
     }
     target.write(s + b * (1 - s.a), uint2(pos));
 }
+// Camera YUV to straight RGBA8, matching swscale. Port of lrhi/shaders/yuv.comp.
+// layout: 1 YUYV, 2 I420, 3 NV12; matrix bit 0 = BT.709, bit 1 = full range.
+kernel void yuv_rgba(texture2d<float, access::write> target [[texture(0)]],
+                     device const uchar* yuv [[buffer(0)]], constant uint2& format [[buffer(1)]],
+                     uint2 pos [[thread_position_in_grid]]) {
+    const uint w = target.get_width(), h = target.get_height();
+    if (pos.x >= w || pos.y >= h) return;
+    const uint x = pos.x, y = pos.y;
+    float Y, U, V;
+    if (format.x == 1) {
+        const uint at = (y * w + (x & ~1u)) * 2u;
+        Y = yuv[at + (x & 1u) * 2u]; U = yuv[at + 1u]; V = yuv[at + 3u];
+    } else {
+        const uint luma = w * h, c = (y >> 1) * (w >> 1) + (x >> 1);
+        Y = yuv[y * w + x];
+        if (format.x == 2) { U = yuv[luma + c]; V = yuv[luma + luma / 4u + c]; }
+        else { const uint at = luma + (y >> 1) * w + (x & ~1u); U = yuv[at]; V = yuv[at + 1u]; }
+    }
+    const bool bt709 = (format.y & 1u) != 0, full = (format.y & 2u) != 0;
+    const float yn = full ? Y / 255.f : (Y - 16.f) / 219.f;
+    const float u = (U - 128.f) / (full ? 255.f : 224.f), v = (V - 128.f) / (full ? 255.f : 224.f);
+    const float3 rgb = bt709 ? float3(yn + 1.5748f * v, yn - .1873f * u - .4681f * v, yn + 1.8556f * u)
+                             : float3(yn + 1.402f * v, yn - .344136f * u - .714136f * v, yn + 1.772f * u);
+    target.write(float4(clamp(rgb, 0.f, 1.f), 1.f), pos);
+}
 kernel void output_rgba(texture2d<float, access::write> target [[texture(0)]],
                         texture2d<float, access::read> source [[texture(1)]],
                         uint2 pos [[thread_position_in_grid]]) {
@@ -324,7 +349,7 @@ struct Upload {
 struct MetalCompositor::State {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> clear, composite, output, nv12, filter;
+    id<MTLComputePipelineState> clear, composite, output, nv12, filter, yuv;
     CVMetalTextureCacheRef cache = nullptr;
     CVPixelBufferPoolRef pool = nullptr;
     int pool_width = 0, pool_height = 0;
@@ -345,6 +370,9 @@ struct MetalCompositor::State {
     };
     std::vector<Kept> kept;
     std::size_t kept_bytes = 0;
+    std::vector<Upload> spares;
+    std::vector<id<MTLBuffer>> yuv_buffers;
+    std::size_t yuv_cursor = 0;
     struct Auxiliary {
         std::shared_ptr<Picture> pixels;
         id<MTLTexture> texture;
@@ -489,6 +517,11 @@ struct MetalCompositor::State {
             // ponytail: at most 16 kept sources / 256 MiB; others upload every frame.
             if (kept.size() < 16 && kept_bytes + size <= 256u * 1024u * 1024u) {
                 Kept entry{owner, {}, true};
+                // Capture frames get a new owner every frame; reuse a dropped entry's buffer.
+                const auto spare = std::ranges::find_if(spares, [&](const Upload& u) {
+                    return u.buffer.length >= size;
+                });
+                if (spare != spares.end()) { entry.upload = std::move(*spare); spares.erase(spare); }
                 if (!fill(entry.upload, op.image, op.bgra, error)) return nil;
                 kept_bytes += size;
                 kept.push_back(std::move(entry));
@@ -498,6 +531,27 @@ struct MetalCompositor::State {
         if (upload_cursor == uploads.size()) uploads.emplace_back();
         auto& upload = uploads[upload_cursor++];
         return fill(upload, op.image, op.bgra, error) ? upload.texture : nil;
+    }
+
+    // Camera planes go up as-is (2 or 1.5 bytes a pixel) and become RGBA8 on the GPU.
+    id<MTLTexture> convert_yuv(const DrawOp& op, std::string& error) {
+        const auto pixels = static_cast<std::size_t>(op.image.width) * static_cast<std::size_t>(op.image.height);
+        const auto size = op.yuv == 1 ? pixels * 2 : pixels * 3 / 2;
+        if (yuv_cursor == yuv_buffers.size()) yuv_buffers.push_back(nil);
+        auto& planes = yuv_buffers[yuv_cursor++];
+        if (!planes || planes.length < size)
+            planes = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+        auto target = planes ? texture(op.image.width, op.image.height, MTLPixelFormatRGBA8Unorm, false, error) : nil;
+        if (!planes || !target) { if (error.empty()) error = "Cannot allocate Metal YUV planes"; return nil; }
+        std::memcpy(planes.contents, op.image.read_from(), size);
+        auto pass = encoder(error);
+        if (!pass) return nil;
+        const std::array<std::uint32_t, 2> format{op.yuv, op.yuv_matrix};
+        [pass setTexture:target atIndex:0];
+        [pass setBuffer:planes offset:0 atIndex:0];
+        [pass setBytes:format.data() length:sizeof(format) atIndex:1];
+        dispatch(pass, yuv, op.image.width, op.image.height);
+        return target;
     }
 
     id<MTLTexture> auxiliary(const std::shared_ptr<Picture>& pixels, std::string& error) {
@@ -635,6 +689,13 @@ struct MetalCompositor::State {
             const auto& owner = op.frame_owner ? op.frame_owner : inherited;
             const auto host_image = [&]() -> int {
                 if (!op.image.read_from() || !valid_size(op.image.width, op.image.height)) return 0;
+                if (op.yuv) {
+                    // CapturedPicture sizes were checked by plan_canvas; planes are packed.
+                    if (op.yuv > 3 || (op.yuv != 1 && (op.image.width % 2 || op.image.height % 2))) {
+                        error = "Unsupported Metal YUV layout"; return -1;
+                    }
+                    return 1;
+                }
                 const auto row = static_cast<std::size_t>(op.image.width) * 4;
                 const auto need = static_cast<std::size_t>(op.image.stride) *
                                   static_cast<std::size_t>(op.image.height - 1) + row;
@@ -650,7 +711,7 @@ struct MetalCompositor::State {
                 const int ready = host_image();
                 if (ready < 0) return nil;
                 if (!ready) continue;
-                auto raw = source(op, owner, error);
+                auto raw = op.yuv ? convert_yuv(op, error) : source(op, owner, error);
                 if (!raw) return nil;
                 input = filter_pass(raw, resolve_filter(op.filters.front(), op.image.width,
                                                         op.image.height, plan.time_ns), 1, error);
@@ -686,7 +747,7 @@ struct MetalCompositor::State {
                 const int ready = host_image();
                 if (ready < 0) return nil;
                 if (!ready) continue;
-                input = source(op, owner, error);
+                input = op.yuv ? convert_yuv(op, error) : source(op, owner, error);
                 if (!input) return nil;
             }
             encoder = this->encoder(error);
@@ -751,7 +812,7 @@ std::unique_ptr<MetalCompositor> MetalCompositor::create(std::string& error) {
         for (const auto& [name, pipeline] : {
                  std::pair{"clear_canvas", &s.clear}, std::pair{"composite", &s.composite},
                  std::pair{"output_rgba", &s.output}, std::pair{"output_nv12", &s.nv12},
-                 std::pair{"filter", &s.filter}}) {
+                 std::pair{"filter", &s.filter}, std::pair{"yuv_rgba", &s.yuv}}) {
             auto function = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
             *pipeline = [s.device newComputePipelineStateWithFunction:function error:&why];
             if (!*pipeline) { error = message(why); return {}; }
@@ -762,9 +823,9 @@ std::unique_ptr<MetalCompositor> MetalCompositor::create(std::string& error) {
 }
 
 bool MetalCompositor::supports(const DrawPlan& plan) {
-    // ponytail: camera YUV and device images are not imported yet; those scenes use the CPU.
+    // ponytail: device images are not imported yet; those scenes use the CPU.
     for (const auto& op : plan.ops)
-        if (op.device_image || op.yuv || (op.nested && !supports(*op.nested))) return false;
+        if (op.device_image || (op.nested && !supports(*op.nested))) return false;
     return true;
 }
 
@@ -773,7 +834,7 @@ std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32
                                                std::array<std::uint32_t, 2> nv12_size) {
     error.clear();
     @autoreleasepool {
-        if (!supports(plan)) { error = "This scene requires CPU source conversion"; return {}; }
+        if (!supports(plan)) { error = "This scene requires CPU device-image import"; return {}; }
         Picture picture;
         picture.width = plan.width; picture.height = plan.height;
         picture.status = plan.status; picture.gaps = plan.gaps;
@@ -782,7 +843,7 @@ std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32
             return picture;
         }
         auto& s = *state_;
-        s.cursor = s.bytes = s.upload_cursor = s.output_cursor = 0;
+        s.cursor = s.bytes = s.upload_cursor = s.output_cursor = s.yuv_cursor = 0;
         s.gaps.clear();
         s.recycled.insert(s.recycled.end(), s.retired.begin(), s.retired.end());
         s.retired.clear();
@@ -833,10 +894,12 @@ std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32
         if (command.status != MTLCommandBufferStatusCompleted) {
             error = message(command.error); return {};
         }
-        std::erase_if(s.kept, [&](const auto& entry) {
-            if (!entry.used) s.kept_bytes -= static_cast<std::size_t>(entry.upload.texture.width) *
-                                             entry.upload.texture.height * 4;
-            return !entry.used;
+        std::erase_if(s.kept, [&](auto& entry) {
+            if (entry.used) return false;
+            s.kept_bytes -= static_cast<std::size_t>(entry.upload.texture.width) *
+                            entry.upload.texture.height * 4;
+            if (s.spares.size() < 4) s.spares.push_back(std::move(entry.upload));
+            return true;
         });
         for (const auto& gap : s.gaps)
             if (std::ranges::none_of(picture.gaps, [&](const auto& existing) {
@@ -865,6 +928,7 @@ std::optional<Picture> MetalCompositor::render(const DrawPlan& plan, std::uint32
         s.textures.resize(s.cursor);
         s.uploads.resize(s.upload_cursor);
         s.outputs.resize(s.output_cursor);
+        s.yuv_buffers.resize(s.yuv_cursor);
         return out;
     }
 }

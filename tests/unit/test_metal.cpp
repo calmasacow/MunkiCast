@@ -13,6 +13,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
 }
 
 namespace {
@@ -93,7 +94,7 @@ LTEST_CASE(metal_matches_cpu_for_blends_crops_rotations_bgra_and_isolated_scenes
     }
 }
 
-LTEST_CASE(metal_keeps_empty_canvas_black_and_rejects_invalid_inputs_and_camera_yuv) {
+LTEST_CASE(metal_keeps_empty_canvas_black_and_rejects_invalid_inputs_and_device_images) {
     if (!std::getenv("MUNKICAST_TEST_METAL")) return;
     std::string error;
     auto gpu = lcomp::MetalCompositor::create(error);
@@ -111,7 +112,7 @@ LTEST_CASE(metal_keeps_empty_canvas_black_and_rejects_invalid_inputs_and_camera_
     CHECK(!gpu->render(p, 0, error));
     p = plan();
     p.ops.push_back(image());
-    p.ops[0].yuv = 3;
+    p.ops[0].device_image = &p;
     CHECK(!lcomp::MetalCompositor::supports(p));
     CHECK(!gpu->render(p, 0, error));
     p = plan();
@@ -324,6 +325,103 @@ LTEST_CASE(metal_keeps_immutable_uploads_and_follows_new_owners) {
     out = gpu->render(p, 0, error);
     REQUIRE_MSG(out, "{}", error);
     compare(*out, lcomp::execute_cpu(p));
+}
+
+LTEST_CASE(metal_converts_camera_yuv_like_swscale) {
+    if (!std::getenv("MUNKICAST_TEST_METAL")) return;
+    std::string error;
+    auto gpu = lcomp::MetalCompositor::create(error);
+    REQUIRE_MSG(gpu, "{}", error);
+    constexpr int w = 16, h = 8;
+    auto p = show(w, h);
+    constexpr std::size_t n = w * h;
+    std::vector<std::uint8_t> luma(n), u(n / 4), v(n / 4);
+    for (std::size_t i = 0; i < n; ++i) luma[i] = static_cast<std::uint8_t>(16 + i * 219 / n);
+    for (std::size_t i = 0; i < n / 4; ++i) {
+        u[i] = static_cast<std::uint8_t>(40 + i * 5);
+        v[i] = static_cast<std::uint8_t>(200 - i * 4);
+    }
+    for (const auto layout : {AV_PIX_FMT_YUYV422, AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12})
+        for (const int matrix : {0, 1, 2, 3}) {
+            std::vector<std::uint8_t> planes;
+            if (layout == AV_PIX_FMT_YUYV422)
+                for (std::size_t y = 0; y < h; ++y)
+                    for (std::size_t x = 0; x < w; x += 2) {
+                        const std::size_t c = (y / 2) * (w / 2) + x / 2;
+                        planes.insert(planes.end(), {luma[y * w + x], u[c], luma[y * w + x + 1], v[c]});
+                    }
+            else {
+                planes = luma;
+                if (layout == AV_PIX_FMT_YUV420P) {
+                    planes.insert(planes.end(), u.begin(), u.end());
+                    planes.insert(planes.end(), v.begin(), v.end());
+                } else
+                    for (std::size_t i = 0; i < u.size(); ++i) planes.insert(planes.end(), {u[i], v[i]});
+            }
+            // swscale's NV12 chroma interpolation differs from its I420 path; compare to I420.
+            const auto reference = layout == AV_PIX_FMT_NV12 ? AV_PIX_FMT_YUV420P : layout;
+            std::vector<std::uint8_t> bgra(n * 4);
+            auto* sws = sws_getContext(w, h, reference, w, h, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr,
+                                       nullptr, nullptr);
+            REQUIRE(sws);
+            const auto* coefficients = sws_getCoefficients(matrix & 1 ? SWS_CS_ITU709 : SWS_CS_ITU601);
+            REQUIRE(sws_setColorspaceDetails(sws, coefficients, matrix >> 1, coefficients, 1, 0,
+                                             1 << 16, 1 << 16) >= 0);
+            const std::uint8_t* src[4] = {planes.data(), nullptr, nullptr, nullptr};
+            int stride[4] = {layout == AV_PIX_FMT_YUYV422 ? w * 2 : w, 0, 0, 0};
+            if (layout == AV_PIX_FMT_YUV420P) {
+                src[1] = planes.data() + n;
+                src[2] = src[1] + n / 4;
+                stride[1] = stride[2] = w / 2;
+            } else if (layout == AV_PIX_FMT_NV12) {
+                src[0] = luma.data(); src[1] = u.data(); src[2] = v.data();
+                stride[1] = stride[2] = w / 2;
+            }
+            std::uint8_t* dst[4] = {bgra.data(), nullptr, nullptr, nullptr};
+            int dst_stride[4] = {w * 4, 0, 0, 0};
+            REQUIRE(sws_scale(sws, src, stride, 0, h, dst, dst_stride) == h);
+            sws_freeContext(sws);
+            const auto cpu_plan = lcomp::plan_canvas(p, p.canvases[0].id, [&](const auto&) {
+                return lcomp::CapturedPicture{w, h, bgra.data(), bgra.size(), nullptr};
+            });
+            const auto gpu_plan = lcomp::plan_canvas(p, p.canvases[0].id, [&](const auto&) {
+                lcomp::CapturedPicture picture{w, h, planes.data(), planes.size(), nullptr};
+                picture.yuv = layout == AV_PIX_FMT_YUYV422 ? 1 : layout == AV_PIX_FMT_YUV420P ? 2 : 3;
+                picture.yuv_matrix = static_cast<std::uint8_t>(matrix);
+                return picture;
+            });
+            REQUIRE(lcomp::MetalCompositor::supports(gpu_plan));
+            const auto result = gpu->render(gpu_plan, 0, error);
+            REQUIRE_MSG(result, "{}", error);
+            // Bilinear vs nearest chroma upsampling agree to rounding within flat chroma blocks.
+            const auto cpu = lcomp::execute_cpu(cpu_plan);
+            REQUIRE(cpu.pixels.size() == result->pixels.size());
+            int maximum = 0;
+            for (std::size_t i = 0; i < cpu.pixels.size(); ++i)
+                maximum = std::max(maximum, std::abs(int(cpu.pixels[i]) - int(result->pixels[i])));
+            CHECK_MSG(maximum <= 24, "layout {} matrix {}: max channel error {}", int(layout), matrix, maximum);
+        }
+    // A filtered, letterboxed YUV source converts before the filter.
+    std::vector<std::uint8_t> planes(n * 3 / 2, 128);
+    for (std::size_t i = 0; i < n; ++i) planes[i] = static_cast<std::uint8_t>(16 + i * 219 / n);
+    ldoc::Effect scale;
+    scale.id = ldoc::Id::generate();
+    scale.type = "filter.scale";
+    scale.params["width"] = std::int64_t{8};
+    scale.params["height"] = std::int64_t{8};
+    scale.params["sampling"] = std::string("bilinear");
+    p.sources[0].effects = {scale};
+    const auto plan = lcomp::plan_canvas(p, p.canvases[0].id, [&](const auto&) {
+        lcomp::CapturedPicture picture{w, h, planes.data(), planes.size(), nullptr};
+        picture.yuv = 3;
+        picture.yuv_matrix = 1;
+        return picture;
+    });
+    const auto result = gpu->render(plan, 0, error);
+    REQUIRE_MSG(result, "{}", error);
+    // Neutral chroma: grey levels rise left to right.
+    CHECK(result->pixels[0] == result->pixels[1] || std::abs(int(result->pixels[0]) - int(result->pixels[1])) <= 2);
+    CHECK(result->pixels[(w - 1) * 4] > result->pixels[0]);
 }
 
 LTEST_CASE(metal_composes_1080p_with_reusable_textures) {

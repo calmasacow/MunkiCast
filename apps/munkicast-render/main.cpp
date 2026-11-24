@@ -316,9 +316,13 @@ class Renderer {
                 fail_gpu(error);
                 gpu.reset();
             } else if (!metal_cpu_notice_) {
-                lc::info("Metal composite: scenes with device or YUV images use the CPU executor");
+                lc::info("Metal composite: scenes with device images use the CPU executor");
                 metal_cpu_notice_ = true;
             }
+            // GPU plans may hold raw YUV frames; the CPU executor needs BGRA host pixels.
+            plan = lcomp::plan_canvas(project, canvas, [this](const ldoc::Source& source) {
+                return source_frame(source, false);
+            });
         }
 #endif
         auto picture = lcomp::execute_cpu(plan);
@@ -620,9 +624,7 @@ class Renderer {
     // GPU compositing converts camera YUV itself; the CPU path still needs BGRA.
     munkicast::capture::VideoOptions capture_options(const ldoc::Source& source) const {
         auto options = video_options(source);
-#ifndef __APPLE__
         options.raw_yuv = !cpu_ && !gpu_failed_;
-#endif
         return options;
     }
     static bool deactivate_video_when_hidden(const ldoc::Source& source) {
