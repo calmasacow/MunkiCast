@@ -79,14 +79,18 @@ MUNKICAST_TEST_VIDEOTOOLBOX=1 MUNKICAST_RENDER_BACKEND=gpu QT_QPA_PLATFORM=offsc
 Validated on Apple M2 Max: CPU/Metal comparisons cover all seven supported blend modes,
 quarter-turns, flips, BGRA input, crop, transparent precomps and preview scaling. Metal API
 validation reports no errors. A three-layer 1080p test with a full-size source upload and
-preview/full output readback measured 1.32 ms median and 1.78 ms p95 (previously 4.4 ms); with
-720p native NV12 output instead, 1.25 ms median (previously 3.2 ms). This is a compositor check,
+preview/full output readback measured 1.02 ms median (previously 4.4 ms); with 720p native NV12
+output instead, 0.82 ms median (previously 3.2 ms). Apple GPUs emulate 64-bit integer division, and
+compiling it into a kernel slows the whole kernel about 14x, so composite source mapping uses a
+32-bit specialisation, exact whenever rect extent times source extent fits in 32 bits, and a 64-bit
+specialisation for larger zooms. This is a compositor check,
 not a whole-show performance guarantee. Every stock filter matches the CPU at source, node and
 scene ownership, along with all sampling modes, key adjustments, delay history and scroll.
 
 A 10-minute Elgato 4K X soak (1080p60 capture, colour correction, letterbox, HEVC VideoToolbox
 recording) delivered 35,997 frames at 59.99 fps with 4 late frames. Average render was 4.04 ms
-and renderer CPU about 21% of one core, against 5.72 ms and 35% with BGRA capture. Run it with:
+and renderer CPU about 21% of one core, against 5.72 ms and 35% with BGRA capture. With the
+32-bit composite mapping, average render fell to 2.14 ms over 34,560 frames. Run it with:
 
 ```sh
 MUNKICAST_TEST_VIDEO_DEVICE='Elgato 4K X' MUNKICAST_TEST_CAPTURE_SOAK=600 \

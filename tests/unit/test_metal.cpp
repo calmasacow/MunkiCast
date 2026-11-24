@@ -424,6 +424,25 @@ LTEST_CASE(metal_converts_camera_yuv_like_swscale) {
     CHECK(result->pixels[(w - 1) * 4] > result->pixels[0]);
 }
 
+LTEST_CASE(metal_maps_oversized_rects_like_the_cpu) {
+    if (!std::getenv("MUNKICAST_TEST_METAL")) return;
+    std::string error;
+    auto gpu = lcomp::MetalCompositor::create(error);
+    REQUIRE_MSG(gpu, "{}", error);
+    // A source zoomed far past the canvas: dest * src exceeds 32 bits, so the 64-bit path runs.
+    for (const int scale : {1, 3000, 900000}) {
+        auto p = plan(40, 30);
+        auto op = image();
+        op.rect = {-17 * scale + 5, -11 * scale + 3, 17 * scale + 5, 11 * scale + 3};
+        op.quarter = scale == 3000 ? 1 : 0;
+        op.flip_x = scale == 900000;
+        p.ops.push_back(std::move(op));
+        const auto out = gpu->render(p, 0, error);
+        REQUIRE_MSG(out, "{}", error);
+        compare(*out, lcomp::execute_cpu(p));
+    }
+}
+
 LTEST_CASE(metal_composes_1080p_with_reusable_textures) {
     if (!std::getenv("MUNKICAST_TEST_METAL")) return;
     std::string error;

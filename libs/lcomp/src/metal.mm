@@ -37,8 +37,14 @@ float3 blend_rgb(float3 b, float3 s, int mode) {
     if (mode == 2) return min(b, s);
     return s;
 }
+// Apple GPUs emulate 64-bit division, and merely compiling it in slows the whole kernel ~14x.
+// 0 <= i < dest, so i * src < dest * src; when that fits in 32 bits the unsigned form is exact.
+// A separate pipeline specialisation keeps the 64-bit path for rects zoomed past that range.
+constant bool wide_axis [[function_constant(0)]];
 int axis(int i, int dest, int src, bool flip) {
-    return int(long(flip ? dest - 1 - i : i) * src / dest);
+    const uint k = uint(flip ? dest - 1 - i : i);
+    if (wide_axis) return int(long(k) * src / dest);
+    return int(k * uint(src) / uint(dest));
 }
 kernel void clear_canvas(texture2d<float, access::write> target [[texture(0)]],
                          constant uint& opaque [[buffer(0)]], uint2 pos [[thread_position_in_grid]]) {
@@ -349,7 +355,7 @@ struct Upload {
 struct MetalCompositor::State {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> clear, composite, output, nv12, filter, yuv;
+    id<MTLComputePipelineState> clear, composite, composite_wide, output, nv12, filter, yuv;
     CVMetalTextureCacheRef cache = nullptr;
     CVPixelBufferPoolRef pool = nullptr;
     int pool_width = 0, pool_height = 0;
@@ -756,7 +762,14 @@ struct MetalCompositor::State {
             // A solid still binds a valid read texture; it is never sampled by the shader.
             [encoder setTexture:input ? input : target atIndex:1];
             [encoder setBytes:&p length:sizeof(p) atIndex:0];
-            dispatch(encoder, composite, x1 - x0, y1 - y0);
+            // The 32-bit axis mapping is exact while rect extent * source extent fits in 32 bits.
+            const auto fits = [](std::int64_t dest, std::int64_t src) {
+                return dest * src < (std::int64_t{1} << 32);
+            };
+            const std::int64_t sw = input ? static_cast<std::int64_t>(input.width) : 1;
+            const std::int64_t sh = input ? static_cast<std::int64_t>(input.height) : 1;
+            const bool narrow = fits(dw, sw) && fits(dh, sh) && fits(dw, sh) && fits(dh, sw);
+            dispatch(encoder, narrow ? composite : composite_wide, x1 - x0, y1 - y0);
         }
         id<MTLTexture> result = target;
         for (const auto& effect : plan.filters) {
@@ -809,8 +822,16 @@ std::unique_ptr<MetalCompositor> MetalCompositor::create(std::string& error) {
         auto library = [s.device newLibraryWithSource:[NSString stringWithUTF8String:shader]
                                              options:options error:&why];
         if (!library || !s.queue) { error = message(why); return {}; }
+        for (const bool wide : {false, true}) {
+            auto constants = [MTLFunctionConstantValues new];
+            [constants setConstantValue:&wide type:MTLDataTypeBool atIndex:0];
+            auto function = [library newFunctionWithName:@"composite" constantValues:constants error:&why];
+            auto& pipeline = wide ? s.composite_wide : s.composite;
+            pipeline = function ? [s.device newComputePipelineStateWithFunction:function error:&why] : nil;
+            if (!pipeline) { error = message(why); return {}; }
+        }
         for (const auto& [name, pipeline] : {
-                 std::pair{"clear_canvas", &s.clear}, std::pair{"composite", &s.composite},
+                 std::pair{"clear_canvas", &s.clear},
                  std::pair{"output_rgba", &s.output}, std::pair{"output_nv12", &s.nv12},
                  std::pair{"filter", &s.filter}, std::pair{"yuv_rgba", &s.yuv}}) {
             auto function = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
