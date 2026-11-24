@@ -315,9 +315,9 @@ class Renderer {
                 if (result) return std::move(*result);
                 fail_gpu(error);
                 gpu.reset();
-            } else if (!metal_filter_notice_) {
-                lc::info("Metal composite: scenes with filters use the CPU executor");
-                metal_filter_notice_ = true;
+            } else if (!metal_cpu_notice_) {
+                lc::info("Metal composite: scenes with device or YUV images use the CPU executor");
+                metal_cpu_notice_ = true;
             }
         }
 #endif
@@ -736,6 +736,11 @@ class Renderer {
         if (!image) return {};
         lcomp::CapturedPicture picture{image->width, image->height, image->pixels.data(),
                                        image->pixels.size(), nullptr};
+#ifdef __APPLE__
+        // Pool slots are rewritten only once unreferenced, so a held frame is immutable;
+        // Metal reuses its upload across nodes and renders faster than the device delivers.
+        picture.owner = image;
+#endif
         if (image->layout != munkicast::capture::VideoLayout::Bgra) {
             // A frame from before a GPU failure cannot be drawn by the CPU; the session reopens.
             if (!gpu) return {};
@@ -788,7 +793,7 @@ class Renderer {
 #endif
 #ifdef __APPLE__
     std::map<ldoc::Id, std::unique_ptr<lcomp::MetalCompositor>> gpus_;
-    bool metal_filter_notice_ = false;
+    bool metal_cpu_notice_ = false;
     std::map<ldoc::Id, std::string> screen_errors_;
 #endif
     bool reopen_video_ = false;

@@ -44,21 +44,28 @@ Packed RGBA/BGRA sources, scaling, cropping, quarter-turns, flips, opacity, supp
 groups and precomps compose in premultiplied scene-linear RGBA16F. A GPU pass produces sRGB
 preview and recording pixels. Runtime shaders are compiled by the system Metal compiler.
 
-Scenes with video filters use the existing CPU executor, with a notice in the renderer log;
-their filter semantics are preserved. Unsupported devices or Metal failures fall back to CPU.
+Every stock video filter runs on Metal: colour correction, crop, scale (all five sampling
+modes), colour/chroma/luma key, sharpen, mask, LUT, scroll, HDR/SDR tone mapping and render/video
+delay, whether owned by a source, node or scene. The kernel is a port of the Vulkan filter shader
+and matches the CPU executor. Only device images and camera YUV still use the CPU executor, with
+a notice in the renderer log. Unsupported devices or Metal failures fall back to CPU.
 `MUNKICAST_RENDER_BACKEND=cpu` forces CPU; `gpu` requires a working GPU rather than falling back
 after a device/command failure. Offscreen checks default to CPU unless GPU is explicitly required.
 Working textures are reused per canvas and bounded to 512 MiB per frame.
 
-Source upload and preview readback still copy host pixels. For even-size hardware outputs,
+Host sources are copied into linear buffer-backed textures (a memcpy, not a detiling
+`replaceRegion`). Immutable stills, worker frames and held capture frames stay uploaded while
+plans still name them, at most 16 sources and 256 MiB. Preview and full outputs are written to
+linear textures and read back with a memcpy. One command buffer carries the whole frame in a
+single serial compute encoder. For even-size hardware outputs,
 Metal converts its linear canvas directly into limited-range Rec.709 NV12 planes in
 an IOSurface-backed CoreVideo pixel buffer. VideoToolbox encodes that same buffer without a
 full-size host readback or CPU RGB conversion. Buffer leases survive asynchronous encoding;
 the CoreVideo pool has an eight-surface allocation limit. Bilinear output resizing also runs
 on Metal, filtering in encoded RGB and widening the triangle kernel on downscales to suppress
-aliasing. Bicubic and Lanczos resizing retain their existing CPU filters. If the pool is busy,
-an allocation fails, or the scene needs CPU filters, recording uses host frames with the same
-hardware encoder. Native capture-texture import and Metal filter kernels remain future work.
+aliasing. Bicubic and Lanczos output resizing retain their existing CPU filters. If the pool
+is busy, an allocation fails, or the scene needs the CPU executor, recording uses host frames with
+the same hardware encoder. Native capture-texture import remains future work.
 
 ```sh
 MUNKICAST_TEST_METAL=1 MUNKICAST_TEST_VIDEOTOOLBOX=1 \
@@ -70,8 +77,10 @@ MUNKICAST_TEST_VIDEOTOOLBOX=1 MUNKICAST_RENDER_BACKEND=gpu QT_QPA_PLATFORM=offsc
 Validated on Apple M2 Max: CPU/Metal comparisons cover all seven supported blend modes,
 quarter-turns, flips, BGRA input, crop, transparent precomps and preview scaling. Metal API
 validation reports no errors. A three-layer 1080p test with a full-size source upload and
-preview/full output readback measured 4.51 ms median and 5.15 ms p95 with validation enabled;
-this is a compositor check, not a whole-show performance guarantee. The renderer also records
+preview/full output readback measured 1.32 ms median and 1.78 ms p95 (previously 4.4 ms); with
+720p native NV12 output instead, 1.25 ms median (previously 3.2 ms). This is a compositor check,
+not a whole-show performance guarantee. Every stock filter matches the CPU at source, node and
+scene ownership, along with all sampling modes, key adjustments, delay history and scroll. The renderer also records
 decodable 1080p59.94 H.264/HEVC with native Metal-to-VideoToolbox surfaces in both bitrate
 modes, including bilinear 1080p-to-720p output resizing. Native-surface checks decode all 64
 changing frames per codec at native, half and double resolution, verify NV12 colour and chroma

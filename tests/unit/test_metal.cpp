@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ltest.hpp"
+#include <lcomp/filters.hpp>
 #include <lcomp/metal.hpp>
 #include <lencode/encoder.hpp>
 #include <CoreVideo/CoreVideo.h>
@@ -92,7 +93,7 @@ LTEST_CASE(metal_matches_cpu_for_blends_crops_rotations_bgra_and_isolated_scenes
     }
 }
 
-LTEST_CASE(metal_keeps_empty_canvas_black_and_rejects_invalid_inputs_and_cpu_filters) {
+LTEST_CASE(metal_keeps_empty_canvas_black_and_rejects_invalid_inputs_and_camera_yuv) {
     if (!std::getenv("MUNKICAST_TEST_METAL")) return;
     std::string error;
     auto gpu = lcomp::MetalCompositor::create(error);
@@ -109,7 +110,8 @@ LTEST_CASE(metal_keeps_empty_canvas_black_and_rejects_invalid_inputs_and_cpu_fil
     p = plan(); p.width = 0;
     CHECK(!gpu->render(p, 0, error));
     p = plan();
-    p.filters.push_back({});
+    p.ops.push_back(image());
+    p.ops[0].yuv = 3;
     CHECK(!lcomp::MetalCompositor::supports(p));
     CHECK(!gpu->render(p, 0, error));
     p = plan();
@@ -122,6 +124,206 @@ LTEST_CASE(metal_keeps_empty_canvas_black_and_rejects_invalid_inputs_and_cpu_fil
     out = gpu->render(p, 17, error);
     REQUIRE_MSG(out, "{}", error);
     compare(*out, lcomp::preview_size(lcomp::execute_cpu(p), 17));
+}
+
+namespace {
+ldoc::Project show(int width = 16, int height = 16) {
+    auto p = ldoc::make_default_project("Metal filter check");
+    p.canvases[0].width = width;
+    p.canvases[0].height = height;
+    ldoc::Source source;
+    source.id = ldoc::Id::generate();
+    source.type = "source.screen";
+    auto node = ldoc::make_node(ldoc::NodeKind::Source, "screen");
+    std::get<ldoc::SourceData>(node.data).source = source.id;
+    node.layout.fit = ldoc::FitMode::Stretch;
+    node.layout.size = {static_cast<double>(width), static_cast<double>(height)};
+    ldoc::Scene scene;
+    scene.id = ldoc::Id::generate();
+    scene.canvas = p.canvases[0].id;
+    scene.roots = {node};
+    p.sources = {source};
+    p.scenes = {scene};
+    p.decks[0].program_scene = scene.id;
+    return p;
+}
+std::vector<std::uint8_t> gradient() {
+    std::vector<std::uint8_t> pixels(16 * 16 * 4);
+    for (std::size_t i = 0; i < pixels.size(); i += 4) {
+        pixels[i] = static_cast<std::uint8_t>(i % 251);
+        pixels[i + 1] = 100;
+        pixels[i + 2] = 180;
+        pixels[i + 3] = 255;
+    }
+    return pixels;
+}
+} // namespace
+
+LTEST_CASE(metal_runs_every_stock_video_filter_like_the_cpu) {
+    if (!std::getenv("MUNKICAST_TEST_METAL")) return;
+    std::string error;
+    auto gpu = lcomp::MetalCompositor::create(error);
+    REQUIRE_MSG(gpu, "{}", error);
+    const auto pixels = gradient();
+    const lcomp::FrameSource frames = [&](const auto&) {
+        return lcomp::CapturedPicture{16, 16, pixels.data(), pixels.size()};
+    };
+    for (const auto& info : lcomp::filter_catalog()) {
+        if (info.audio) continue;
+        auto p = show();
+        ldoc::Effect effect;
+        effect.id = ldoc::Id::generate();
+        effect.type = info.type;
+        for (const auto& f : info.fields) effect.params[f.key] = f.value;
+        if (info.type == "filter.mask")
+            effect.params["path"] = std::string(MUNKICAST_IMAGE_FIXTURES) + "/two.png";
+        if (info.type == "filter.lut")
+            effect.params["path"] = std::string(MUNKICAST_IMAGE_FIXTURES) + "/identity.cube";
+        if (info.type == "filter.scale") {
+            effect.params["width"] = std::int64_t{8};
+            effect.params["height"] = std::int64_t{12};
+        }
+        if (info.type == "filter.crop") {
+            effect.params["left"] = std::int64_t{2};
+            effect.params["top"] = std::int64_t{-2};
+        }
+        if (info.type == "filter.color-correction") effect.params["brightness"] = 0.125;
+        for (int owner = 0; owner < 3; ++owner) {
+            p.sources[0].effects.clear();
+            p.scenes[0].effects.clear();
+            p.scenes[0].roots[0].effects.clear();
+            if (owner == 0) p.sources[0].effects = {effect};
+            else if (owner == 1) p.scenes[0].effects = {effect};
+            else p.scenes[0].roots[0].effects = {effect};
+            const auto plan = lcomp::plan_canvas(p, p.canvases[0].id, frames);
+            REQUIRE(plan.gaps.empty());
+            REQUIRE(lcomp::MetalCompositor::supports(plan));
+            const auto image = gpu->render(plan, 0, error);
+            REQUIRE_MSG(image, "{}: {}", info.type, error);
+            compare(*image, lcomp::execute_cpu(plan));
+        }
+    }
+}
+
+LTEST_CASE(metal_sampling_modes_and_key_adjustments_match_cpu) {
+    if (!std::getenv("MUNKICAST_TEST_METAL")) return;
+    std::string error;
+    auto gpu = lcomp::MetalCompositor::create(error);
+    REQUIRE_MSG(gpu, "{}", error);
+    const auto pixels = gradient();
+    const lcomp::FrameSource frames = [&](const auto&) {
+        return lcomp::CapturedPicture{16, 16, pixels.data(), pixels.size()};
+    };
+    for (const auto* sampling : {"point", "bilinear", "bicubic", "lanczos", "area"})
+        for (const auto size : {8, 23}) {
+            auto p = show(size, size);
+            ldoc::Effect effect;
+            effect.id = ldoc::Id::generate();
+            effect.type = "filter.scale";
+            effect.params["width"] = std::int64_t{size};
+            effect.params["height"] = std::int64_t{size};
+            effect.params["sampling"] = std::string(sampling);
+            p.sources[0].effects = {effect};
+            const auto plan = lcomp::plan_canvas(p, p.canvases[0].id, frames);
+            const auto image = gpu->render(plan, 0, error);
+            REQUIRE_MSG(image, "{}", error);
+            compare(*image, lcomp::execute_cpu(plan));
+        }
+    for (const auto* type : {"filter.color-key", "filter.chroma-key"}) {
+        auto p = show();
+        ldoc::Effect effect;
+        effect.id = ldoc::Id::generate();
+        effect.type = type;
+        effect.params["opacity"] = 0.8;
+        effect.params["contrast"] = -0.2;
+        effect.params["brightness"] = 0.1;
+        effect.params["gamma"] = 0.3;
+        p.sources[0].effects = {effect};
+        const auto plan = lcomp::plan_canvas(p, p.canvases[0].id, frames);
+        const auto image = gpu->render(plan, 0, error);
+        REQUIRE_MSG(image, "{}", error);
+        compare(*image, lcomp::execute_cpu(plan));
+    }
+}
+
+LTEST_CASE(metal_video_delay_uses_prior_frames_and_scroll_advances) {
+    if (!std::getenv("MUNKICAST_TEST_METAL")) return;
+    std::string error;
+    auto gpu = lcomp::MetalCompositor::create(error);
+    REQUIRE_MSG(gpu, "{}", error);
+    auto p = show(4, 4);
+    std::vector<std::uint8_t> pixels(4 * 4 * 4, 0);
+    for (std::size_t i = 0; i < pixels.size(); i += 4) { pixels[i + 2] = 255; pixels[i + 3] = 255; }
+    const lcomp::FrameSource frames = [&](const auto&) {
+        return lcomp::CapturedPicture{4, 4, pixels.data(), pixels.size()};
+    };
+    ldoc::Effect delay;
+    delay.id = ldoc::Id::generate();
+    delay.type = "filter.render-delay";
+    delay.params["delay_ms"] = std::int64_t{100};
+    p.sources[0].effects = {delay};
+    auto first = lcomp::plan_canvas(p, p.canvases[0].id, frames);
+    first.time_ns = 1000000000;
+    const auto initial = gpu->render(first, 0, error);
+    REQUIRE_MSG(initial, "{}", error);
+    compare(*initial, lcomp::execute_cpu(first));
+    CHECK(!initial->gaps.empty());
+    for (std::size_t i = 0; i < pixels.size(); i += 4) { pixels[i] = 255; pixels[i + 2] = 0; }
+    auto next = lcomp::plan_canvas(p, p.canvases[0].id, frames);
+    next.time_ns = 1100000000;
+    const auto second = gpu->render(next, 0, error);
+    REQUIRE_MSG(second, "{}", error);
+    compare(*second, lcomp::execute_cpu(next));
+    CHECK(second->gaps.empty());
+    CHECK(second->pixels[0] > 240 && second->pixels[2] < 10);
+    ldoc::Effect scroll;
+    scroll.id = ldoc::Id::generate();
+    scroll.type = "filter.scroll";
+    scroll.params["speed_x"] = 1.0;
+    scroll.params["loop"] = false;
+    p.sources[0].effects = {scroll};
+    first = lcomp::plan_canvas(p, p.canvases[0].id, frames);
+    first.time_ns = 2000000000;
+    const auto start = gpu->render(first, 0, error);
+    REQUIRE_MSG(start, "{}", error);
+    compare(*start, lcomp::execute_cpu(first));
+    next = lcomp::plan_canvas(p, p.canvases[0].id, frames);
+    next.time_ns = 3000000000;
+    const auto moved = gpu->render(next, 0, error);
+    REQUIRE_MSG(moved, "{}", error);
+    compare(*moved, lcomp::execute_cpu(next));
+    CHECK_EQ(moved->pixels[2], 0);
+    CHECK(moved->pixels[6] > 240);
+}
+
+LTEST_CASE(metal_keeps_immutable_uploads_and_follows_new_owners) {
+    if (!std::getenv("MUNKICAST_TEST_METAL")) return;
+    std::string error;
+    auto gpu = lcomp::MetalCompositor::create(error);
+    REQUIRE_MSG(gpu, "{}", error);
+    auto p = plan(17, 11);
+    auto op = image();
+    op.rect = {0, 0, 17, 11};
+    auto owned = std::make_shared<std::vector<std::uint8_t>>(op.image.pixels);
+    op.image.borrowed = owned->data();
+    op.image.owner = owned;
+    p.ops.push_back(op);
+    auto out = gpu->render(p, 0, error);
+    REQUIRE_MSG(out, "{}", error);
+    const auto expected = lcomp::execute_cpu(p);
+    compare(*out, expected);
+    // Same owner: immutable pixels are not re-read, even if the borrowed buffer is scribbled.
+    std::ranges::fill(*owned, 0);
+    out = gpu->render(p, 0, error);
+    REQUIRE_MSG(out, "{}", error);
+    compare(*out, expected);
+    // A new owner is a new picture and uploads.
+    auto replaced = std::make_shared<std::vector<std::uint8_t>>(owned->size(), 255);
+    p.ops[0].image.borrowed = replaced->data();
+    p.ops[0].image.owner = replaced;
+    out = gpu->render(p, 0, error);
+    REQUIRE_MSG(out, "{}", error);
+    compare(*out, lcomp::execute_cpu(p));
 }
 
 LTEST_CASE(metal_composes_1080p_with_reusable_textures) {

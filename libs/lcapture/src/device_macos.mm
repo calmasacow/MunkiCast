@@ -90,7 +90,9 @@ bool valid_size(std::size_t width, std::size_t height) {
                 return;
             const auto* base = static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddress(pixels));
             const auto stride = CVPixelBufferGetBytesPerRow(pixels);
-            if (base && stride >= width * 4) {
+            if (base && stride == width * 4)
+                std::memcpy(frame.pixels.data(), base, width * height * 4);
+            else if (base && stride > width * 4) {
                 for (std::size_t y = 0; y < height; ++y)
                     std::memcpy(frame.pixels.data() + y * width * 4, base + y * stride, width * 4);
             }

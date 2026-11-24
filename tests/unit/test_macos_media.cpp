@@ -369,4 +369,79 @@ LTEST_CASE(native_capture_card_delivers_video_audio_and_renderer_preview_when_re
     CHECK(complete);
 }
 
+// Opt-in soak: MUNKICAST_TEST_VIDEO_DEVICE plus MUNKICAST_TEST_CAPTURE_SOAK=<seconds>.
+// A 1080p60 capture with letterbox and colour correction records HEVC via VideoToolbox.
+LTEST_CASE(native_capture_card_records_filtered_1080p60_without_render_lag_when_requested) {
+    using namespace munkicast::capture;
+    const auto* requested = std::getenv("MUNKICAST_TEST_VIDEO_DEVICE");
+    const auto* soak = std::getenv("MUNKICAST_TEST_CAPTURE_SOAK");
+    if (!requested || !soak) return;
+    const int seconds = std::clamp(std::atoi(soak), 2, 36000);
+    const auto devices = list_video_devices();
+    const auto selected = std::ranges::find_if(devices, [&](const auto& device) {
+        return device.path == requested || device.name == requested;
+    });
+    REQUIRE_MSG(selected != devices.end(), "Capture device {} was not found", requested);
+    std::string error;
+    const auto audio_id = video_audio_device(selected->path, error);
+    REQUIRE_MSG(!audio_id.empty(), "{}", error);
+    auto project = red_project();
+    project.canvases[0].width = 1920; project.canvases[0].height = 1080;
+    project.canvases[0].fps = {60, 1};
+    project.sources[0].type = "source.v4l2";
+    project.sources[0].settings = {{"device", selected->path}, {"audioDevice", audio_id},
+        {"resolution", std::string{"1920x1080"}}, {"frameRate", std::string{"60"}},
+        {"colourRange", std::string{"Default"}}};
+    ldoc::Effect correction;
+    correction.id = ldoc::Id::generate();
+    correction.type = "filter.color-correction";
+    correction.params["saturation"] = 0.2;
+    project.sources[0].effects = {correction};
+    auto& node = project.scenes[0].roots[0];
+    node.layout.size = {1600, 900};
+    node.transform.position = {160, 90};
+    std::get<ldoc::SourceData>(node.data).audio.bus = project.buses[0].id;
+    ldoc::Encode encode;
+    encode.id = ldoc::Id::generate();
+    encode.canvas = project.canvases[0].id;
+    encode.encoder.implementation = "videotoolbox";
+    encode.encoder.codec = "hevc";
+    encode.encoder.rate_control = "cbr";
+    project.encodes = {encode};
+    const auto root = std::filesystem::temp_directory_path() / ("munkicast-soak-" + project.id.to_string());
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    } cleanup{root};
+    REQUIRE(ldoc::create_project(project, root).has_value());
+    Renderer renderer;
+    lcomp::PreviewFrame frame;
+    for (int i = 0; i < 200 && frame.status != lcomp::PictureStatus::Complete; ++i) {
+        frame = renderer.commit(project);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    REQUIRE_MSG(frame.status == lcomp::PictureStatus::Complete, "capture never produced a frame");
+    const auto path = root / "soak.mkv";
+    const auto before = renderer.commit(project);
+    renderer.record(true, encode.id, path);
+    std::this_thread::sleep_for(std::chrono::seconds(seconds));
+    const auto after = renderer.commit(project);
+    renderer.record(false, encode.id, path);
+    const auto frames = after.rendered_frames - before.rendered_frames;
+    const auto lag = after.render_lag_frames - before.render_lag_frames;
+    std::fprintf(stderr, "       soak %ds: %llu frames (%.2f fps), %llu lagged, last render %.2f ms\n",
+                 seconds, static_cast<unsigned long long>(frames), double(frames) / seconds,
+                 static_cast<unsigned long long>(lag), after.render_ns / 1e6);
+    CHECK_MSG(frames >= static_cast<std::uint64_t>(seconds) * 59, "rendered only {} frames", frames);
+    CHECK_MSG(lag * 1000 <= frames, "{} of {} frames lagged", lag, frames);
+    AVFormatContext* file = nullptr;
+    REQUIRE(avformat_open_input(&file, path.c_str(), nullptr, nullptr) >= 0);
+    struct File { AVFormatContext** value; ~File() { avformat_close_input(value); } } file_guard{&file};
+    REQUIRE(avformat_find_stream_info(file, nullptr) >= 0);
+    const int video = av_find_best_stream(file, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    REQUIRE(video >= 0);
+    CHECK_EQ(file->streams[video]->codecpar->codec_id, AV_CODEC_ID_HEVC);
+    CHECK_EQ(file->streams[video]->codecpar->width, 1920);
+}
+
 LTEST_MAIN("macos_media")
