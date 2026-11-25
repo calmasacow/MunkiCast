@@ -12,8 +12,7 @@ class WindowsProjectors {
     std::string control(const std::string& json, const ldoc::Project& project);
     std::optional<std::chrono::nanoseconds> pump(const ldoc::Project& project);
     bool wants(const ldoc::Id& canvas) const;
-    std::vector<munkicast::rhi::PresentationTarget> acquire(const ldoc::Id& canvas);
-    void present(const ldoc::Id& canvas);
+    void publish(const ldoc::Id& canvas, std::shared_ptr<const munkicast::capture::D3d11Frame>);
 
   private:
     struct Impl;

@@ -777,7 +777,8 @@ struct GpuCompositor::Impl {
         create.mipLevels = create.arrayLayers = 1;
         create.samples = VK_SAMPLE_COUNT_1_BIT;
         create.tiling = VK_IMAGE_TILING_OPTIMAL;
-        create.usage = output ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        create.usage = output ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
                               : VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         checked(vkCreateImage(c->device, &create, nullptr, &image->image),
                 "create D3D11 import image");
@@ -815,7 +816,7 @@ struct GpuCompositor::Impl {
     }
 
     std::shared_ptr<const capture::D3d11Frame> native_encoder_frame(int width, int height) {
-        if (native_output_failed || !c->d3d11_encode || width % 2 || height % 2)
+        if (native_output_failed || !c->d3d11_encode)
             return {};
         try {
             std::erase_if(native_slots, [&](const auto& slot) {
@@ -1396,7 +1397,7 @@ struct GpuCompositor::Impl {
     lcomp::Picture render(const lcomp::DrawPlan& plan, std::uint32_t max_edge,
                           lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
                           bool nv12_output, bool host_nv12_output, bool d3d11_output,
-                          bool asynchronous_output) {
+                          bool asynchronous_output, lcomp::Picture* display_output) {
 #ifndef _WIN32
         (void)d3d11_output;
 #endif
@@ -1555,7 +1556,35 @@ struct GpuCompositor::Impl {
                              static_cast<int>(full_output->stride), true);
             }
         }
-        const bool defer = asynchronous_output && native_full;
+        bool native_display = false;
+#ifdef _WIN32
+        if (display_output) {
+            *display_output = out;
+            display_output->windows_frame = native_encoder_frame(plan.width, plan.height);
+            native_display = bool(display_output->windows_frame);
+            if (native_display) {
+                auto& target = native_image(display_output->windows_frame->allocation);
+                native_acquires.push_back({&target, 0, 1});
+                barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, true);
+                if (full_rgba) {
+                    VkImageCopy copy{};
+                    copy.srcSubresource =
+                        copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    copy.extent = {static_cast<unsigned>(plan.width),
+                                   static_cast<unsigned>(plan.height), 1};
+                    vkCmdCopyImage(cmd, full_rgba->image, VK_IMAGE_LAYOUT_GENERAL, target.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+                    barrier(target, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                } else {
+                    dispatch(target, canvas, preview, {}, plan.width, plan.height);
+                    full_rgba = &target;
+                }
+            }
+        }
+#else
+        (void)display_output;
+#endif
+        const bool defer = asynchronous_output && (native_full || (!full_output && native_display));
         if (!defer || max_edge != 1)
             export_picture(out, max_edge, readback);
         // HDMI shares the very same full-resolution sRGB conversion as the encoder. No
@@ -1739,15 +1768,29 @@ std::unique_ptr<GpuCompositor> GpuCompositor::create(VkCtx& device, std::string&
     return result;
 }
 
-std::optional<lcomp::Picture> GpuCompositor::render(const lcomp::DrawPlan& plan,
-                                                    std::uint32_t max_edge, std::string& error,
-                                                    lcomp::Picture* full_output,
-                                                    std::span<const PresentationTarget> displays,
-                                                    bool nv12_output, bool host_nv12_output,
-                                                    bool d3d11_output, bool asynchronous_output) {
+void GpuCompositor::prepare_native_output(int width, int height) {
+#ifdef _WIN32
+    std::vector<std::shared_ptr<const capture::D3d11Frame>> warm;
+    for (int i = 0; i < 8; ++i) {
+        auto frame = impl_->native_encoder_frame(width, height);
+        if (!frame)
+            break;
+        warm.push_back(std::move(frame));
+    }
+#else
+    (void)width;
+    (void)height;
+#endif
+}
+
+std::optional<lcomp::Picture>
+GpuCompositor::render(const lcomp::DrawPlan& plan, std::uint32_t max_edge, std::string& error,
+                      lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
+                      bool nv12_output, bool host_nv12_output, bool d3d11_output,
+                      bool asynchronous_output, lcomp::Picture* display_output) {
     try {
         return impl_->render(plan, max_edge, full_output, displays, nv12_output, host_nv12_output,
-                             d3d11_output, asynchronous_output);
+                             d3d11_output, asynchronous_output, display_output);
     } catch (const std::exception& e) {
         error = e.what();
         return std::nullopt;

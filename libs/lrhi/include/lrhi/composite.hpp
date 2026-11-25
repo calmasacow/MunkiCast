@@ -23,16 +23,20 @@ struct PresentationTarget {
 /// pictures remain RGBA. With asynchronous_output and native D3D11 output, preview may be
 /// one published frame behind; GPU input leases stay retained until completion. Caller must
 /// use one canvas per compositor for deferred previews. Other outputs stay synchronous.
+/// `display_output` requests an independent shared RGBA lease for a display thread/device;
+/// no window-system or presentation call is needed on the producer's output clock.
 /// The device must outlive the compositor.
 class GpuCompositor {
   public:
     static std::unique_ptr<GpuCompositor> create(VkCtx& device, std::string& error);
     ~GpuCompositor();
+    /// Warm shared surfaces before output starts; no allocation during projector activation.
+    void prepare_native_output(int width, int height);
     [[nodiscard]] std::optional<lcomp::Picture>
     render(const lcomp::DrawPlan& plan, std::uint32_t max_edge, std::string& error,
            lcomp::Picture* full_output = nullptr, std::span<const PresentationTarget> displays = {},
            bool nv12_output = false, bool host_nv12_output = false, bool d3d11_output = false,
-           bool asynchronous_output = false);
+           bool asynchronous_output = false, lcomp::Picture* display_output = nullptr);
 
   private:
     GpuCompositor();

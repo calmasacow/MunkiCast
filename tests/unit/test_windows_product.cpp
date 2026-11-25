@@ -591,7 +591,7 @@ static void elgato_product_capture() {
             source.settings["device"] = device.path;
     REQUIRE(source.settings.contains("device"));
     source.settings["resolution"] = std::string("1920x1080");
-    source.settings["frameRate"] = std::string("60");
+    source.settings["frameRate"] = std::string("Auto");
     source.settings["audioDevice"] = std::string("default");
     project.sources.push_back(source);
     auto node = ldoc::make_node(ldoc::NodeKind::Source, "Elgato HDMI");
@@ -961,7 +961,9 @@ LTEST_CASE(renderer_replay_and_recording_survive_forced_process_termination) {
 
 void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
     auto project = ldoc::make_default_project("Native projector");
-    project.canvases.front().width = project.canvases.front().height = 64;
+    project.canvases.front().width = 1920;
+    project.canvases.front().height = 1080;
+    project.canvases.front().fps = {60, 1};
     ldoc::Source source;
     source.id = ldoc::Id::generate();
     source.type = "source.color";
@@ -970,6 +972,8 @@ void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
     project.sources.push_back(source);
     auto node = ldoc::make_node(ldoc::NodeKind::Source, "Red");
     std::get<ldoc::SourceData>(node.data).source = source.id;
+    node.layout.fit = ldoc::FitMode::Stretch;
+    node.layout.size = {1, 1};
     project.scenes.front().roots.push_back(node);
     QTemporaryDir temporary;
     REQUIRE(temporary.isValid());
@@ -978,6 +982,62 @@ void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
     encode.canvas = project.canvases.front().id;
     encode.encoder.implementation = "mediafoundation";
     project.encodes.push_back(encode);
+    ldoc::AudioEncode audio;
+    audio.id = ldoc::Id::generate();
+    audio.bus = project.buses.front().id;
+    project.audio_encodes.push_back(audio);
+    ldoc::Output file_output;
+    file_output.id = ldoc::Id::generate();
+    file_output.encode = encode.id;
+    file_output.audio_encode = audio.id;
+    file_output.destination.kind = ldoc::DestinationKind::File;
+    project.outputs.push_back(file_output);
+    auto stream_output = file_output;
+    stream_output.id = ldoc::Id::generate();
+    stream_output.enabled = true;
+    stream_output.destination.kind = ldoc::DestinationKind::Rtmp;
+    project.outputs.push_back(stream_output);
+    QTcpServer reservation;
+    REQUIRE(reservation.listen(QHostAddress::LocalHost, 0));
+    const auto url =
+        "rtmp://127.0.0.1:" + std::to_string(reservation.serverPort()) + "/live/projector";
+    reservation.close();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    auto receiver = std::async(std::launch::async, [&] {
+        auto* input = avformat_alloc_context();
+        if (!input)
+            return -1;
+        input->interrupt_callback = {
+            [](void* value) {
+                return std::chrono::steady_clock::now() >=
+                               *static_cast<const std::chrono::steady_clock::time_point*>(value)
+                           ? 1
+                           : 0;
+            },
+            const_cast<void*>(static_cast<const void*>(&deadline))};
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "listen", "1", 0);
+        av_dict_set(&options, "listen_timeout", "5", 0);
+        const auto opened = avformat_open_input(&input, url.c_str(), nullptr, &options);
+        av_dict_free(&options);
+        if (opened < 0) {
+            avformat_close_input(&input);
+            return -2;
+        }
+        auto* packet = av_packet_alloc();
+        int frames = 0;
+        if (packet)
+            while (av_read_frame(input, packet) >= 0) {
+                frames +=
+                    input->streams[packet->stream_index]->codecpar->codec_id == AV_CODEC_ID_H264
+                        ? 1
+                        : 0;
+                av_packet_unref(packet);
+            }
+        av_packet_free(&packet);
+        avformat_close_input(&input);
+        return frames;
+    });
     auto ends = lipc::Channel::pair();
     REQUIRE(ends);
     auto child = lcomp::spawn_renderer(renderer, std::move(ends->second).take_socket());
@@ -987,6 +1047,10 @@ void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
     REQUIRE(link.take_hello(5000));
     REQUIRE(link.send_project(project));
     until(link, lcomp::PreviewEvent::Kind::Ack);
+    lcomp::RecordRequest streaming{true, encode.id, url, stream_output.id};
+    REQUIRE(link.send_record(streaming));
+    const auto stream_started = until(link, lcomp::PreviewEvent::Kind::Record).record;
+    REQUIRE_MSG(stream_started.running && stream_started.streaming, "{}", stream_started.error);
     lcomp::RecordRequest recording{true, encode.id,
                                    (temporary.path() + "/Projector.mp4").toUtf8().toStdString()};
     REQUIRE(link.send_record(recording));
@@ -1038,6 +1102,11 @@ void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
         },
         reinterpret_cast<LPARAM>(&search));
     REQUIRE(search.window);
+    for (int resize = 0; resize < 12; ++resize) {
+        REQUIRE(SetWindowPos(search.window, nullptr, 100, 100, resize % 2 ? 640 : 800,
+                             resize % 2 ? 480 : 600, SWP_NOZORDER | SWP_NOACTIVATE));
+        ::Sleep(60);
+    }
     REQUIRE(SetWindowPos(search.window, HWND_TOPMOST, 100, 100, 640, 480,
                          SWP_NOACTIVATE | SWP_SHOWWINDOW));
     REQUIRE(IsWindowVisible(search.window));
@@ -1069,12 +1138,42 @@ void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
             .object();
     CHECK(state["windows"].toArray().isEmpty());
     recording.start = false;
+    recording.encode = ldoc::Id::nil();
     REQUIRE(link.send_record(recording));
     auto stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
     while (!stopped.control_reply)
         stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
     CHECK_MSG(!stopped.running && stopped.error.empty(), "{}", stopped.error);
-    CHECK(stopped.frames >= 3);
+    CHECK(stopped.frames >= 60);
+    std::printf(
+        "1080p60 projector create/12 resizes/close: frames=%llu missed=%llu encode_lag=%llu\n",
+        static_cast<unsigned long long>(stopped.frames),
+        static_cast<unsigned long long>(stopped.missed),
+        static_cast<unsigned long long>(stopped.encode_lag));
+    CHECK(stopped.missed == 0);
+    CHECK(stopped.encode_lag == 0);
+    const auto received = receiver.get();
+    std::printf("Projector stress RTMP video packets=%d encoded_frames=%llu\n", received,
+                static_cast<unsigned long long>(stopped.frames));
+    CHECK_MSG(received >= static_cast<int>(stopped.frames) - 2,
+              "RTMP received {} video packets for {} encoded frames", received, stopped.frames);
+    AVFormatContext* recorded = nullptr;
+    REQUIRE(avformat_open_input(&recorded, recording.path.c_str(), nullptr, nullptr) >= 0);
+    REQUIRE(avformat_find_stream_info(recorded, nullptr) >= 0);
+    auto* recorded_packet = av_packet_alloc();
+    REQUIRE(recorded_packet);
+    int recorded_frames = 0;
+    while (av_read_frame(recorded, recorded_packet) >= 0) {
+        recorded_frames +=
+            recorded->streams[recorded_packet->stream_index]->codecpar->codec_id == AV_CODEC_ID_H264
+                ? 1
+                : 0;
+        av_packet_unref(recorded_packet);
+    }
+    av_packet_free(&recorded_packet);
+    avformat_close_input(&recorded);
+    std::printf("Projector stress recorded video packets=%d\n", recorded_frames);
+    CHECK(recorded_frames >= static_cast<int>(stopped.frames) - 2);
     link.quit();
     REQUIRE(child->wait(5000));
 }

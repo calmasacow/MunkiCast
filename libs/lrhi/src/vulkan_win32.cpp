@@ -198,7 +198,8 @@ VkCtxPtr vk_init(const std::string& selector, std::string& error) {
                 extensions.push_back(VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME);
                 ctx->d3d11_encode =
                     importable(ctx->phys, VK_FORMAT_R8G8B8A8_UNORM,
-                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
         }
         device.enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());

@@ -445,6 +445,24 @@ int main(int argc, char** argv) {
             projectorRows.toList().first().toMap().value("children").toList().isEmpty())
             return fail("Projector choices disabled");
         std::fprintf(stderr, "Stinger/streaming/replay/projector UI availability: PASS\n");
+        if (native_check) {
+            if (!preview.openProjector(QString{}, false, false, QString{}))
+                return fail("Native projector request failed");
+            bool ready = false;
+            for (int attempt = 0; attempt < 250 && !ready; ++attempt) {
+                settle();
+                for (const auto& row : preview.projectors())
+                    ready |= row.toMap().value("ready").toBool();
+            }
+            if (!ready)
+                return fail("Asynchronous projector UI did not reach ready state");
+            preview.closeProjectors();
+            for (int attempt = 0; attempt < 250 && !preview.projectors().empty(); ++attempt)
+                settle();
+            if (!preview.projectors().empty())
+                return fail("Asynchronous projector UI did not close");
+            std::fprintf(stderr, "Native projector asynchronous UI open/ready/close: PASS\n");
+        }
         settle();
         for (qsizetype index = 0; const auto& kind : document.sourceTypes()) {
             const auto type = kind.toMap().value("id").toString();
@@ -540,7 +558,7 @@ int main(int argc, char** argv) {
                                                    Q_ARG(QVariant, QStringLiteral("1920x1080"))) ||
                         !QMetaObject::invokeMethod(settings, "setValue",
                                                    Q_ARG(QVariant, QStringLiteral("frameRate")),
-                                                   Q_ARG(QVariant, QStringLiteral("60"))) ||
+                                                   Q_ARG(QVariant, QStringLiteral("Auto"))) ||
                         !click(item("sourceSettingsOkButton")) ||
                         !click(item("sourceSettingsButton")) || !settings->isVisible())
                         return fail("Elgato selection/apply/reopen failed");

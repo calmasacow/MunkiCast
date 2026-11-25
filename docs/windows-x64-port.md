@@ -623,3 +623,55 @@ screenshots remain local evidence. Stable launch folders `package`, `package-fin
 `package-sources` are refreshed with all four executables and verified by SHA-256 in
 `render-package-hashes.log`. The launch path remains `build/windows-x64/package-final/munkicast-ui.exe`.
 Main remains included through `d7f8786`, verified against a fresh fetch.
+
+## Projector isolation from stream and recording
+
+The earlier warning about projector creation/resize stalling the output thread is superseded by
+this change. Window creation, Win32 message dispatch, swapchain allocation/recreation, acquisition,
+presentation and display-device waits now run on one dedicated projector thread and its own
+Vulkan logical device/queue, selected by the compositor GPU UUID. The output thread supplies
+independent shared RGBA frame leases through a bounded latest-frame queue (four canvases), using
+a nonblocking publish lock. A busy projector drops an update; it cannot hold the stream's or
+recording's encoder surface. Surface allocation/import is warmed before output starts. Initial
+GPU setup runs on the projector thread even before the first window is requested.
+
+Projector controls report pending asynchronous work; the UI keeps polling until it completes.
+Errors remain visible without stopping another output. Acquisition fences are completed before
+reset/destruction during resize. Inactive projector threads wait for work instead of polling.
+The additional device and shared surfaces consume GPU memory; display updates remain subject to
+GPU/driver capacity. These changes isolate known display waits, not arbitrary hardware faults,
+OS scheduling or overload.
+
+`projector-isolation-product.log` exercises a 1920x1080/60 H.264/AAC RTMP stream and simultaneous
+MP4 recording while creating a projector, resizing it twelve times and closing it with Escape.
+The final run encoded **90 frames**, delivered **90 RTMP video packets** and retained **90 MP4
+video packets**, with **zero missed output slots and zero encode lag**. Projector pixels and final
+size are checked. `projector-isolation-validation.log` is clean with Vulkan validation enabled;
+`projector-isolation-gpu.log` passes six GPU cases. Earlier development runs are retained locally
+under `projector-thread-*`, `projector-warm-*`, `projector-stress*` and `projector-stream-*`;
+the isolation files identify the final implementation. Build and full Windows validation are in
+`projector-isolation-build.log` and `projector-isolation-ctest.log` (26/26 passed).
+
+SDK-free portable projector stress (`projector-portable-stress.log`) repeated the concurrent
+RTMP/MP4 test: 103 encoded frames, 103 RTMP video packets, 103 MP4 video packets, zero misses and
+zero encode lag. `projector-portable-gpu.log`, `projector-portable-sources.log` and
+`projector-portable-native.log` pass six, ten and ten cases respectively.
+`projector-portable-ui-final.log` additionally exercises the actual UI's asynchronous projector
+open/ready/close flow, all 15 source types, live Elgato pixels and workspace AAC recording.
+
+During acceptance the card advertised 1080p59.94 rather than exact 60 Hz
+(`projector-live-devices.log`). Hardware checks now choose the driver's detected rate at 1920x1080;
+the output canvas stays exactly 1080p60. Production explicitly requested capture modes remain
+strictly validated. The first portable UI run's unsupported exact-60 input failure is retained
+as `projector-portable-ui.log`; the final run above passed with detected input timing.
+
+A fresh hardware soak attempt (`projector-live-soak.log`) received live video but failed its
+non-silent-audio gate before recording (`video=true audio=false`). It is not a successful new
+soak and the audio assertion was not weakened. The earlier 120-second rendering soak remains
+recorded above; the new concurrent RTMP/MP4/projector qualification uses deterministic scene
+pixels and checks actual video packets in both destinations.
+
+Final delivery validation is `projector-final-delivery-build.log` and `projector-final-ctest.log`
+(26/26). The unsigned stage is `package-projector-isolated`; stable launch folders receive all
+four executables together, verified in `projector-package-hashes.log`. Main remains included
+through `d7f8786`, confirmed against a fresh fetch.

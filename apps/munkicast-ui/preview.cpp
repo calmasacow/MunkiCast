@@ -1151,7 +1151,7 @@ void Preview::on_received(Received& item) {
             const auto error = status.value("error").toString();
             if (!error.isEmpty())
                 errors.append(error);
-            bool active = false;
+            bool active = status.value("pending").toBool();
             for (const auto& entry : projectors_) {
                 const auto row = entry.toMap();
                 active = active || row.value("active").toBool();

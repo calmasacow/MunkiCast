@@ -239,6 +239,8 @@ int main(int argc, char** argv) {
         raw_capture = bool(gpu);
         capture_device = gpu ? munkicast::rhi::vk_d3d11_device(*device) : nullptr;
         WindowsProjectors displays(device.get());
+        bool output_running = false;
+        std::set<std::pair<int, int>> warm_outputs;
         bool recording_nv12 = false;
         bool recording_d3d11 = false;
         // Alternate readback ownership with the encode task; no extra full-frame copy.
@@ -255,6 +257,8 @@ int main(int argc, char** argv) {
                                  .count(),
                              plan.ops.size());
             if (gpu) {
+                if (!output_running && warm_outputs.emplace(plan.width, plan.height).second)
+                    gpu->prepare_native_output(plan.width, plan.height);
                 std::shared_ptr<std::vector<std::uint8_t>> pixels;
                 if (output) {
                     output->owner.reset();
@@ -270,21 +274,19 @@ int main(int argc, char** argv) {
                     }
                 }
                 std::string error;
-                const auto targets = display_output
-                                         ? displays.acquire(canvas)
-                                         : std::vector<munkicast::rhi::PresentationTarget>{};
-                // ponytail: one preview history; use per-canvas readbacks for multi-canvas
-                // deferral.
-                auto picture =
-                    gpu->render(plan, edge, error, output, targets, false, recording_nv12,
-                                recording_d3d11, project.canvases.size() == 1);
+                lcomp::Picture display;
+                // Projector windows and swapchains belong to a separate device/thread.
+                auto picture = gpu->render(plan, edge, error, output, {}, false, recording_nv12,
+                                           recording_d3d11, project.canvases.size() == 1,
+                                           display_output ? &display : nullptr);
                 if (picture) {
                     if (pixels) {
                         output->pixels.swap(*pixels);
                         output->borrowed = pixels->data();
                         output->owner = std::move(pixels);
                     }
-                    displays.present(canvas);
+                    if (display.windows_frame)
+                        displays.publish(canvas, std::move(display.windows_frame));
                     if (std::getenv("MUNKICAST_GPU_TIMING"))
                         std::fprintf(stderr, "Render CPU: %.3f ms\n",
                                      std::chrono::duration<double, std::milli>(
@@ -345,6 +347,7 @@ int main(int argc, char** argv) {
                 if (!pending->clip_path.empty())
                     state.clip_path = pending->clip_path;
             }
+            output_running = recorder.running();
             recording_canvas = recorder.running() ? recorder.canvas() : ldoc::Id::nil();
             recording_nv12 = recorder.takes_host_nv12();
             recording_d3d11 = recorder.takes_device_frames();
