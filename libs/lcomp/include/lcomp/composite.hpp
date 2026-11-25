@@ -10,6 +10,9 @@
 #include <optional>
 #include <string>
 #include <vector>
+#ifdef __APPLE__
+struct __CVBuffer;
+#endif
 
 namespace lcomp {
 
@@ -65,6 +68,26 @@ enum class PictureStatus : std::uint8_t {
     Unsupported,
 };
 
+/// What a byte in a `Picture` or a `PreviewFrame` means.
+///
+/// Carried rather than assumed. Preview has been straight sRGB8 everywhere since there was only
+/// one compositor output, and an HDR canvas needs more than eight bits per component to be worth
+/// showing -- so the consumer has to be told which, not guess from the stride. Numbered because
+/// these values cross a process boundary: an older build must reject a format it does not know
+/// rather than read 16-bit pixels as 8-bit ones.
+enum class PixelFormat : std::uint8_t {
+    /// R, G, B, A bytes in that order, 4 bytes per pixel. What every build before this one sent.
+    Rgba8 = 0,
+    /// R, G, B, A as 16-bit unsigned little-endian components, 8 bytes per pixel. The shape an
+    /// HDR canvas reaches the preview in; nothing produces it yet.
+    Rgba16 = 1,
+};
+
+/// Bytes one pixel of `format` occupies. The stride rule is `stride >= width * this`.
+[[nodiscard]] constexpr std::uint32_t bytes_per_pixel(PixelFormat format) {
+    return format == PixelFormat::Rgba16 ? 8u : 4u;
+}
+
 struct Gap {
     ldoc::Id node;
     std::string name;
@@ -90,6 +113,8 @@ struct DeviceNv12 {
 struct Picture {
     std::int32_t width = 0;
     std::int32_t height = 0;
+    /// What `pixels` holds. Every compositor path writes `Rgba8` today.
+    PixelFormat format = PixelFormat::Rgba8;
     /// Bytes from one row to the next. Width times 4 for RGBA; plane pitch for host NV12.
     std::uint32_t stride = 0;
     /// RGBA rows, or NV12 planes when `host_nv12` is set. Empty when `status` is Unsupported.
@@ -105,6 +130,11 @@ struct Picture {
     /// Host NV12 encoder output: luma at 0, interleaved chroma at `stride * height`,
     /// both with `stride` bytes per row. Preview pictures remain RGBA.
     bool host_nv12 = false;
+#ifdef __APPLE__
+    /// Metal-written, IOSurface-backed NV12. The lease prevents reuse during hardware encode.
+    /// Its dimensions may differ from the canvas when the encoder requests output resizing.
+    std::shared_ptr<__CVBuffer> apple_nv12{};
+#endif
 
     /// Where to read from: the borrowed buffer when there is one, otherwise our own.
     [[nodiscard]] const std::uint8_t* read_from() const {
@@ -150,7 +180,11 @@ struct DrawnFrame {
 
 /// The same placement the compositor paints. `why` is set when nothing is returned. A frame
 /// whose width or height is not positive is a scale that collapsed it; the picture draws nothing.
-[[nodiscard]] std::optional<DrawnFrame> drawn_frame(const ldoc::Node& node, double natural_w,
+/// `space_w` and `space_h` are the containing surface in pixels -- the canvas for a root node,
+/// a group's or precomp's own surface for a nested one. The node's position and box are
+/// fractions of it (ADR-0070), and this is the one place they become pixels.
+[[nodiscard]] std::optional<DrawnFrame> drawn_frame(const ldoc::Node& node, double space_w,
+                                                    double space_h, double natural_w,
                                                     double natural_h, bool have_natural,
                                                     GapReason& why);
 
@@ -165,7 +199,8 @@ struct SolvedFrame {
     double scale_y = 1;
 };
 
-[[nodiscard]] std::optional<SolvedFrame> solve_drawn_rect(const ldoc::Node& node, double natural_w,
+[[nodiscard]] std::optional<SolvedFrame> solve_drawn_rect(const ldoc::Node& node, double space_w,
+                                                          double space_h, double natural_w,
                                                           double natural_h, bool have_natural,
                                                           double x, double y, double width,
                                                           double height);
@@ -185,7 +220,8 @@ struct CapturedPicture {
     const std::uint8_t* pixels = nullptr;
     std::size_t size = 0;
 
-    /// Borrowed native image description, understood only by the supplying GPU backend.
+    /// Borrowed native image description, understood only by the supplying GPU backend. On
+    /// Apple it is an IOSurface-backed NV12 CVPixelBufferRef, with `yuv` = 3 and no pixels.
     /// Its lease must outlive execution of the draw plan. CPU callers supply pixels instead.
     const void* device_image = nullptr;
 

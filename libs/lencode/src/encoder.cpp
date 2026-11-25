@@ -50,6 +50,9 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/audio_fifo.h>
 #include <libavutil/hwcontext.h>
+#ifdef __APPLE__
+#include <libavutil/hwcontext_videotoolbox.h>
+#endif
 #if MUNKICAST_HAVE_FFNVCODEC
 #include <libavutil/hwcontext_cuda.h>
 #endif
@@ -58,6 +61,9 @@ extern "C" {
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
+#ifdef __APPLE__
+#undef nil
+#endif
 
 namespace munkicast::encode {
 
@@ -71,6 +77,8 @@ const char* tier_name(VideoTier t) {
         return "h264_nvenc";
     case VideoTier::X264:
         return "libx264";
+    case VideoTier::VideoToolbox:
+        return "h264_videotoolbox";
     default:
         return "none";
     }
@@ -571,9 +579,34 @@ AVCodecContext* try_video(const char* name, const RuntimeConfig& cfg, AVFormatCo
     }
     if (hw_frames) {
         c->hw_frames_ctx = av_buffer_ref(hw_frames);
-        c->pix_fmt = AV_PIX_FMT_CUDA;
+        c->pix_fmt = reinterpret_cast<AVHWFramesContext*>(hw_frames->data)->format;
         c->sw_pix_fmt = AV_PIX_FMT_NV12;
     }
+#ifdef __APPLE__
+    if (std::string_view{name}.ends_with("_videotoolbox")) {
+        AVBufferRef* device = nullptr;
+        const int opened = av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+                                                 nullptr, nullptr, 0);
+        if (opened >= 0) c->hw_frames_ctx = av_hwframe_ctx_alloc(device);
+        av_buffer_unref(&device);
+        if (!c->hw_frames_ctx) {
+            why = "Cannot create VideoToolbox frame context";
+            avcodec_free_context(&c); return nullptr;
+        }
+        auto* frames = reinterpret_cast<AVHWFramesContext*>(c->hw_frames_ctx->data);
+        frames->format = AV_PIX_FMT_VIDEOTOOLBOX;
+        frames->sw_format = AV_PIX_FMT_NV12;
+        frames->width = c->width; frames->height = c->height;
+        static_cast<AVVTFramesContext*>(frames->hwctx)->color_range = AVCOL_RANGE_MPEG;
+        const int initialized = av_hwframe_ctx_init(c->hw_frames_ctx);
+        if (initialized < 0) {
+            why = "Cannot initialize VideoToolbox frames: " + av_err(initialized);
+            avcodec_free_context(&c); return nullptr;
+        }
+        c->pix_fmt = AV_PIX_FMT_VIDEOTOOLBOX;
+        c->sw_pix_fmt = AV_PIX_FMT_NV12;
+    }
+#endif
     c->bit_rate = cfg.bitrate;
     c->gop_size =
         cfg.keyframe_interval_ms == 0
@@ -628,6 +661,12 @@ AVCodecContext* try_video(const char* name, const RuntimeConfig& cfg, AVFormatCo
         av_dict_free(&options);
         avcodec_free_context(&c);
         return nullptr;
+    }
+    if (std::string_view{name}.ends_with("_videotoolbox")) {
+        // A hardware selection must never be satisfied by VideoToolbox's software encoder.
+        av_dict_set(&options, "allow_sw", "0", 0);
+        av_dict_set(&options, "require_sw", "0", 0);
+        av_dict_set(&options, "realtime", "1", 0);
     }
     const int r = avcodec_open2(c, codec, &options);
     const std::string unused =
@@ -743,14 +782,19 @@ EncoderPtr encoder_open(const RuntimeConfig& cfg, std::string& error) {
 #ifdef _WIN32
         {VideoTier::MediaFoundation, "h264_mf"},
 #endif
+#ifdef __APPLE__
+        {VideoTier::VideoToolbox, "h264_videotoolbox"},
+#else
         {VideoTier::Nvenc, "h264_nvenc"},
+#endif
         {VideoTier::X264, "libx264"},
     };
     if (!cfg.force_tier.empty()) {
-        const auto tier = cfg.force_tier == "h264_mf"          ? VideoTier::MediaFoundation
-                          : cfg.force_tier.ends_with("_nvenc") ? VideoTier::Nvenc
-                          : cfg.force_tier == "libx264"        ? VideoTier::X264
-                                                               : VideoTier::None;
+        const auto tier = cfg.force_tier.ends_with("_videotoolbox") ? VideoTier::VideoToolbox
+                          : cfg.force_tier == "h264_mf"             ? VideoTier::MediaFoundation
+                          : cfg.force_tier.ends_with("_nvenc")      ? VideoTier::Nvenc
+                          : cfg.force_tier == "libx264"             ? VideoTier::X264
+                                                                    : VideoTier::None;
         ladder = {{tier, cfg.force_tier.c_str()}};
     }
     for (const Rung& rung : ladder) {
@@ -795,8 +839,7 @@ EncoderPtr encoder_open(const RuntimeConfig& cfg, std::string& error) {
     avcodec_parameters_from_context(enc->vst->codecpar, enc->vctx);
 
     enc->vframe = av_frame_alloc();
-    enc->vframe->format =
-        enc->vctx->pix_fmt == AV_PIX_FMT_CUDA ? AV_PIX_FMT_NV12 : enc->vctx->pix_fmt;
+    enc->vframe->format = enc->vctx->hw_frames_ctx ? AV_PIX_FMT_NV12 : enc->vctx->pix_fmt;
     enc->vframe->width = enc->vctx->width;
     enc->vframe->height = enc->vctx->height;
     enc->vframe->colorspace = enc->vctx->colorspace;
@@ -1155,9 +1198,9 @@ bool encoder_video(Encoder& enc, const std::uint8_t* bgra, std::size_t stride, s
     // An encoder opened for GPU frames still takes the occasional host frame (odd canvas size,
     // or every GPU slot still queued in NVENC): upload it rather than fail the output.
     AVFrame* upload = nullptr;
-    if (encoder_takes_device_frames(enc)) {
+    if (enc.vctx->hw_frames_ctx) {
         upload = av_frame_alloc();
-        if (!upload || av_hwframe_get_buffer(enc.cuda_frames, upload, 0) < 0 ||
+        if (!upload || av_hwframe_get_buffer(enc.vctx->hw_frames_ctx, upload, 0) < 0 ||
             av_hwframe_transfer_data(upload, enc.vframe, 0) < 0 ||
             av_frame_copy_props(upload, enc.vframe) < 0) {
             av_frame_free(&upload);
@@ -1312,8 +1355,62 @@ bool encoder_is_nv12(Encoder& enc) {
 }
 
 bool encoder_takes_device_frames(const Encoder& enc) {
-    return enc.vctx && enc.vctx->pix_fmt == AV_PIX_FMT_CUDA;
+    if (!enc.vctx) return false;
+#ifdef __APPLE__
+    // ponytail: bicubic/Lanczos resizing stays on CPU until matching Metal kernels are validated.
+    if (enc.vctx->pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX)
+        return (enc.cfg.width == enc.cfg.source_width && enc.cfg.height == enc.cfg.source_height) ||
+               (enc.cfg.rescale_filter != "bicubic" && enc.cfg.rescale_filter != "lanczos");
+#endif
+    return enc.vctx->pix_fmt == AV_PIX_FMT_CUDA;
 }
+
+#ifdef __APPLE__
+bool encoder_video_apple(Encoder& enc, CVPixelBufferRef pixels, std::shared_ptr<const void> owner,
+                         std::int64_t pts_ns, std::string& error) {
+    if (!enc.vctx || enc.vctx->pix_fmt != AV_PIX_FMT_VIDEOTOOLBOX || !pixels || !owner ||
+        CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        CVPixelBufferGetWidth(pixels) != enc.cfg.width || CVPixelBufferGetHeight(pixels) != enc.cfg.height) {
+        error = "Invalid VideoToolbox NV12 frame or encoder"; return false;
+    }
+    auto* frame = av_frame_alloc();
+    if (!frame) { error = "Cannot allocate VideoToolbox frame"; return false; }
+    auto* held = new std::shared_ptr<const void>(std::move(owner));
+    frame->buf[0] = av_buffer_create(nullptr, 0, [](void* opaque, std::uint8_t*) {
+        delete static_cast<std::shared_ptr<const void>*>(opaque);
+    }, held, 0);
+    if (!frame->buf[0]) {
+        delete held; av_frame_free(&frame);
+        error = "Cannot retain VideoToolbox frame"; return false;
+    }
+    frame->format = AV_PIX_FMT_VIDEOTOOLBOX;
+    frame->width = enc.vctx->width; frame->height = enc.vctx->height;
+    frame->hw_frames_ctx = av_buffer_ref(enc.vctx->hw_frames_ctx);
+    if (!frame->hw_frames_ctx) {
+        av_frame_free(&frame); error = "Cannot retain VideoToolbox frame context"; return false;
+    }
+    frame->data[3] = reinterpret_cast<std::uint8_t*>(pixels);
+    frame->colorspace = enc.vctx->colorspace; frame->color_range = enc.vctx->color_range;
+    frame->color_primaries = enc.vctx->color_primaries; frame->color_trc = enc.vctx->color_trc;
+    if (enc.t0_ns == AV_NOPTS_VALUE) enc.t0_ns = pts_ns;
+    frame->pts = av_rescale_q(pts_ns - enc.t0_ns, AVRational{1, 1000000000}, enc.vctx->time_base);
+    frame->pict_type = enc.force_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    enc.force_keyframe = false;
+    const auto start = std::chrono::steady_clock::now();
+    if (enc.stats.video_frames == 0)
+        lc::info("VideoToolbox input: native NV12 surface (no host pixel conversion)");
+    const int sent = avcodec_send_frame(enc.vctx, frame);
+    av_frame_free(&frame);
+    if (sent < 0) { error = "VideoToolbox submit: " + av_err(sent); return false; }
+    if (!drain(enc, enc.vctx, enc.vst, enc.stats.video_bytes, error)) return false;
+    enc.stats.convert_ms.push_back(0);
+    enc.stats.copy_ms.push_back(0);
+    enc.stats.video_encode_ms.push_back(std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count());
+    ++enc.stats.video_frames;
+    return true;
+}
+#endif
 
 #if MUNKICAST_HAVE_FFNVCODEC
 bool encoder_video_device(Encoder& enc, int fd, std::uint64_t size, std::uint64_t id,

@@ -4,8 +4,10 @@
 #include "ltest.hpp"
 
 #include <QCoreApplication>
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <thread>
 #include <windows.h>
 
 namespace {
@@ -123,6 +125,56 @@ LTEST_CASE(a_supervised_native_renderer_returns_real_scene_pixels) {
     link.quit();
     CHECK(child->wait(2000));
     link.close();
+}
+
+LTEST_CASE(native_preview_reallocates_when_pixel_format_or_stride_changes) {
+    auto pair = lipc::Channel::pair();
+    REQUIRE(pair);
+    std::expected<void, std::string> served;
+    std::jthread server([&, channel = std::move(pair->second)]() mutable {
+        served = lcomp::serve_preview(
+            std::move(channel), {}, {}, {},
+            [](const auto& project, const auto&, auto, auto*, bool, auto) {
+                const auto mode = std::get<std::int64_t>(project.settings.extra.at("testFormat"));
+                lcomp::Picture picture;
+                picture.width = picture.height = 2;
+                picture.status = lcomp::PictureStatus::Complete;
+                picture.format = mode ? lcomp::PixelFormat::Rgba16 : lcomp::PixelFormat::Rgba8;
+                picture.stride = mode == 2 ? 20 : 2 * lcomp::bytes_per_pixel(picture.format);
+                picture.pixels.assign(picture.stride * 2, static_cast<std::uint8_t>(20 + mode));
+                return picture;
+            });
+    });
+    lcomp::PreviewLink link{std::move(pair->first)};
+    REQUIRE(link.take_hello(5000));
+    auto project = ldoc::make_default_project("Pixel formats");
+    for (const std::int64_t mode : {0, 1, 2, 0}) {
+        project.settings.extra["testFormat"] = mode;
+        REQUIRE(link.send_project(project));
+        bool frame = false, ack = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!ack && std::chrono::steady_clock::now() < deadline) {
+            const auto event = link.receive(100);
+            REQUIRE(event);
+            if (!*event)
+                continue;
+            if ((**event).kind == lcomp::PreviewEvent::Kind::Frame) {
+                const auto& pixels = (**event).frame;
+                const auto expected = mode ? lcomp::PixelFormat::Rgba16 : lcomp::PixelFormat::Rgba8;
+                CHECK(pixels.format == expected);
+                CHECK(pixels.stride == (mode == 2 ? 20 : 2 * lcomp::bytes_per_pixel(expected)));
+                REQUIRE(pixels.bytes().size() == pixels.stride * 2);
+                CHECK(std::ranges::all_of(pixels.bytes(),
+                                          [mode](auto byte) { return byte == 20 + mode; }));
+                frame = true;
+            }
+            ack = (**event).kind == lcomp::PreviewEvent::Kind::Ack;
+        }
+        CHECK(frame && ack);
+    }
+    link.quit();
+    server.join();
+    CHECK_MSG(served, "{}", served ? "" : served.error());
 }
 
 LTEST_CASE(native_transport_rejects_bad_inputs_and_recovers_from_backpressure) {

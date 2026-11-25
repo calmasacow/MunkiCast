@@ -3,8 +3,10 @@
 
 #include "ldoc/migrate.hpp"
 
+#include <map>
 #include <algorithm>
 #include <format>
+#include <variant>
 
 namespace ldoc {
 namespace {
@@ -248,7 +250,268 @@ void to_v4(Project& p, std::vector<Problem>& out) {
     place_on_graph(p);
 }
 
+
+/// Version 4 -> 5. Geometry stops being canvas pixels and becomes fractions (ADR-0070).
+///
+/// A version 4 project put every node where it was in pixels, so a canvas changed from 1080p to
+/// 4K left the whole scene in the lower-left quarter and the operator re-placed each source by
+/// hand. Fractions mean the numbers already say the same thing at the new size, and `SetCanvas`
+/// needs no rescaling pass at all.
+///
+/// What is divided, and by what:
+///
+///  - `Transform.position` and `Layout.size`, by the size of the space the node sits in -- the
+///    scene's canvas for a root node, the containing group's surface for a nested one, which is
+///    itself resolved from the canvas on the way down.
+///  - `GroupData::size` and `PrecompData::size`, by that same space, because they *are* that
+///    space for their children.
+///  - Nothing else. `scale`, `rotation_deg`, `pivot`, `skew_deg` and `Layout.alignment` were
+///    already unit-free, and `CropRect` stays in source pixels: a crop is a statement about the
+///    incoming image, not about the canvas it is drawn onto.
+///
+/// A scene whose canvas is missing falls back to the first canvas, which is what v1 -> v2 does
+/// with scenes that never had one. The division is exact arithmetic with one right answer, so a
+/// migrated project draws the identical rectangles at the size it was authored at -- which is
+/// what `test_golden`'s version 4 case asserts rather than taking on trust.
+///
+/// A scene is converted once, against its own canvas, even when a precomp draws it into a
+/// surface of some other size. That is the size it was authored at, and it is the only one this
+/// pass can know; a scene used as a precomp at two different sizes had the same ambiguity in
+/// pixels, and converting it twice would mean two answers for one scene.
+void nodes_to_fractions(Node& node, double space_w, double space_h) {
+    node.transform.position.x /= space_w;
+    node.transform.position.y /= space_h;
+    node.layout.size.x /= space_w;
+    node.layout.size.y /= space_h;
+
+    // The child space in pixels, before this node's own size is converted: a group of 960x540
+    // inside 1920x1080 is where its children were placed, and that is still true afterwards.
+    double child_w = space_w;
+    double child_h = space_h;
+    if (auto* group = std::get_if<GroupData>(&node.data)) {
+        if (group->size && group->size->x > 0.0 && group->size->y > 0.0) {
+            child_w = group->size->x;
+            child_h = group->size->y;
+            group->size = Vec2{group->size->x / space_w, group->size->y / space_h};
+        }
+        for (Node& child : group->children)
+            nodes_to_fractions(child, child_w, child_h);
+        return;
+    }
+    if (auto* pre = std::get_if<PrecompData>(&node.data)) {
+        if (pre->size.x > 0.0 && pre->size.y > 0.0)
+            pre->size = Vec2{pre->size.x / space_w, pre->size.y / space_h};
+    }
+}
+
+void to_fractions(Project& p, std::vector<Problem>& out) {
+    if (p.scenes.empty())
+        return;
+    if (p.canvases.empty()) {
+        out.push_back(Problem{Severity::Error,
+                              std::format("this project is from an older format and has {} "
+                                          "scene(s) placed in pixels, but no canvas to measure "
+                                          "them against; their geometry cannot be converted",
+                                          p.scenes.size()),
+                              p.id});
+        return;
+    }
+
+    const Canvas& fallback = p.canvases.front();
+    std::size_t orphans = 0;
+    for (Scene& scene : p.scenes) {
+        const Canvas* canvas = nullptr;
+        for (const Canvas& c : p.canvases) {
+            if (c.id == scene.canvas)
+                canvas = &c;
+        }
+        if (!canvas) {
+            canvas = &fallback;
+            ++orphans;
+        }
+        if (canvas->width <= 0 || canvas->height <= 0)
+            continue;
+        const auto w = static_cast<double>(canvas->width);
+        const auto h = static_cast<double>(canvas->height);
+        for (Node& root : scene.roots)
+            nodes_to_fractions(root, w, h);
+    }
+
+    if (orphans > 0)
+        out.push_back(Problem{Severity::Warning,
+                              std::format("{} scene(s) name a canvas this project does not have; "
+                                          "their geometry was converted against '{}'",
+                                          orphans, fallback.name),
+                              fallback.id});
+}
+
+/// Fold a text node's scale into the font size it should have been asked for.
+///
+/// A text source has no native pixel size -- it has a size it was asked to draw at -- so a scale
+/// on a text node was always a magnified bitmap rather than larger type. Version 6 makes a handle
+/// drag set the font size instead, which leaves projects written before it carrying the old
+/// arrangement: one real node was 48px type at scale 10.55, drawn ten times its rendered size.
+///
+/// Converted here rather than left for the operator to find, because the alternative is a show
+/// that looks soft until every text node has been visited by hand. The drawn size is unchanged:
+/// the font size is multiplied by exactly the factor the scale is divided by.
+///
+/// The font size lives on the *source*, which several nodes may share, so it cannot be rewritten
+/// per node: the first node to be converted would change the type under every other one. The
+/// size is taken from the node that uses the source at the largest scale, and the rest keep a
+/// scale relative to that -- smaller than 1 rather than larger, so they are downscaled, which
+/// costs sharpness nowhere.
+void to_v6(Project& p, std::vector<Problem>& out) {
+    std::map<Id, double> largest;
+    const auto survey = [&](auto&& self, const Node& node) -> void {
+        if (const auto* group = std::get_if<GroupData>(&node.data))
+            for (const Node& child : group->children)
+                self(self, child);
+        const auto* placed = std::get_if<SourceData>(&node.data);
+        if (!placed || !placed->source)
+            return;
+        const Source* src = p.source(*placed->source);
+        if (!src || src->type != "source.text")
+            return;
+        const double factor = std::max(std::abs(node.transform.scale.x),
+                                       std::abs(node.transform.scale.y));
+        if (!std::isfinite(factor) || factor <= 0.0)
+            return;
+        auto& seen = largest[*placed->source];
+        seen = std::max(seen, factor);
+    };
+    for (const Scene& scene : p.scenes)
+        for (const Node& root : scene.roots)
+            survey(survey, root);
+
+    std::size_t converted = 0;
+    for (Source& src : p.sources) {
+        const auto found = largest.find(src.id);
+        if (found == largest.end() || std::abs(found->second - 1.0) < 1e-9)
+            continue;
+        const auto it = src.settings.find("size");
+        const auto* stored =
+            it == src.settings.end() ? nullptr : std::get_if<std::int64_t>(&it->second);
+        const double current = stored ? static_cast<double>(*stored) : 48.0;
+        const double wanted = std::clamp(std::round(current * found->second), 1.0, 1024.0);
+        if (std::abs(wanted - current) < 1.0)
+            continue;
+        src.settings["size"] = static_cast<std::int64_t>(wanted);
+        const double realised = wanted / current;
+        const auto rescale = [&](auto&& self, Node& node) -> void {
+            if (auto* group = std::get_if<GroupData>(&node.data))
+                for (Node& child : group->children)
+                    self(self, child);
+            const auto* placed = std::get_if<SourceData>(&node.data);
+            if (!placed || placed->source != src.id)
+                return;
+            node.transform.scale = Vec2{node.transform.scale.x / realised,
+                                        node.transform.scale.y / realised};
+        };
+        for (Scene& scene : p.scenes)
+            for (Node& root : scene.roots)
+                rescale(rescale, root);
+        ++converted;
+    }
+
+    if (converted > 0)
+        out.push_back(Problem{
+            Severity::Warning,
+            std::format("{} text source(s) were being magnified rather than drawn at size; their "
+                        "font size now carries the scale, so they are drawn sharp at the size "
+                        "they already appear",
+                        converted),
+            p.id});
+}
+
 } // namespace
+
+void geometry_to_fractions(Project& project, std::vector<Problem>& problems) {
+    to_fractions(project, problems);
+}
+
+/// Rescue clones of scenes that an older import left as dead placeholders.
+///
+/// OBS's source-clone can name a scene, which is ordinary nesting. The importer used to refuse
+/// that case -- it required the target to be a non-scene -- so a clone of a scene landed as
+/// `source.obs-unsupported`: a record of what OBS had, with no type that draws anything. A real
+/// collection carried six of them.
+///
+/// The original OBS object is kept verbatim in `obs.original`, so the conversion the importer
+/// would do today can be done now from what is already in the file. Only clones are touched, and
+/// only when their target can be found by name: anything else keeps its placeholder, because a
+/// placeholder is at least honest about having nothing to draw.
+void clones_of_scenes(Project& p, std::vector<Problem>& out) {
+    std::size_t rescued = 0;
+    for (Source& src : p.sources) {
+        if (src.type != "source.obs-unsupported")
+            continue;
+        const auto it = src.settings.find("obs.original");
+        const auto* text = it == src.settings.end() ? nullptr : std::get_if<std::string>(&it->second);
+        if (!text)
+            continue;
+        // Read only the two strings this needs, rather than reviving the whole OBS reader here:
+        // the type, and the name of the thing being cloned.
+        const auto field = [&](std::string_view key) -> std::string {
+            const auto quoted = std::string{"\""} + std::string{key} + "\"";
+            auto at = text->find(quoted);
+            if (at == std::string::npos)
+                return {};
+            at = text->find(':', at + quoted.size());
+            if (at == std::string::npos)
+                return {};
+            at = text->find('"', at);
+            if (at == std::string::npos)
+                return {};
+            const auto end = text->find('"', at + 1);
+            return end == std::string::npos ? std::string{} : text->substr(at + 1, end - at - 1);
+        };
+        if (field("id") != "source-clone")
+            continue;
+        const auto wanted = field("clone");
+        if (wanted.empty())
+            continue;
+        // By name, which is what OBS stores, and only when exactly one thing answers to it.
+        const Scene* scene = nullptr;
+        std::size_t matches = 0;
+        for (const Scene& candidate : p.scenes)
+            if (candidate.name == wanted) {
+                scene = &candidate;
+                ++matches;
+            }
+        const Source* input = nullptr;
+        for (const Source& candidate : p.sources)
+            if (candidate.name == wanted && candidate.id != src.id) {
+                input = &candidate;
+                ++matches;
+            }
+        if (matches != 1) {
+            out.push_back(Problem{Severity::Warning,
+                                  std::format("source clone '{}' names '{}', which is {}; it "
+                                              "stays a placeholder until a target is chosen",
+                                              src.name, wanted,
+                                              matches == 0 ? "not in this project" : "ambiguous"),
+                                  src.id});
+            continue;
+        }
+        src.type = "source.clone";
+        src.settings["target"] = scene ? scene->id.to_string() : input->id.to_string();
+        // The settings a clone needs and a placeholder never had. Conservative defaults: the
+        // operator's own OBS values for these are in `obs.original` if they ever matter, and
+        // guessing wrong here would change what a restored source sounds like.
+        if (!src.settings.contains("audio"))
+            src.settings["audio"] = false;
+        if (!src.settings.contains("noFilters"))
+            src.settings["noFilters"] = false;
+        ++rescued;
+    }
+    if (rescued != 0)
+        out.push_back(Problem{Severity::Warning,
+                              std::format("{} source clone(s) left unsupported by an older import "
+                                          "now point at the scene or source they named",
+                                          rescued),
+                              Id::nil()});
+}
 
 Migration migrate(Project& project, const std::vector<LegacyOutputEncode>& legacy_outputs) {
     Migration m;
@@ -260,6 +523,12 @@ Migration migrate(Project& project, const std::vector<LegacyOutputEncode>& legac
         to_v2(project, legacy_outputs, m.problems);
     if (project.schema_version < 4)
         to_v4(project, m.problems);
+    if (project.schema_version < 5)
+        to_fractions(project, m.problems);
+    if (project.schema_version < 6)
+        to_v6(project, m.problems);
+    if (project.schema_version < 7)
+        clones_of_scenes(project, m.problems);
 
     project.schema_version = kSchemaVersion;
     return m;

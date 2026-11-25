@@ -26,6 +26,9 @@ add_library(lencode
     src/config.cpp
 )
 add_library(munkicast::lencode ALIAS lencode)
+if(APPLE)
+    target_link_libraries(lencode PRIVATE "-framework CoreVideo")
+endif()
 
 target_include_directories(lencode PUBLIC include)
 target_link_libraries(lencode

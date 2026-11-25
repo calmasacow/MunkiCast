@@ -27,7 +27,7 @@ LTEST_CASE(native_gpu_matches_shared_cpu_plan_and_preview) {
     auto node = ldoc::make_node(ldoc::NodeKind::Source, "Pattern");
     std::get<ldoc::SourceData>(node.data).source = source.id;
     node.layout.fit = ldoc::FitMode::Stretch;
-    node.layout.size = {64, 32};
+    node.layout.size = {1, 1};
     project.scenes.front().roots.push_back(node);
     std::vector<std::uint8_t> pixels(64 * 32 * 4);
     for (std::size_t i = 0; i < pixels.size(); i += 4) {
@@ -73,7 +73,7 @@ LTEST_CASE(native_gpu_converts_encoder_nv12_without_changing_rgba_previews) {
         auto node = ldoc::make_node(ldoc::NodeKind::Source, "Pattern");
         std::get<ldoc::SourceData>(node.data).source = source.id;
         node.layout.fit = ldoc::FitMode::Stretch;
-        node.layout.size = {double(width), double(height)};
+        node.layout.size = {1, 1};
         project.scenes.front().roots.push_back(node);
         std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 4);
         for (int y = 0; y < height; ++y)

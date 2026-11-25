@@ -20,7 +20,12 @@
 #include <dlfcn.h>
 #include <signal.h>
 #include <string>
+#ifdef __APPLE__
+#include <thread>
+#include <chrono>
+#else
 #include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -37,7 +42,11 @@ bool transfer(void* data, std::size_t size, bool sending) {
 bool transfer(void* data, std::size_t size, bool sending) {
     auto* p = static_cast<char*>(data);
     while (size) {
-        const auto n = sending ? ::send(3, p, size, MSG_NOSIGNAL) : ::recv(3, p, size, 0);
+        const auto n = sending ? ::send(3, p, size, 0
+#ifndef __APPLE__
+                                        | MSG_NOSIGNAL
+#endif
+                                        ) : ::recv(3, p, size, 0);
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
@@ -149,7 +158,17 @@ int main(int argc, char** argv) {
 #else
     if (argc != 3)
         return 2;
+#ifdef __APPLE__
+    const pid_t parent = ::getppid();
+    std::jthread parent_watch([parent](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (::getppid() != parent || parent == 1) std::_Exit(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+#else
     ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
     const int program = std::atoi(argv[2]);
     void* library = ::dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library)

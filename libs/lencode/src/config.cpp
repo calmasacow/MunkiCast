@@ -59,7 +59,7 @@ RuntimeConfig runtime_config(const ldoc::Encode& encode, const ldoc::AudioEncode
     cfg.rescale_filter = extra("rescale_filter", "bicubic");
     auto& options = cfg.video_options;
     const auto quality = extra("quality", "23");
-    if (!encoder.preset.empty())
+    if (!encoder.preset.empty() && encoder.implementation != "videotoolbox")
         options["preset"] = encoder.preset;
     if (encoder.implementation == "nvenc") {
         if (encoder.preset.empty())
@@ -78,6 +78,10 @@ RuntimeConfig runtime_config(const ldoc::Encode& encode, const ldoc::AudioEncode
         options["bf"] = extra("nvenc.bframes", "2");
         options["gpu"] = extra("gpu", "-1");
         cfg.custom_options = extra("nvenc.options", "");
+    } else if (encoder.implementation == "videotoolbox") {
+        // Other strings deliberately fail FFmpeg's boolean validation on imported projects.
+        options["constant_bit_rate"] = encoder.rate_control == "cbr" ? "1" :
+            encoder.rate_control == "vbr" ? "0" : encoder.rate_control;
     } else if (encoder.implementation == "x264") {
         if (encoder.preset.empty())
             options["preset"] = "medium";

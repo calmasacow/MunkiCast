@@ -5,6 +5,8 @@
 // pass with the process boundary broken, which is the boundary this preview exists to prove.
 
 #include "lcomp/preview.hpp"
+#include "lipc/channel.hpp"
+#include "lipc/fd.hpp"
 #include "ltest.hpp"
 
 #include <arpa/inet.h>
@@ -20,6 +22,7 @@
 #include <ldoc/project_io.hpp>
 #include <ldoc/json.hpp>
 #include <mutex>
+#include <span>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
@@ -83,6 +86,10 @@ ldoc::Node bound_to(const ldoc::Source& source) {
     std::get<ldoc::SourceData>(node.data).source = source.id;
     return node;
 }
+
+/// Geometry as a fraction of a canvas of `w` by `h`, which is what the document stores
+/// (ADR-0070). The tests name pixels because pixels are what they then assert on.
+ldoc::Vec2 of_canvas(double w, double h, double x, double y) { return {x / w, y / h}; }
 
 ldoc::Project show(ldoc::Scene scene, std::vector<ldoc::Source> sources) {
     ldoc::Project project = ldoc::make_default_project("show");
@@ -155,7 +162,7 @@ LTEST_CASE(browser_scene_switch_preserves_page_unless_shutdown_is_enabled) {
         ldoc::Scene scene;
         scene.id = ldoc::Id::generate();
         scene.roots = {bound_to(browser)};
-        scene.roots[0].layout.size = {64, 32};
+        scene.roots[0].layout.size = of_canvas(64, 32, 64, 32);
         auto project = show(scene, {browser});
         project.canvases[0].width = 64;
         project.canvases[0].height = 32;
@@ -224,9 +231,9 @@ static void output_writes_playable_video_and_routed_audio(bool streaming, int sh
     tone.settings["loop"] = true;
     auto background = bound_to(red);
     background.layout.fit = ldoc::FitMode::Stretch;
-    background.layout.size = {64, 64};
+    background.layout.size = of_canvas(64, 64, 64, 64);
     auto sound = bound_to(tone);
-    sound.layout.size = {8, 8};
+    sound.layout.size = of_canvas(64, 64, 8, 8);
     ldoc::Scene scene;
     scene.id = ldoc::Id::generate();
     scene.roots = {background, sound};
@@ -1088,7 +1095,7 @@ LTEST_CASE(a_picture_crosses_the_process_and_the_renderer_exits_when_the_client_
         inner.id = ldoc::Id::generate();
         inner.canvas = project.canvases[0].id;
         auto child = bound_to(overlay);
-        child.layout.size = {2, 2};
+        child.layout.size = of_canvas(4, 4, 2, 2);
         child.layout.fit = ldoc::FitMode::Stretch;
         inner.roots = {child};
         auto nested = ldoc::make_node(ldoc::NodeKind::Precomp, "nested");
@@ -1126,8 +1133,8 @@ LTEST_CASE(text_source_crosses_worker_and_renderer_and_obeys_placement) {
     source.settings["height"] = std::int64_t{32};
     auto node = bound_to(source);
     node.layout.fit = ldoc::FitMode::Stretch;
-    node.layout.size = {32, 32};
-    node.transform.position = {32, 0};
+    node.layout.size = of_canvas(64, 32, 32, 32);
+    node.transform.position = of_canvas(64, 32, 32, 0);
     ldoc::Scene scene;
     scene.id = ldoc::Id::generate();
     scene.roots = {node};
@@ -1165,7 +1172,7 @@ LTEST_CASE(native_alpha_media_crosses_worker_and_keeps_authored_box_and_letterbo
     source.settings["width"] = std::int64_t{32};
     source.settings["height"] = std::int64_t{32};
     auto node = bound_to(source);
-    node.transform.position = {32, 0};
+    node.transform.position = of_canvas(64, 32, 32, 0);
     ldoc::Scene scene;
     scene.id = ldoc::Id::generate();
     scene.roots = {node};
@@ -1885,7 +1892,8 @@ LTEST_CASE(capture_reuses_one_snapshot_across_direct_and_nested_placements) {
         source.settings["frameRate"] = std::string("60");
     } else source.settings["output"] = std::string(connector);
     auto node = bound_to(source);
-    node.layout.size = {64, 72};
+    // 64 by 72 of a 128 by 72 canvas: the left half, as a fraction of it (ADR-0070).
+    node.layout.size = of_canvas(128, 72, 64, 72);
     node.layout.fit = ldoc::FitMode::Stretch;
     ldoc::Scene scene;
     scene.id = ldoc::Id::generate();
@@ -1897,12 +1905,17 @@ LTEST_CASE(capture_reuses_one_snapshot_across_direct_and_nested_placements) {
     inner.canvas = project.canvases[0].id;
     auto duplicate = node;
     duplicate.id = ldoc::Id::generate();
-    inner.roots = {node, duplicate};
+    // Inside the precomp the containing space is the precomp's own 64 by 72 surface, so the
+    // same 64 by 72 of pixels is the whole of it rather than half.
+    duplicate.layout.size = {1.0, 1.0};
+    auto within = node;
+    within.layout.size = {1.0, 1.0};
+    inner.roots = {within, duplicate};
     auto nested = ldoc::make_node(ldoc::NodeKind::Precomp, "same screen again");
     auto& pre = std::get<ldoc::PrecompData>(nested.data);
     pre.scene = inner.id;
-    pre.size = {64, 72};
-    nested.transform.position = {64, 0};
+    pre.size = of_canvas(128, 72, 64, 72);
+    nested.transform.position = of_canvas(128, 72, 64, 0);
     project.scenes[0].roots = {node, nested};
     project.scenes.push_back(inner);
     if (video && !window) {
@@ -2066,6 +2079,100 @@ LTEST_CASE(measure_saved_scene_through_real_renderer) {
     link.quit();
     link.close();
     CHECK_EQ(reap(*child, 3000), 0);
+}
+
+/// A Frame message built by hand, so the decoder can be asked about headers the renderer does not
+/// currently produce. The real cross-process cases above cover the happy path; this covers the
+/// format field's reason for existing, which is refusing what this build cannot read.
+std::vector<std::byte> frame_message(const ldoc::Id& canvas, std::uint32_t width,
+                                     std::uint32_t height, std::uint32_t stride,
+                                     std::uint8_t format) {
+    std::vector<std::byte> out{static_cast<std::byte>(6)}; // Kind::Frame
+    for (char c : canvas.to_string())
+        out.push_back(static_cast<std::byte>(c));
+    const auto u32 = [&out](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xffu));
+    };
+    const auto u64 = [&out](std::uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+            out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xffu));
+    };
+    u32(width);
+    u32(height);
+    u32(stride);
+    out.push_back(static_cast<std::byte>(lcomp::PictureStatus::Complete));
+    out.push_back(static_cast<std::byte>(format));
+    u32(0);       // gap count
+    u64(1);       // render ns
+    u64(1);       // rendered frames
+    u64(0);       // render lag frames
+    u32(60);      // fps numerator
+    u32(1);       // denominator
+    return out;
+}
+
+/// Sends `payload` down one end of a pair and returns what the link made of it.
+std::expected<std::optional<lcomp::PreviewEvent>, std::string> decoded(
+    std::span<const std::byte> payload, lipc::Fd attachment = {}) {
+    auto ends = lipc::Channel::pair();
+    REQUIRE_MSG(ends.has_value(), "{}", ends.error());
+    lcomp::PreviewLink link{std::move(ends->first)};
+    if (attachment.get() >= 0) {
+        const int raw = attachment.get();
+        const auto sent = ends->second.send(payload, std::span<const int>(&raw, 1));
+        REQUIRE_MSG(sent.has_value(), "{}", sent.error());
+    } else {
+        const auto sent = ends->second.send(payload);
+        REQUIRE_MSG(sent.has_value(), "{}", sent.error());
+    }
+    return link.receive(1000);
+}
+
+LTEST_CASE(a_frame_says_what_format_its_pixels_are_in) {
+    const auto canvas = ldoc::Id::generate();
+    // 8-bit, which is what every frame is today: accepted, and reported as such rather than
+    // left to be inferred from the stride. The memfd is what a real frame carries; without one
+    // the decoder refuses it before it ever reaches the format.
+    auto memory = lipc::make_memfd("preview-format-8", 16u * 2u);
+    REQUIRE_MSG(memory.has_value(), "{}", memory.error());
+    auto event = decoded(frame_message(canvas, 4, 2, 16, 0), std::move(*memory));
+    REQUIRE_MSG(event.has_value(), "{}", event.error());
+    REQUIRE(event->has_value());
+    CHECK_EQ((*event)->kind, lcomp::PreviewEvent::Kind::Frame);
+    CHECK_EQ((*event)->frame.format, lcomp::PixelFormat::Rgba8);
+    CHECK_EQ(lcomp::bytes_per_pixel(lcomp::PixelFormat::Rgba8), 4u);
+    CHECK_EQ(lcomp::bytes_per_pixel(lcomp::PixelFormat::Rgba16), 8u);
+}
+
+LTEST_CASE(a_frame_in_a_format_this_build_does_not_know_is_refused) {
+    // The point of the field. An older build must not read a newer format's pixels at the wrong
+    // width and show a plausible-looking wrong picture; it must say it cannot.
+    const auto event = decoded(frame_message(ldoc::Id::generate(), 4, 2, 16, 200));
+    CHECK(!event.has_value());
+    if (!event.has_value())
+        CHECK(event.error().contains("pixel format"));
+}
+
+LTEST_CASE(the_stride_rule_follows_the_format_rather_than_a_constant_four) {
+    const auto canvas = ldoc::Id::generate();
+    // 16 bytes is a legal row for four 8-bit pixels and half a row for four 16-bit ones. The
+    // same stride must therefore be accepted in one format and refused in the other; checking
+    // against a constant 4 bytes would accept both.
+    const auto narrow = decoded(frame_message(canvas, 4, 2, 16, 1));
+    CHECK(!narrow.has_value());
+    if (!narrow.has_value())
+        CHECK(narrow.error().contains("stride"));
+
+    // Wide enough for 16-bit, with a memfd to map, so it gets past the stride check and is
+    // accepted as a frame.
+    auto memory = lipc::make_memfd("preview-format-check", 32u * 2u);
+    REQUIRE_MSG(memory.has_value(), "{}", memory.error());
+    const auto wide = decoded(frame_message(canvas, 4, 2, 32, 1), std::move(*memory));
+    REQUIRE_MSG(wide.has_value(), "{}", wide.error());
+    REQUIRE(wide->has_value());
+    CHECK_EQ((*wide)->frame.format, lcomp::PixelFormat::Rgba16);
+    CHECK_EQ((*wide)->frame.stride, 32u);
 }
 
 int main() {

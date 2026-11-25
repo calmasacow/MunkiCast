@@ -21,6 +21,9 @@
 #include <span>
 #ifndef _WIN32
 #include <spawn.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -161,6 +164,7 @@ struct Slot {
     std::shared_ptr<void> view;
     std::int32_t width = 0;
     std::int32_t height = 0;
+    std::uint32_t stride = 0;
     bool immutable = false;
 };
 
@@ -188,7 +192,8 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
             }
         }
         if (immutable || slot == nullptr || slot->immutable || !slot->view ||
-            slot->width != picture.width || slot->height != picture.height) {
+            slot->width != picture.width || slot->height != picture.height ||
+            slot->stride != picture.stride) {
             const std::string name = "preview-" + id;
             auto created = lipc::make_shared_memory(name.c_str(), pixels.size());
             if (!created)
@@ -207,6 +212,7 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
             });
             slot->width = picture.width;
             slot->height = picture.height;
+            slot->stride = picture.stride;
             slot->immutable = immutable;
             fresh = true;
         }
@@ -222,7 +228,7 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
     }
 
     std::vector<std::byte> payload;
-    payload.reserve(1 + lc::kUlidLength + 4 + 4 + 4 + 1 + 4 + 8 + 8 + 4 + 4);
+    payload.reserve(1 + lc::kUlidLength + 4 + 4 + 4 + 1 + 1 + 4 + 8 + 8 + 4 + 4);
     payload.push_back(static_cast<std::byte>(Kind::Frame));
     for (char c : id)
         payload.push_back(static_cast<std::byte>(c));
@@ -234,6 +240,10 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
     append_u32(payload, wire_h);
     append_u32(payload, have_pixels ? picture.stride : 0u);
     payload.push_back(static_cast<std::byte>(picture.status));
+    // After the status, before the counters: the format the pixels are in. A reader that does not
+    // know the value refuses the frame, which is the whole reason it is sent rather than inferred
+    // -- 16-bit pixels read as 8-bit ones would be a plausible-looking wrong picture.
+    payload.push_back(static_cast<std::byte>(picture.format));
     append_u32(payload, static_cast<std::uint32_t>(picture.gaps.size()));
     append_u64(payload, picture.render_ns);
     append_u64(payload, picture.rendered_frames);
@@ -558,6 +568,13 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
     if (status_byte > static_cast<unsigned>(PictureStatus::Unsupported))
         return std::unexpected(
             std::string{"a frame arrived with a status this build does not know"});
+    if (at >= payload.size())
+        return std::unexpected(std::string{"a frame arrived without its pixel format"});
+    const auto format_byte = std::to_integer<unsigned>(payload[at++]);
+    if (format_byte > static_cast<unsigned>(PixelFormat::Rgba16))
+        return std::unexpected(
+            std::string{"a frame arrived in a pixel format this build does not know"});
+    const auto format = static_cast<PixelFormat>(format_byte);
     std::uint32_t gaps = 0;
     if (!take_u32(payload, at, gaps))
         return std::unexpected(std::string{"a frame's gap count was cut short"});
@@ -578,6 +595,7 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
     event.frame.width = static_cast<std::int32_t>(width);
     event.frame.height = static_cast<std::int32_t>(height);
     event.frame.stride = stride;
+    event.frame.format = format;
     event.frame.status = static_cast<PictureStatus>(status_byte);
     event.frame.gaps = gaps;
     event.frame.render_ns = render_ns;
@@ -592,7 +610,10 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
     if (width > static_cast<std::uint32_t>(kMaxPreviewEdge) ||
         height > static_cast<std::uint32_t>(kMaxPreviewEdge))
         return std::unexpected(std::string{"a frame is larger than this preview will map"});
-    if (stride < width * 4u || height > (std::numeric_limits<std::size_t>::max() / stride))
+    // The stride rule is per-format now, not a constant 4 bytes: a 16-bit frame needs twice the
+    // row, and checking it against 4 would accept a row half the size it must be.
+    if (stride < width * bytes_per_pixel(format) ||
+        height > (std::numeric_limits<std::size_t>::max() / stride))
         return std::unexpected(std::string{"a frame's stride does not fit its width"});
     const std::size_t need = static_cast<std::size_t>(stride) * static_cast<std::size_t>(height);
     if (borrow_immutable_ && need > 128ull * 1024 * 1024)
@@ -1145,6 +1166,23 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
     }
 }
 
+std::filesystem::path worker_executable(const std::filesystem::path& build_path) {
+#ifdef __APPLE__
+    std::uint32_t size = 0;
+    (void)_NSGetExecutablePath(nullptr, &size);
+    std::vector<char> buffer(size);
+    if (_NSGetExecutablePath(buffer.data(), &size) == 0) {
+        std::error_code error;
+        const auto executable = std::filesystem::canonical(buffer.data(), error);
+        if (!error) {
+            const auto adjacent = executable.parent_path() / build_path.filename();
+            if (std::filesystem::is_regular_file(adjacent, error)) return adjacent;
+        }
+    }
+#endif
+    return build_path;
+}
+
 #ifndef _WIN32
 std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& exe,
                                                  lipc::Resource child_end) {
@@ -1165,10 +1203,30 @@ std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& ex
 
     if (const int rc = ::posix_spawn_file_actions_adddup2(&actions, child_end.get(), 3); rc != 0)
         return std::unexpected(std::format("dup2: {}", std::strerror(rc)));
+#ifdef __APPLE__
+    for (int fd = 0; fd < 3; ++fd) {
+        if (::fcntl(fd, F_GETFD) >= 0) {
+            if (const int rc = ::posix_spawn_file_actions_addinherit_np(&actions, fd); rc != 0)
+                return std::unexpected(std::format("inherit standard descriptor: {}", std::strerror(rc)));
+        }
+    }
+#else
     if (const int rc = ::posix_spawn_file_actions_addclosefrom_np(&actions, 4); rc != 0)
         return std::unexpected(std::format("closefrom: {}", std::strerror(rc)));
+#endif
+    posix_spawnattr_t attributes;
+    if (const int rc = ::posix_spawnattr_init(&attributes); rc != 0)
+        return std::unexpected(std::format("spawn attributes: {}", std::strerror(rc)));
+    struct Attributes {
+        posix_spawnattr_t* value;
+        ~Attributes() { ::posix_spawnattr_destroy(value); }
+    } attributes_guard{&attributes};
+#ifdef __APPLE__
+    if (const int rc = ::posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT); rc != 0)
+        return std::unexpected(std::format("spawn close-on-exec: {}", std::strerror(rc)));
+#endif
 
-    std::string path = exe.string();
+    std::string path = worker_executable(exe).string();
     std::vector<std::string> owned;
     for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
         const std::string_view item{*entry};
@@ -1185,7 +1243,7 @@ std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& ex
     char* argv[] = {path.data(), nullptr};
 
     pid_t pid = 0;
-    const int rc = ::posix_spawn(&pid, path.c_str(), &actions, nullptr, argv, envp.data());
+    const int rc = ::posix_spawn(&pid, path.c_str(), &actions, &attributes, argv, envp.data());
     if (rc != 0)
         return std::unexpected(std::format("could not start the renderer: {}", std::strerror(rc)));
     return pid;

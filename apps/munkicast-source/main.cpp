@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "alpha_video.hpp"
+#ifdef __APPLE__
+#include "file_audio.hpp"
+#endif
 #ifndef _WIN32
 #include "decklink.hpp"
 #else
@@ -46,6 +49,7 @@
 #include <cstring>
 #include <lcapture/audio.hpp>
 #include <lcomp/preview.hpp>
+#include <lcomp/text_metrics.hpp>
 #include <mutex>
 #include <thread>
 #ifndef _WIN32
@@ -78,9 +82,17 @@ class Content : public QObject {
     std::string countdown_last_;
     /// The longest caption this timer can ever show, which is what its font size is fitted to.
     /// Settled once per configure so that the size cannot change while it counts.
-    QString countdown_widest_;
     std::unique_ptr<QMovie> movie_;
     std::unique_ptr<QAudioBufferOutput> audio_;
+#ifdef __APPLE__
+    std::unique_ptr<FileAudio> file_audio_;
+    bool native_playing_ = false;
+    qint64 native_offset_ = 0;
+    qint64 native_position() const {
+        return native_offset_ + (native_playing_ && media_position_clock_.isValid() ?
+            media_position_clock_.elapsed() : 0);
+    }
+#endif
     std::vector<float> audio_pending_;
     std::mutex audio_mu_;
 #ifndef _WIN32
@@ -140,6 +152,10 @@ class Content : public QObject {
     void publish(const QImage& image) {
         valid_ = !image.isNull();
         if (valid_ && !active_ && flag("restartOnActivate", true)) {
+#ifdef __APPLE__
+            native_playing_ = false;
+            native_offset_ = 0;
+#endif
             if (player_) player_->pause();
             if (alpha_) alpha_->pause();
 
@@ -156,7 +172,8 @@ class Content : public QObject {
                        source_.type == "source.v4l2" || source_.type == "source.blackmagic" ||
                        source_.type == "source.window" || source_.type == "source.game" ||
 #endif
-                       source_.type == "source.media" || source_.type == "source.playlist")) {
+                       source_.type == "source.media" || source_.type == "source.playlist" ||
+                       source_.type == "source.text")) {
             image_ = image.convertToFormat(QImage::Format_RGBA8888);
             dirty = true;
             return;
@@ -219,6 +236,9 @@ class Content : public QObject {
 
     void play_file() try {
         media_position_clock_.invalidate();
+#ifdef __APPLE__
+        file_audio_.reset();
+#endif
         alpha_.reset();
 
         movie_.reset();
@@ -274,6 +294,36 @@ class Content : public QObject {
             movie_->start();
             return;
         }
+#ifdef __APPLE__
+        if (!allow_player_) { waiting_for_player_ = true; return; }
+        waiting_for_player_ = false;
+        auto decoded = std::make_unique<AlphaVideo>();
+        if (decoded->open(path, false)) alpha_ = std::move(decoded);
+        const double speed = std::clamp(number("speedPercent", 100), 25, 400) / 100.0;
+        native_playing_ = true;
+        native_offset_ = 0;
+        media_position_clock_.start();
+        auto position = [this, speed] {
+            return static_cast<qint64>(static_cast<double>(native_position()) * speed);
+        };
+        file_audio_.reset();
+        if ((!alpha_ || alpha_->has_audio()) && ldoc::has_audio(source_)) {
+            auto audio = std::make_unique<FileAudio>();
+            if (!audio->open(path, speed, position, [this](auto samples) { append_audio(samples); },
+                             alpha_ ? std::function<void()>{} : finished))
+                throw std::runtime_error("Media audio decoder could not open.");
+            file_audio_ = std::move(audio);
+        }
+        // ponytail: native media uses CPU FFmpeg decoding; add VideoToolbox after pixel parity.
+        if (alpha_) alpha_->start(speed, position, [this](const QImage& image) { publish(image); }, finished);
+        else {
+            if (!file_audio_) throw std::runtime_error("Media file has no supported audio or video.");
+            QImage silence(size_, QImage::Format_RGBA8888);
+            silence.fill(Qt::transparent);
+            publish(silence);
+        }
+        return;
+#else
         if (suffix == "webm") {
             auto alpha = std::make_unique<AlphaVideo>();
             if (alpha->open(path))
@@ -307,7 +357,7 @@ class Content : public QObject {
             alpha_->start(
                 player_->playbackRate(), [this] { return media_position(); },
                 [this](const QImage& image) { publish(image); }, finished);
-
+#endif
     } catch (const std::exception& error) {
         qWarning("media source: %s", error.what());
         alpha_.reset();
@@ -330,7 +380,9 @@ class Content : public QObject {
         format.setChannelCount(2);
         format.setSampleFormat(QAudioFormat::Float);
         audio_ = std::make_unique<QAudioBufferOutput>(format);
+#ifndef __APPLE__
         player_->setAudioBufferOutput(audio_.get());
+#endif
         connect(player_.get(), &QMediaPlayer::tracksChanged, this, [this] {
             const bool alpha = bool(alpha_);
             player_->setActiveVideoTrack(alpha || player_->videoTracks().isEmpty() ? -1 : 0);
@@ -547,7 +599,8 @@ class Content : public QObject {
     }
 
     /// Draw a caption giving every digit the same advance, so a clock does not move as its
-    /// digits change.
+    /// digits change. Only when the operator ticked "Force fixed-width", and only while the
+    /// timer is counting -- an end message has no ticking digits.
     ///
     /// A proportional face draws "1" narrower than "8", and most of the faces actually
     /// installed on a Linux box -- Liberation Sans among them -- carry no `tnum` table to ask
@@ -555,23 +608,12 @@ class Content : public QObject {
     /// width of the widest digit in this face and centred in it, while everything that is not
     /// a digit keeps its natural advance. Nothing is required of the font.
     ///
-    /// Single-line only, which is what a countdown is. Anything with a newline in it falls back
-    /// to ordinary layout, because wrapping is Qt's job and not worth reimplementing here.
-    static void draw_monospaced_digits(QPainter& painter, const QRect& box, int flags,
+    static void draw_levelled_digits(QPainter& painter, const QRect& box, int flags,
                                        const QString& text) {
-        const QFontMetrics first(painter.font());
-        // Only a caption that fits on one line is laid out by hand. An end message is prose
-        // that wraps, and wrapping is Qt's job; it also has no digits ticking in it, so there
-        // is nothing here for it to gain.
-        if (text.contains(QLatin1Char('\n')) ||
-            first.boundingRect(box, flags, text).height() > first.height()) {
-            painter.drawText(box, flags, text);
-            return;
-        }
         const QFontMetrics metrics = painter.fontMetrics();
-        int cell = 0;
-        for (char digit = '0'; digit <= '9'; ++digit)
-            cell = std::max(cell, metrics.horizontalAdvance(QLatin1Char(digit)));
+        // The same cell the surface was measured with, from the same function, so the drawing
+        // cannot be wider than the surface it is drawn into.
+        const int cell = lcomp::digit_cell(painter.font());
         int total = 0;
         for (const QChar c : text)
             total += c.isDigit() ? cell : metrics.horizontalAdvance(c);
@@ -590,37 +632,9 @@ class Content : public QObject {
         }
     }
 
-    /// The longest caption this timer can produce, used to fit the font once rather than per
-    /// frame.
-    ///
-    /// Taken by asking the formatter itself at the two extremes -- the full period, and the
-    /// end -- rather than by reasoning about digit counts, so a format string, an end message
-    /// and the display-unit checkboxes are all accounted for without this having to know how
-    /// any of them work.
-    QString widest_countdown_caption() {
-        if (!flag("countdown.enabled", false))
-            return QString::fromStdString(text("text"));
-        auto probe = source_.settings;
-        probe["countdown.running"] = false;
-        probe["countdown.elapsedMs"] = std::int64_t{0};
-        QString widest;
-        const auto consider = [&](const std::string& candidate) {
-            const auto text = QString::fromStdString(candidate);
-            if (text.size() > widest.size())
-                widest = text;
-        };
-        // Full period, one tick in, and the end -- which covers the widest the digits get and
-        // the end message, whichever is longer.
-        consider(lcomp::countdown(probe, 0).text);
-        probe["countdown.elapsedMs"] = std::int64_t{1000};
-        consider(lcomp::countdown(probe, 0).text);
-        probe["countdown.elapsedMs"] = lcomp::countdown_period_ms(probe);
-        consider(lcomp::countdown(probe, 0).text);
-        return widest;
-    }
-
     void draw_text() {
-        auto label = text("text");
+        const std::int64_t now = countdown_epoch_ + countdown_clock_.elapsed();
+        const bool counting = flag("countdown.enabled", false);
         QColor colour(Qt::white);
         auto it = source_.settings.find("color");
         if (it != source_.settings.end())
@@ -628,80 +642,54 @@ class Content : public QObject {
                 auto bytes = rgba->to_srgb8();
                 colour = QColor(bytes[0], bytes[1], bytes[2], bytes[3]);
             }
-        if (flag("countdown.enabled", false)) {
-            const auto value = lcomp::countdown(source_.settings,
-                                                countdown_epoch_ + countdown_clock_.elapsed());
-            label = value.text;
+        if (counting) {
+            const auto value = lcomp::countdown(source_.settings, now);
             // A colour rule overrides the source's own colour, which is what makes "red under
-            // ten seconds" mean anything.
+            // ten seconds" mean anything. This and the string are the whole of what a countdown
+            // changes about a text source -- the face, the size, the spacing and the layout all
+            // come from the text source itself.
             if (value.has_colour) {
                 const auto bytes = value.colour.to_srgb8();
                 colour = QColor(bytes[0], bytes[1], bytes[2], bytes[3]);
             }
-            if (label == countdown_last_) return;
-            countdown_last_ = label;
+            // Skipped only when nothing about the drawing would change. The caption is the
+            // usual case -- a timer ticks four times a second and the string changes once --
+            // but the fixed-width setting and the colour are part of the picture too, so a
+            // toggle that leaves the digits reading the same must still repaint. Keyed on all
+            // three rather than the string alone, which is what made Force fixed-width look
+            // dead until the next tick that happened to change a digit.
+            const auto stamp = value.text + (lcomp::fixed_width_digits(source_.settings,
+                                                                       value.ended)
+                                                 ? "\x01" : "\x02") +
+                               colour.name(QColor::HexArgb).toStdString();
+            if (stamp == countdown_last_) return;
+            countdown_last_ = stamp;
         }
-        QImage image(size_, QImage::Format_RGBA8888);
+        // The surface is whatever the laid-out text measures, not a fixed resolution the
+        // operator also has to set. A text layer drawn larger than a fixed surface was scaled
+        // up, which measured 3.1x softer glyph edges at 4K (4.24 px against 1.35) -- and the
+        // softness followed the surface-to-drawn ratio, so it was there at every type size.
+        //
+        // Measured in `lcomp::text_surface` rather than here, because the shell has to put
+        // selection handles around this same rectangle and a second copy of the measurement is
+        // a second answer.
+        const auto surface = lcomp::text_surface(source_.settings, now);
+        const QString drawn = lcomp::text_shown(source_.settings, now);
+        const int flags = lcomp::text_flags(source_.settings);
+        QImage image(surface.bounds.size(), QImage::Format_RGBA8888);
         image.fill(Qt::transparent);
         QPainter painter(&image);
-        QFont font(QString::fromStdString(text("font", "Sans")));
-        const int chosen = std::clamp(number("size", 48), 1, 1024);
-        font.setPixelSize(chosen);
-        const bool counting = flag("countdown.enabled", false);
-        if (counting) {
-            // Ask for tabular figures where the face has them. Many do not -- Liberation Sans,
-            // which is what "Sans" resolves to on a typical Linux box, has no `tnum` table and
-            // genuinely narrower ones -- so this is an optimisation, not the fix. The fix is
-            // the fixed-advance drawing below, which needs no cooperation from the font.
-            font.setFeature(QFont::Tag("tnum"), 1);
-            font.setFeature(QFont::Tag("lnum"), 1);
-        }
-        painter.setFont(font);
+        painter.setFont(surface.font);
         painter.setPen(colour);
-        const auto align = text("alignment", "Left");
-        const int flags = Qt::TextWordWrap | Qt::AlignTop |
-                          (align == "Right"    ? Qt::AlignRight
-                           : align == "Centre" ? Qt::AlignHCenter
-                                               : Qt::AlignLeft);
-        const QString drawn = QString::fromStdString(label);
-        // An end message is prose where the time was digits, so it is routinely wider than the
-        // box that fitted "00:15" -- and the source is sized by its own width/height, not by
-        // what it happens to be saying. Shrink to fit rather than clipping the message: a
-        // "BACK SOON" with the N cut off is worse than a slightly smaller one.
-        //
-        // Measured against the *widest* the timer will ever be rather than against this frame,
-        // so the size is a property of the timer and not of the digits showing right now --
-        // otherwise every tick that changed the width would pick a new size and the whole
-        // caption would resize under the viewer.
-        const QString widest = counting ? countdown_widest_ : drawn;
-        // Measured the way it will be drawn: the fixed-advance layout below is wider than
-        // Qt's own for a proportional face, so fitting against Qt's measure would still clip.
-        const auto measure = [&] {
-            QRect needed = painter.boundingRect(image.rect(), flags, widest);
-            if (counting && !widest.contains(QLatin1Char('\n'))) {
-                const QFontMetrics metrics = painter.fontMetrics();
-                int cell = 0;
-                for (char digit = '0'; digit <= '9'; ++digit)
-                    cell = std::max(cell, metrics.horizontalAdvance(QLatin1Char(digit)));
-                int total = 0;
-                for (const QChar c : widest)
-                    total += c.isDigit() ? cell : metrics.horizontalAdvance(c);
-                needed.setWidth(std::max(needed.width(), total));
-            }
-            return needed;
-        };
-        QRect needed = measure();
-        for (int size = chosen;
-             size > 6 && (needed.height() > image.height() || needed.width() > image.width());
-             size = size * 9 / 10) {
-            font.setPixelSize(size * 9 / 10);
-            painter.setFont(font);
-            needed = measure();
-        }
-        if (counting)
-            draw_monospaced_digits(painter, image.rect(), flags, drawn);
+        // Qt's bounding rect can report a left or top bearing, so the drawing origin is offset
+        // by it rather than assumed to be zero: a face with a negative left bearing would
+        // otherwise have its first glyph clipped by exactly that much.
+        const QRect box(-surface.bounds.left(), -surface.bounds.top(), surface.bounds.width(),
+                        surface.bounds.height());
+        if (surface.fixed_digits)
+            draw_levelled_digits(painter, box, flags, drawn);
         else
-            painter.drawText(image.rect(), flags, drawn);
+            painter.drawText(box, flags, drawn);
         painter.end();
         publish(image);
     }
@@ -710,6 +698,10 @@ class Content : public QObject {
         if (active_ == active) return;
         active_ = active;
         if (!flag("restartOnActivate", true)) return;
+#ifdef __APPLE__
+        native_playing_ = active;
+        native_offset_ = 0;
+#endif
         if (active) {
             media_position_clock_.start();
             if (player_) player_->play();
@@ -742,6 +734,10 @@ class Content : public QObject {
             activate(active);
             if (waiting_for_player_ && allow_player_) play_file();
             if (restarted) {
+#ifdef __APPLE__
+                native_playing_ = active_ || !flag("restartOnActivate", true);
+                native_offset_ = 0;
+#endif
                 media_position_clock_.start();
                 if (player_) { player_->setPosition(0); if (active_) player_->play(); }
                 if (alpha_)
@@ -761,6 +757,9 @@ class Content : public QObject {
         alpha_.reset();
 
         movie_.reset();
+#ifdef __APPLE__
+        file_audio_.reset();
+#endif
 #ifndef _WIN32
         decklink_.reset();
 #else
@@ -793,7 +792,6 @@ class Content : public QObject {
         index_ = 0;
         publish({});
         if (source.type == "source.text") {
-            countdown_widest_ = widest_countdown_caption();
             draw_text();
             if (flag("countdown.enabled", false)) countdown_timer_.start(100);
 #ifndef _WIN32

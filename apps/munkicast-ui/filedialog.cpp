@@ -3,6 +3,25 @@
 
 #include "filedialog.hpp"
 
+#ifdef __APPLE__
+#include <QFileDialog>
+
+namespace munkicast::ui {
+QString FileDialog::pick(const QString& title, const QString& path, bool images) {
+    last_error_.clear();
+    return QFileDialog::getOpenFileName(nullptr, title, path,
+        images ? tr("Images (*.png *.jpg *.jpeg *.webp);;All files (*)") : QString{});
+}
+QString FileDialog::directory(const QString& title, const QString& path) {
+    last_error_.clear();
+    return QFileDialog::getExistingDirectory(nullptr, title, path);
+}
+QString FileDialog::saveFile(const QString& title, const QString& path) {
+    last_error_.clear();
+    return QFileDialog::getSaveFileName(nullptr, title, path);
+}
+} // namespace munkicast::ui
+#else
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -237,3 +256,5 @@ QString FileDialog::choose(const QString& title, const QString& currentPath, boo
 }
 
 } // namespace munkicast::ui
+
+#endif

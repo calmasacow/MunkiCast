@@ -40,6 +40,11 @@ public:
     static std::unique_ptr<ScreenCapture> open(rhi::VkCtx& device, const std::string& connector,
                                                bool with_cursor, std::string& error, bool window = false);
 
+#ifdef __APPLE__
+    static std::unique_ptr<ScreenCapture> open(const std::string& connector, bool with_cursor,
+                                               std::string& error);
+    [[nodiscard]] std::string last_error() const;
+#endif
     ~ScreenCapture();
     ScreenCapture(const ScreenCapture&) = delete;
     ScreenCapture& operator=(const ScreenCapture&) = delete;

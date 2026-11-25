@@ -35,6 +35,12 @@ ldoc::Node bound_to(const ldoc::Source& source) {
     return node;
 }
 
+/// Geometry as a fraction of a square canvas of `edge` pixels, which is what the document
+/// stores (ADR-0070). The tests below name pixels, because a pixel is what they then assert on.
+ldoc::Vec2 of_canvas(int edge, double x, double y) {
+    return {x / static_cast<double>(edge), y / static_cast<double>(edge)};
+}
+
 /// A project whose one canvas is `edge` pixels square and whose program scene is `scene`.
 ldoc::Project show(int edge, ldoc::Scene scene, std::vector<ldoc::Source> sources = {}) {
     ldoc::Project project = ldoc::make_default_project("show");
@@ -253,7 +259,7 @@ LTEST_CASE(group_transform_places_its_children_as_one_picture) {
     auto group = ldoc::make_node(ldoc::NodeKind::Group, "Scaled group");
     std::get<ldoc::GroupData>(group.data).children = {bound_to(red)};
     group.transform.pivot = {0, 0};
-    group.transform.position = {1, 1};
+    group.transform.position = of_canvas(4, 1, 1);
     group.transform.scale = {0.5, 0.5};
     auto scene = scene_named("Scene");
     scene.roots = {group};
@@ -270,7 +276,7 @@ LTEST_CASE(contain_letterboxes_a_colour) {
     ldoc::Source red = colour_source(255, 0, 0, 4, 2);
     ldoc::Node node = bound_to(red);
     node.layout.fit = ldoc::FitMode::Contain;
-    node.layout.size = {4.0, 4.0};
+    node.layout.size = of_canvas(4, 4.0, 4.0);
     ldoc::Scene scene = scene_named("Scene");
     scene.roots = {node};
     ldoc::Project project = show(4, scene, {red});
@@ -339,7 +345,10 @@ LTEST_CASE(a_precomp_draws_the_other_scene_and_a_cycle_stops) {
 
     ldoc::Node pre = ldoc::make_node(ldoc::NodeKind::Precomp, "Inner");
     std::get<ldoc::PrecompData>(pre.data).scene = inner.id;
-    std::get<ldoc::PrecompData>(pre.data).size = {4.0, 4.0};
+    // The whole canvas, which is what {1, 1} means now that a precomp's surface is a fraction
+    // of the one it is drawn into (ADR-0070). An identical surface is what lets the plan below
+    // flatten the precomp instead of allocating one.
+    std::get<ldoc::PrecompData>(pre.data).size = {1.0, 1.0};
     ldoc::Scene outer = scene_named("Outer");
     outer.roots = {pre};
 
@@ -484,7 +493,7 @@ LTEST_CASE(an_image_that_cannot_be_read_leaves_what_is_behind_it) {
 LTEST_CASE(a_quarter_turn_and_a_flip_are_drawn_and_a_slant_is_not) {
     ldoc::Source red = colour_source(255, 0, 0, 4, 2);
     ldoc::Node card = bound_to(red);
-    card.transform.position = {2.0, 3.0};
+    card.transform.position = of_canvas(8, 2.0, 3.0);
     card.transform.rotation_deg = 90.0;
     ldoc::Scene scene = scene_named("Scene");
     scene.roots = {card};
@@ -529,13 +538,17 @@ LTEST_CASE(a_quarter_turn_and_a_flip_are_drawn_and_a_slant_is_not) {
 
     ldoc::Node plain = bound_to(red);
     GapReason why = GapReason::NoSize;
-    const auto solved = lcomp::solve_drawn_rect(plain, 4.0, 2.0, true, 0.0, 0.0, 2.0, 1.0);
+    // The handles' round trip: solve for a rectangle in pixels, write back what the solver
+    // returns -- which is in the stored unit, fractions of the 8-pixel canvas (ADR-0070) -- and
+    // the fit math has to hand back the rectangle that was asked for.
+    const auto solved =
+        lcomp::solve_drawn_rect(plain, 8.0, 8.0, 4.0, 2.0, true, 0.0, 0.0, 2.0, 1.0);
     REQUIRE(solved.has_value());
     CHECK(std::abs(solved->scale_x - 0.5) < 1e-9);
     CHECK(std::abs(solved->scale_y - 0.5) < 1e-9);
     plain.transform.position = {solved->x, solved->y};
     plain.transform.scale = {solved->scale_x, solved->scale_y};
-    const auto frame = lcomp::drawn_frame(plain, 4.0, 2.0, true, why);
+    const auto frame = lcomp::drawn_frame(plain, 8.0, 8.0, 4.0, 2.0, true, why);
     REQUIRE(frame.has_value());
     CHECK(std::abs(frame->x) < 1e-6);
     CHECK(std::abs(frame->y) < 1e-6);
@@ -725,7 +738,7 @@ LTEST_CASE(extreme_placement_is_bounded_before_integer_conversion_or_axis_alloca
     auto scene = scene_named("extreme transform");
     auto node = bound_to(screen);
     node.layout.fit = ldoc::FitMode::Stretch;
-    node.layout.size = {1e7, 1e7};
+    node.layout.size = of_canvas(4, 1e7, 1e7);
     scene.roots = {node};
     auto project = show(4, scene, {screen});
     const auto pixels = flat_bgra(4, 4, 13, 117, 231);
@@ -746,7 +759,7 @@ LTEST_CASE(cropping_samples_only_the_retained_source_pixels) {
     auto node = bound_to(source);
     node.layout.crop = {1, 0, 1, 0};
     node.layout.fit = ldoc::FitMode::Stretch;
-    node.layout.size = {4, 4};
+    node.layout.size = of_canvas(4, 4, 4);
     scene.roots = {node};
     auto project = show(4, scene, {source});
     const std::vector<std::uint8_t> pixels = {0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255};
@@ -792,6 +805,55 @@ LTEST_CASE(source_clones_follow_shared_inputs_and_keep_independent_filters) {
     CHECK_EQ(image.gaps.front().reason, GapReason::NoSource);
 }
 
+LTEST_CASE(a_clone_of_a_scene_draws_that_scene_and_carries_its_own_filters) {
+    // Nesting a scene inside a scene is what a precomp does, and OBS offers scenes in the same
+    // list as sources, so a clone naming a scene has to draw rather than be refused. A real
+    // collection had six of these land as unsupported placeholders.
+    auto inner_colour = colour_source(0, 255, 0, 4, 4);
+    auto inner = scene_named("Inner");
+    inner.roots = {bound_to(inner_colour)};
+
+    auto clone = colour_source(0, 0, 0, 4, 4);
+    clone.type = "source.clone";
+    clone.settings["target"] = inner.id.to_string();
+
+    auto outer = scene_named("Outer");
+    outer.roots = {bound_to(clone)};
+
+    auto project = show(4, outer, {inner_colour, clone});
+    inner.canvas = project.canvases[0].id;
+    project.scenes.push_back(inner);
+
+    auto image = lcomp::composite_canvas(project, project.canvases[0].id);
+    REQUIRE(image.gaps.empty());
+    CHECK_EQ(pixel(image, 0, 0), std::tuple(0, 255, 0, 255));
+
+    // The clone's own filters apply on top of the scene, which is what makes "the same scene,
+    // cropped differently" a thing an operator can build.
+    ldoc::Effect correction;
+    correction.id = ldoc::Id::generate();
+    correction.type = "filter.color-correction";
+    correction.params["brightness"] = -0.5;
+    project.sources[1].effects = {correction};
+    image = lcomp::composite_canvas(project, project.canvases[0].id);
+    REQUIRE(image.gaps.empty());
+    CHECK(std::get<1>(pixel(image, 0, 0)) < 255);
+
+    // A clone pointed at the scene it is drawn inside is a cycle, and is refused rather than
+    // recursed. `clone_scene` bounds the walk; the precomp path bounds the draw.
+    project.sources[1].effects.clear();
+    project.sources[1].settings["target"] = outer.id.to_string();
+    image = lcomp::composite_canvas(project, project.canvases[0].id);
+    REQUIRE(!image.gaps.empty());
+    CHECK_EQ(image.gaps.front().reason, GapReason::Cycle);
+
+    // A target that is neither a source nor a scene resolves to nothing at all.
+    project.sources[1].settings["target"] = ldoc::Id::generate().to_string();
+    image = lcomp::composite_canvas(project, project.canvases[0].id);
+    REQUIRE(!image.gaps.empty());
+    CHECK_EQ(image.gaps.front().reason, GapReason::NoSource);
+}
+
 LTEST_CASE(source_clones_share_capture_identity_and_reject_cycles) {
     auto input = screen_source("DP-1");
     auto clone = input;
@@ -832,3 +894,129 @@ int main(int argc, char** argv) {
 #else
 LTEST_MAIN("composite")
 #endif
+
+LTEST_CASE(an_anchor_says_which_point_of_the_content_the_position_locates) {
+    // Before this field, position was always the content's top-left, so a node at 0.5,0.5 had
+    // its *corner* at the centre of the canvas. pivot does not help: it is what rotation and
+    // scale turn around, and at scale 1 it changes nothing. Measured below, so the two stay
+    // distinguishable.
+    const ldoc::Source red = colour_source(255, 0, 0, 200, 100);
+    ldoc::Node node = bound_to(red);
+    node.layout.fit = ldoc::FitMode::Natural;
+    node.transform.position = {0.5, 0.5};
+    GapReason why = GapReason::NoSize;
+
+    // 1000x1000 space, 200x100 of natural content.
+    const auto at = [&](ldoc::Vec2 anchor) {
+        node.layout.anchor = anchor;
+        return lcomp::drawn_frame(node, 1000.0, 1000.0, 200.0, 100.0, true, why);
+    };
+
+    const auto top_left = at({0.0, 0.0});
+    REQUIRE(top_left.has_value());
+    CHECK(std::abs(top_left->x - 500.0) < 1e-6);
+    CHECK(std::abs(top_left->y - 500.0) < 1e-6);
+
+    // The centre anchor puts the content's middle on the position, so the rectangle starts half
+    // its own size earlier -- 500 - 100 across and 500 - 50 down.
+    const auto centred = at({0.5, 0.5});
+    REQUIRE(centred.has_value());
+    CHECK(std::abs(centred->x - 400.0) < 1e-6);
+    CHECK(std::abs(centred->y - 450.0) < 1e-6);
+    CHECK(std::abs((centred->x + centred->width / 2) - 500.0) < 1e-6);
+    CHECK(std::abs((centred->y + centred->height / 2) - 500.0) < 1e-6);
+
+    const auto bottom_right = at({1.0, 1.0});
+    REQUIRE(bottom_right.has_value());
+    CHECK(std::abs((bottom_right->x + bottom_right->width) - 500.0) < 1e-6);
+    CHECK(std::abs((bottom_right->y + bottom_right->height) - 500.0) < 1e-6);
+
+    // The pivot is a different thing and must stay one: it moves nothing at scale 1.
+    node.layout.anchor = {0.0, 0.0};
+    for (const auto pivot : {ldoc::Vec2{0.0, 0.0}, ldoc::Vec2{0.5, 0.5}, ldoc::Vec2{1.0, 1.0}}) {
+        node.transform.pivot = pivot;
+        const auto frame = lcomp::drawn_frame(node, 1000.0, 1000.0, 200.0, 100.0, true, why);
+        REQUIRE(frame.has_value());
+        CHECK_MSG(std::abs(frame->x - 500.0) < 1e-6, "pivot {},{} moved an unanchored node",
+                  pivot.x, pivot.y);
+    }
+}
+
+LTEST_CASE(the_handle_solver_and_the_drawn_rectangle_agree_about_the_anchor) {
+    // solve_drawn_rect backs the drag handles and is the inverse of drawn_frame. If the two
+    // disagree about the anchor, grabbing a handle moves the node by the anchor offset before
+    // the drag even starts -- so the round trip is checked at every anchor rather than assumed.
+    const ldoc::Source red = colour_source(255, 0, 0, 200, 100);
+    for (const auto anchor : {ldoc::Vec2{0.0, 0.0}, ldoc::Vec2{0.5, 0.5}, ldoc::Vec2{1.0, 1.0},
+                              ldoc::Vec2{0.0, 1.0}}) {
+        ldoc::Node node = bound_to(red);
+        node.layout.fit = ldoc::FitMode::Natural;
+        node.layout.anchor = anchor;
+        const auto solved =
+            lcomp::solve_drawn_rect(node, 800.0, 600.0, 200.0, 100.0, true, 123.0, 45.0, 400.0,
+                                    200.0);
+        REQUIRE_MSG(solved.has_value(), "anchor {},{} refused", anchor.x, anchor.y);
+        node.transform.position = {solved->x, solved->y};
+        node.transform.scale = {solved->scale_x, solved->scale_y};
+        GapReason why = GapReason::NoSize;
+        const auto frame = lcomp::drawn_frame(node, 800.0, 600.0, 200.0, 100.0, true, why);
+        REQUIRE(frame.has_value());
+        CHECK_MSG(std::abs(frame->x - 123.0) < 1e-6, "anchor {},{}: asked x=123, got {}",
+                  anchor.x, anchor.y, frame->x);
+        CHECK_MSG(std::abs(frame->y - 45.0) < 1e-6, "anchor {},{}: asked y=45, got {}", anchor.x,
+                  anchor.y, frame->y);
+        CHECK(std::abs(frame->width - 400.0) < 1e-6);
+        CHECK(std::abs(frame->height - 200.0) < 1e-6);
+    }
+}
+
+LTEST_CASE(natural_content_aligns_against_the_edges_of_a_larger_box) {
+    // What an operator means by "right": the right edge of the content meets the right edge of
+    // the box. Natural fit used to ignore alignment entirely and pin everything to the top-left,
+    // so a caption in a wide box could not be put against an edge at all.
+    const ldoc::Source red = colour_source(255, 0, 0, 200, 100);
+    ldoc::Node node = bound_to(red);
+    node.layout.fit = ldoc::FitMode::Natural;
+    node.transform.position = {0.0, 0.0};
+    // A 1000x1000 box in a 1000x1000 space, holding 200x100 of content: 800 and 900 of slack.
+    node.layout.size = {1.0, 1.0};
+    GapReason why = GapReason::NoSize;
+
+    const auto at = [&](ldoc::Vec2 alignment) {
+        node.layout.alignment = alignment;
+        return lcomp::drawn_frame(node, 1000.0, 1000.0, 200.0, 100.0, true, why);
+    };
+
+    const auto top_left = at({0.0, 0.0});
+    REQUIRE(top_left.has_value());
+    CHECK(std::abs(top_left->x) < 1e-6);
+    CHECK(std::abs(top_left->y) < 1e-6);
+    // The content keeps its own size whatever the box: Natural does not stretch.
+    CHECK(std::abs(top_left->width - 200.0) < 1e-6);
+    CHECK(std::abs(top_left->height - 100.0) < 1e-6);
+
+    const auto centred = at({0.5, 0.5});
+    REQUIRE(centred.has_value());
+    CHECK_MSG(std::abs((centred->x + centred->width / 2) - 500.0) < 1e-6,
+              "centre alignment put the content's middle at {}", centred->x + centred->width / 2);
+    CHECK(std::abs((centred->y + centred->height / 2) - 500.0) < 1e-6);
+
+    const auto bottom_right = at({1.0, 1.0});
+    REQUIRE(bottom_right.has_value());
+    CHECK_MSG(std::abs((bottom_right->x + bottom_right->width) - 1000.0) < 1e-6,
+              "right alignment put the content's right edge at {}",
+              bottom_right->x + bottom_right->width);
+    CHECK(std::abs((bottom_right->y + bottom_right->height) - 1000.0) < 1e-6);
+
+    // And the case every authored node is in: no box means no slack, so alignment moves
+    // nothing. This is what keeps the change invisible to 251 existing natural nodes.
+    node.layout.size = {0.0, 0.0};
+    for (const auto alignment : {ldoc::Vec2{0.0, 0.0}, ldoc::Vec2{0.5, 0.5}, ldoc::Vec2{1.0, 1.0}}) {
+        node.layout.alignment = alignment;
+        const auto frame = lcomp::drawn_frame(node, 1000.0, 1000.0, 200.0, 100.0, true, why);
+        REQUIRE(frame.has_value());
+        CHECK_MSG(std::abs(frame->x) < 1e-6 && std::abs(frame->y) < 1e-6,
+                  "alignment {},{} moved a node with no box to {},{}", alignment.x, alignment.y,
+                  frame->x, frame->y);
+    }
+}

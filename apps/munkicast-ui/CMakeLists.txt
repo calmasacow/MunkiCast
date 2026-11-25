@@ -21,10 +21,13 @@ else()
     set(platform_main main.cpp)
     set(platform_dialog filedialog.cpp)
     set(platform_websocket replaywebsocket.cpp)
-    find_package(Qt6 REQUIRED COMPONENTS DBus QuickShapes)
+    find_package(Qt6 REQUIRED COMPONENTS QuickShapes)
 endif()
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Widgets WebEngineQuick)
 
+if(NOT APPLE AND NOT WIN32)
+    find_package(Qt6 REQUIRED COMPONENTS DBus)
+endif()
 qt_standard_project_setup(REQUIRES 6.5)
 
 qt_add_executable(munkicast-ui
@@ -67,6 +70,19 @@ qt_add_executable(munkicast-ui
     workspace.cpp
     workspace.hpp
 )
+
+if(APPLE)
+    set_target_properties(munkicast-ui PROPERTIES
+        MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/cmake/MunkiCastMacOS.plist.in"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.munkicast.Studio"
+        MACOSX_BUNDLE_BUNDLE_NAME "MunkiCast"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+    install(TARGETS munkicast-ui BUNDLE DESTINATION .)
+    install(TARGETS munkicast-render munkicast-source munkicast-vst
+        RUNTIME DESTINATION munkicast-ui.app/Contents/MacOS)
+endif()
 
 # The QML files live in qml/ rather than beside the C++; QTP0004 generates the extra qmldir
 # that makes a subdirectory a proper part of the module.
@@ -251,7 +267,8 @@ if(NOT WIN32)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SOUP REQUIRED IMPORTED_TARGET libsoup-3.0)
 pkg_check_modules(MSGPACK REQUIRED IMPORTED_TARGET msgpack-c)
-target_link_libraries(munkicast-ui PRIVATE PkgConfig::SOUP PkgConfig::MSGPACK Qt6::DBus Qt6::QuickShapes)
+target_link_libraries(munkicast-ui PRIVATE PkgConfig::SOUP PkgConfig::MSGPACK
+    $<$<NOT:$<BOOL:${APPLE}>>:Qt6::DBus> Qt6::QuickShapes)
 else()
     target_link_libraries(munkicast-ui PRIVATE psapi advapi32 Qt6::WebSockets msgpack-c)
     target_sources(munkicast-ui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/windows.manifest")

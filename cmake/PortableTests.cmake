@@ -21,6 +21,7 @@ foreach(name IN ITEMS command document json journal project_io golden session ac
 endforeach()
 target_compile_definitions(test_golden PRIVATE
     MUNKICAST_TEST_FIXTURES="${CMAKE_CURRENT_LIST_DIR}/../tests/unit/fixtures")
+target_link_libraries(test_golden PRIVATE munkicast::lcomp)
 foreach(name IN ITEMS layout layout_history layout_serialize workspaces dropzone ulid theme)
     add_executable(test_${name} ${CMAKE_CURRENT_LIST_DIR}/../tests/unit/test_${name}.cpp)
     target_include_directories(test_${name} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../tests/unit)

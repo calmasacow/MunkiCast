@@ -4,9 +4,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 -->
 # Native Windows x64 sources
 
-Branch: `feat/windows-x64-port`, based on
-`16158603e233d7880a15a3d16ba99b2bd8d395af` (verified against origin/main).
-Work stays on the feature branch; no merge, tags or release. Linux remains the primary platform
+Branch: `feat/windows-x64-port`, synchronized with `origin/main` at
+`d7f8786e68b7dfd858fbb892780c20921d1b5622`.
+Work stays on the feature branch; no merge into main, tags or release. Linux remains the primary platform
 under ADR-0001. Native Windows source/output parity is implemented below; release qualification and the remaining GPU transport/HDR work are tracked separately.
 
 ## End-to-end scope and implementation
@@ -399,7 +399,7 @@ reads back 3,110,400 bytes instead of 8,294,400 (62.5% less), then enters the ex
 API without CPU color conversion. Previews remain RGBA. Rescaled outputs, non-NV12 encoders
 and CPU composition retain their existing conversion path. The two owned frame buffers and
 asynchronous encoder task remain in use. This is still host transport, not shared GPU surfaces.
-The review did not merge main's document/schema/UI changes into the Windows branch.
+Main's document/schema/UI changes are now merged; synchronization evidence is recorded below.
 
 Runtime negotiation on this run selected Intel Quick Sync H.264, exposing a delayed sequence
 header problem also reproduced with the previously delivered renderer. Headers now travel with
@@ -434,3 +434,44 @@ types, actual Elgato select/apply/live picture, workspace save/reopen and AAC re
 `nv12-native-ui.png` and its source/capture companion images are local evidence. The current
 session exposes no attached desktop displays; screen-capture/projector hardware acceptance
 was not repeated. The stable launch remains `build/windows-x64/package-final/munkicast-ui.exe`.
+
+## Synchronization with main
+
+Merged all 37 incoming main commits through `d7f8786`, preserving the native Windows build,
+capture/audio backends, credential storage, GPU telemetry, projectors, source supervision and
+GPU-to-NV12 encoder path. Main's macOS backend and presets remain platform-specific. Shared
+changes include schema 7 and its forward migrations, fractional geometry, text sizing/anchors,
+countdown fixes, scene clones, source tiles/stills and unsaved settings previews, Companion Clip,
+and explicit preview pixel formats (protocol 14). All four applications must come from this
+build because the preview protocol changed.
+
+The integration retains reusable mapped previews and reallocates them when row stride changes,
+including a synthetic RGBA8/RGBA16 format switch at the same dimensions. A native Windows child
+process now exercises main's project-lock cleanup test without POSIX fork. Darwin's shared-memory
+adapter preserves copied snapshots because that platform cannot seal writes. Cache replacement
+files are retired only after the updated index is successfully written.
+
+`main-sync-configure.log` and `main-sync-build.log` record configure and MSVC build results.
+`main-sync-ctest.log` records 26/26 passing Windows tests, including old-project migrations,
+golden serialization, anchor/handle agreement, scene-clone composition, mixed-format mappings,
+and process-exit lock cleanup. `main-sync-native-ui.log` records the actual Windows UI checking
+all 15 source types, Elgato selection/apply/live pixels, save/reopen and AAC recording.
+`main-sync-native-ui.png` and its capture/source-dialog companion images remain local evidence.
+Linux and macOS runtime/sanitizer acceptance still require their own runners; HDR acceptance
+remains deferred on this machine.
+
+`main-sync-soak.log` records the merged branch's 120-second live HDMI 1920x1080/60 run:
+7,201 encoded frames, 3,636 preview updates and zero reported missed output slots. All video
+frames decoded at the requested dimensions (22,563,901,440 bytes), audio decoded to end of
+stream (46,088,192 float PCM bytes, peak 0.255455). `main-sync-soak-render.log` confirms Quadro
+P1000 composition, runtime-selected NVIDIA H.264 MFT and GPU-converted NV12 input. Zero misses
+describes this run; the qualification threshold remains at least 59 encoded fps.
+
+Fresh portable-stage checks with SDK directories removed from PATH passed:
+`main-sync-portable-product.log` (10 cases), `main-sync-portable-gpu.log` (two cases),
+`main-sync-portable-sources.log` (10 cases, including non-silent browser audio and source-worker
+restarts), `main-sync-portable-ui.log` (all source types, live Elgato and workspace recording),
+and `main-sync-portable-projector.log` (native GPU pixels, resize and Escape). This session has
+working desktop/playback endpoints, so those hardware paths were requalified here. The prior
+missing-playback error path remains covered by the preceding run. Companion's Node checks were
+not run locally because Node and its module dependencies are not installed.

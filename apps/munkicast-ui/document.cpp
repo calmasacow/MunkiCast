@@ -16,6 +16,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <lcomp/text_metrics.hpp>
 #include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -340,14 +341,20 @@ namespace {
 
 const ldoc::Scene* program_scene(const ldoc::Project& project, const ldoc::Id& canvas);
 std::optional<QVariantMap> placed_map(const ldoc::Project& project, const ldoc::Canvas& canvas,
-                                      const ldoc::Node& node);
+                                      const ldoc::Node& node, const ldoc::Vec2& space);
 
-QTransform group_space(const ldoc::Node& group, const ldoc::Canvas& canvas) {
+/// The surface a group's children are composited into, in pixels. A group's own bounds are a
+/// fraction of the space the group sits in (ADR-0070); absent means that space unchanged, which
+/// is what the compositor does with it.
+ldoc::Vec2 group_surface(const ldoc::Node& group, const ldoc::Vec2& space) {
     const auto& data = std::get<ldoc::GroupData>(group.data);
-    const auto size = data.size.value_or(
-        ldoc::Vec2{static_cast<double>(canvas.width), static_cast<double>(canvas.height)});
+    return data.size ? ldoc::Vec2{data.size->x * space.x, data.size->y * space.y} : space;
+}
+
+QTransform group_space(const ldoc::Node& group, const ldoc::Vec2& space) {
+    const auto size = group_surface(group, space);
     lcomp::GapReason why = lcomp::GapReason::NoSize;
-    const auto box = lcomp::drawn_frame(group, size.x, size.y, true, why);
+    const auto box = lcomp::drawn_frame(group, space.x, space.y, size.x, size.y, true, why);
     const auto width = size.x - group.layout.crop.left - group.layout.crop.right;
     const auto height = size.y - group.layout.crop.top - group.layout.crop.bottom;
     if (!box || width <= 0 || height <= 0)
@@ -380,18 +387,39 @@ QTransform group_space(const ldoc::Node& group, const ldoc::Canvas& canvas) {
     return QTransform(x.x(), x.y(), y.x(), y.y(), origin.x(), origin.y());
 }
 
-QTransform parent_space(const ldoc::Scene& scene, const ldoc::Id& id, const ldoc::Canvas& canvas) {
+/// The transform into the space `id` is positioned in, and that space's pixel size.
+///
+/// Both are needed together: a node inside a group is placed against the group's surface, not
+/// against the canvas, so a walk that returned only the transform would leave the caller
+/// multiplying the node's fractions by the wrong size (ADR-0070).
+QTransform parent_space(const ldoc::Scene& scene, const ldoc::Id& id, const ldoc::Canvas& canvas,
+                        ldoc::Vec2* space_out = nullptr) {
     QTransform result;
-    const auto walk = [&](const auto& self, const std::vector<ldoc::Node>& nodes, const QTransform& parent) -> bool {
+    const ldoc::Vec2 canvas_space{static_cast<double>(canvas.width),
+                                  static_cast<double>(canvas.height)};
+    ldoc::Vec2 space = canvas_space;
+    const auto walk = [&](const auto& self, const std::vector<ldoc::Node>& nodes,
+                          const QTransform& parent, const ldoc::Vec2& in) -> bool {
         for (const auto& node : nodes) {
-            if (node.id == id) { result = parent; return true; }
+            if (node.id == id) { result = parent; space = in; return true; }
             if (const auto* children = node.children())
-                if (self(self, *children, group_space(node, canvas) * parent)) return true;
+                if (self(self, *children, group_space(node, in) * parent,
+                         group_surface(node, in)))
+                    return true;
         }
         return false;
     };
-    walk(walk, scene.roots, {});
+    walk(walk, scene.roots, {}, canvas_space);
+    if (space_out)
+        *space_out = space;
     return result;
+}
+
+/// The pixel size of the surface `id` is positioned against.
+ldoc::Vec2 node_space(const ldoc::Scene& scene, const ldoc::Id& id, const ldoc::Canvas& canvas) {
+    ldoc::Vec2 space{static_cast<double>(canvas.width), static_cast<double>(canvas.height)};
+    parent_space(scene, id, canvas, &space);
+    return space;
 }
 
 const ldoc::Canvas* canvas_of(const ldoc::Project& project, const ldoc::Id& id) {
@@ -403,6 +431,27 @@ const ldoc::Canvas* canvas_of(const ldoc::Project& project, const ldoc::Id& id) 
 }
 
 } // namespace
+
+QVariantMap Document::nodeSpace(const QString& sceneId, const QString& nodeId) const {
+    const ldoc::Project& project = session_->project();
+    const auto scene_id = parse_id(sceneId);
+    const auto node_id = parse_id(nodeId);
+    if (!scene_id || !node_id)
+        return {};
+    const ldoc::Scene* scene = project.scene(*scene_id);
+    const ldoc::Canvas* canvas = scene ? canvas_of(project, scene->canvas) : nullptr;
+    if (!scene || !canvas || canvas->width <= 0 || canvas->height <= 0)
+        return {};
+    if (!ldoc::find_node(scene->roots, *node_id))
+        return {};
+    const ldoc::Vec2 space = node_space(*scene, *node_id, *canvas);
+    if (!(space.x > 0.0) || !(space.y > 0.0))
+        return {};
+    QVariantMap out;
+    out[QStringLiteral("width")] = space.x;
+    out[QStringLiteral("height")] = space.y;
+    return out;
+}
 
 QVariantMap Document::placedRect(const QString& canvasId, const QString& nodeId) const {
     const ldoc::Project& project = session_->project();
@@ -422,9 +471,11 @@ QVariantMap Document::placedRect(const QString& canvasId, const QString& nodeId)
 
 QVariantMap Document::placed_rect(const ldoc::Scene& scene, const ldoc::Canvas& canvas,
                                  const ldoc::Node& node) const {
-    auto result = placed_map(session_->project(), canvas, node).value_or(QVariantMap{});
+    ldoc::Vec2 space{static_cast<double>(canvas.width), static_cast<double>(canvas.height)};
+    const QTransform into = parent_space(scene, node.id, canvas, &space);
+    auto result = placed_map(session_->project(), canvas, node, space).value_or(QVariantMap{});
     if (!result.isEmpty()) {
-        const auto box = parent_space(scene, node.id, canvas).mapRect(QRectF(
+        const auto box = into.mapRect(QRectF(
             result["x"].toDouble(), result["y"].toDouble(),
             result["width"].toDouble(), result["height"].toDouble()));
         result["x"] = box.x(); result["y"] = box.y();
@@ -678,6 +729,18 @@ bool unfiltered_natural_size(const ldoc::Project& project, const ldoc::Canvas& c
         const ldoc::Source* src = project.source(*source->source);
         if (!src)
             return false;
+        // A clone of a scene has the scene's canvas for its natural size, the same answer the
+        // precomp it draws as would give. Asked before `resolve_source`, which reports nothing
+        // for this case because a scene is not a source.
+        if (const auto cloned = ldoc::clone_scene(project, *src)) {
+            const auto* inner = project.scene(cloned->scene);
+            const auto* on = inner ? project.canvas(inner->canvas) : nullptr;
+            if (!on)
+                return false;
+            width = on->width;
+            height = on->height;
+            return width > 0 && height > 0;
+        }
         const auto resolved = ldoc::resolve_source(project, *src);
         if (!resolved)
             return false;
@@ -710,7 +773,17 @@ bool unfiltered_natural_size(const ldoc::Project& project, const ldoc::Canvas& c
             return video_size(*src, width, height);
         if (src->type == "source.window" || src->type == "source.game")
             return window_size(*src, width, height);
-        if (src->type == "source.text" || src->type == "source.media" ||
+        if (src->type == "source.text") {
+            // Measured, not read from settings. The worker sizes its surface to the laid-out
+            // text, so a `width`/`height` setting left over from before that -- or the 1920x1080
+            // default below -- would put the selection handles somewhere the glyphs are not.
+            // `lcomp::text_surface` is the one measurement both sides use.
+            const QSize size = lcomp::text_surface(src->settings).bounds.size();
+            width = size.width();
+            height = size.height();
+            return width > 0 && height > 0;
+        }
+        if (src->type == "source.media" ||
             src->type == "source.slideshow" || src->type == "source.playlist" || src->type == "source.browser" || src->type == "source.blackmagic") {
             width = number_setting(src->settings, "width").value_or(1920);
             height = number_setting(src->settings, "height").value_or(1080);
@@ -761,7 +834,11 @@ bool drawable(const ldoc::Node& node) {
     return true; // natural_size refuses kinds the picture does not draw
 }
 
-QVariantMap frame_map(const lcomp::DrawnFrame& frame, const ldoc::Node& node) {
+/// Everything in this map is pixels in the node's containing space, including `posX`/`posY`:
+/// the document stores fractions (ADR-0070) and the shell shows pixels, and the conversion
+/// belongs here rather than in each reader.
+QVariantMap frame_map(const lcomp::DrawnFrame& frame, const ldoc::Node& node,
+                      const ldoc::Vec2& space) {
     QVariantMap m;
     m.insert(QStringLiteral("id"), id_str(node.id));
     m.insert(QStringLiteral("x"), frame.x);
@@ -774,8 +851,8 @@ QVariantMap frame_map(const lcomp::DrawnFrame& frame, const ldoc::Node& node) {
     m.insert(QStringLiteral("relCy"), frame.rel_cy);
     m.insert(QStringLiteral("relDx"), frame.rel_dx);
     m.insert(QStringLiteral("relDy"), frame.rel_dy);
-    m.insert(QStringLiteral("posX"), node.transform.position.x);
-    m.insert(QStringLiteral("posY"), node.transform.position.y);
+    m.insert(QStringLiteral("posX"), ldoc::in_pixels(node.transform.position.x, space.x));
+    m.insert(QStringLiteral("posY"), ldoc::in_pixels(node.transform.position.y, space.y));
     m.insert(QStringLiteral("scaleX"), node.transform.scale.x);
     m.insert(QStringLiteral("scaleY"), node.transform.scale.y);
     m.insert(QStringLiteral("locked"), node.locked);
@@ -783,7 +860,7 @@ QVariantMap frame_map(const lcomp::DrawnFrame& frame, const ldoc::Node& node) {
 }
 
 std::optional<QVariantMap> placed_map(const ldoc::Project& project, const ldoc::Canvas& canvas,
-                                      const ldoc::Node& node) {
+                                      const ldoc::Node& node, const ldoc::Vec2& space) {
     if (!node.visible || node.blend.opacity <= 0.0)
         return std::nullopt;
     if (!lcomp::blend_supported(node.blend.mode) || node.blend.clip_to_below ||
@@ -807,11 +884,11 @@ std::optional<QVariantMap> placed_map(const ldoc::Project& project, const ldoc::
     }
     lcomp::GapReason why = lcomp::GapReason::NoSize;
     const std::optional<lcomp::DrawnFrame> frame =
-        lcomp::drawn_frame(node, natural_w, natural_h, have, why);
+        lcomp::drawn_frame(node, space.x, space.y, natural_w, natural_h, have, why);
     if (!frame || !(frame->width > 0.0) || !(frame->height > 0.0) || !(frame->base_width > 0.0) ||
         !(frame->base_height > 0.0))
         return std::nullopt;
-    return frame_map(*frame, node);
+    return frame_map(*frame, node, space);
 }
 
 } // namespace
@@ -821,13 +898,16 @@ QVariantMap Document::nodeProperties() const {
     const ldoc::Node* n = current_node();
     if (!n)
         return m;
+    // Position and box are stored as fractions of the containing space (ADR-0070). The panel
+    // shows pixels, so they are multiplied out here -- the one place the shell converts.
+    const ldoc::Vec2 space = current_node_space();
     m["id"] = id_str(n->id);
     m["name"] = node_display_name(session_->project(), *n);
     m["kind"] = kind_str(n->kind());
     m["visible"] = n->visible;
     m["locked"] = n->locked;
-    m["positionX"] = n->transform.position.x;
-    m["positionY"] = n->transform.position.y;
+    m["positionX"] = ldoc::in_pixels(n->transform.position.x, space.x);
+    m["positionY"] = ldoc::in_pixels(n->transform.position.y, space.y);
     m["scaleX"] = n->transform.scale.x;
     m["scaleY"] = n->transform.scale.y;
     m["rotation"] = n->transform.rotation_deg;
@@ -837,14 +917,16 @@ QVariantMap Document::nodeProperties() const {
         static_cast<qsizetype>(ldoc::to_string(n->blend.mode).size()));
     const auto fit = ldoc::to_string(n->layout.fit);
     m["fit"] = QString::fromUtf8(fit.data(), static_cast<qsizetype>(fit.size()));
-    m["boxWidth"] = n->layout.size.x;
-    m["boxHeight"] = n->layout.size.y;
+    m["boxWidth"] = ldoc::in_pixels(n->layout.size.x, space.x);
+    m["boxHeight"] = ldoc::in_pixels(n->layout.size.y, space.y);
     m["cropLeft"] = n->layout.crop.left;
     m["cropTop"] = n->layout.crop.top;
     m["cropRight"] = n->layout.crop.right;
     m["cropBottom"] = n->layout.crop.bottom;
     m["alignX"] = n->layout.alignment.x;
     m["alignY"] = n->layout.alignment.y;
+    m["anchorX"] = n->layout.anchor.x;
+    m["anchorY"] = n->layout.anchor.y;
     m["effectCount"] = static_cast<int>(n->effects.size());
 
     // Audio, for the mixer's selected-node strip. A source node with no bus is unrouted, which is a
@@ -858,6 +940,10 @@ QVariantMap Document::nodeProperties() const {
         // What the settings dialog is opened against. Empty when the node is bound to nothing,
         // which is what disables the gear rather than opening an empty panel.
         m["sourceId"] = placed->source ? id_str(*placed->source) : QString{};
+        // The type, so a panel can hide a control that means nothing for this kind of node.
+        // Text is the case: its surface is exactly the laid-out glyphs, so a fit mode and a box
+        // have nothing to act on.
+        m["sourceType"] = src ? qstr(src->type) : QString{};
         m["audioBus"] = placed->audio.bus ? id_str(*placed->audio.bus) : QString{};
         m["audioGain"] = placed->audio.gain_db;
         m["audioMute"] = placed->audio.mute;
@@ -875,6 +961,7 @@ QVariantMap Document::nodeProperties() const {
     } else {
         m["hasAudio"] = false;
         m["sourceId"] = QString{};
+        m["sourceType"] = QString{};
     }
     return m;
 }
@@ -1974,6 +2061,11 @@ std::optional<ldoc::Rgba> hex_to_rgba(const QString& text) {
 }
 
 QString swatch_of(const ldoc::Source& src) {
+    // Only a colour source, where the colour *is* the picture. A text source also carries a
+    // `color` -- the colour of its glyphs -- and reading that as a swatch painted the whole tile
+    // in the font colour, which said nothing about the text and hid the real thumbnail behind it.
+    if (src.type != "source.color")
+        return {};
     const auto it = src.settings.find("color");
     if (it == src.settings.end())
         return {};
@@ -2078,12 +2170,25 @@ constexpr FieldSpec kImage[] = {
 
 constexpr FieldSpec kText[] = {
     {"text", "Text", "multiline"},
-    {"font", "Font", "choice", "Sans"},
+    // "font" draws family, style and a preview as one row. The style is written to `fontStyle`,
+    // which has no spec of its own: it is not separately settable, because the styles a family
+    // has depend on the family and a fixed list would offer faces that do not exist.
+    {"font", "Font", "font", "Sans"},
     {"size", "Size", "int", "", false, 48, "", "px"},
     {"color", "Colour", "colour", "#ffffff"},
-    {"alignment", "Alignment", "choice", "Left", false, 0, "Left|Centre|Right"},
-    {"width", "Output width", "int", "", false, 1920, "", "px"},
-    {"height", "Output height", "int", "", false, 1080, "", "px"},
+    // No width/height: the surface is whatever the laid-out text measures, so the type size is
+    // the only thing that sets scale. A fixed surface meant a text layer drawn larger than it
+    // was scaled up, measured at 3.1x softer glyph edges on a 4K canvas.
+    {"wrap", "Wrap long lines", "bool", "", false},
+    {"wrapAt", "Wrap at", "int", "", false, 0, "", "px"},
+    {"",
+     "Off, the text is one line however long it gets. On, a wrap width of 0 wraps at nothing, "
+     "so set the width you want the lines to break at.",
+     "note"},
+    {"alignment", "Line alignment", "choice", "Left", false, 0, "Left|Centre|Right"},
+    {"",
+     "Which edge the lines line up on, once wrapping has made more than one of them.",
+     "note"},
 };
 
 constexpr FieldSpec kColour[] = {
@@ -2161,7 +2266,12 @@ constexpr FieldSpec kCamera[] = {
 };
 #else
 constexpr FieldSpec kCamera[] = {
+#ifdef __APPLE__
+    {"", "Capture video from a camera or HDMI capture device. Allow Camera and Microphone "
+         "access in macOS Privacy & Security, then restart MunkiCast if access was denied.", "note"},
+#else
     {"", "V4L2 video capture. Video reconnect after unplugging is not available yet.", "note"},
+#endif
     {"deactivateWhenHidden", "Deactivate when not showing", "bool", "", false},
     {"device", "Video device", "choice", ""},
     {"audioDevice", "Audio input", "choice", "default"},
@@ -2178,6 +2288,13 @@ constexpr FieldSpec kCamera[] = {
          "be within 0.5% of the input rate. If the device cannot report its input timing, select "
          "an explicit mode. Use current device mode keeps its existing USB capture settings.", "note"},
     {"colourRange", "Colour range", "choice", "Default", false, 0, "Default|Partial|Full"},
+    {"tenBit", "Capture 10-bit (HDR)", "bool", "", false},
+    {"",
+     "Ask the card for 10-bit instead of 8-bit, and tone-map an HDR signal down to SDR. For a "
+     "console or PC sending HDR. Off is right for an ordinary camera, and a card that cannot do "
+     "10-bit ignores it. Costs about 11 ms a frame at 4K, so leave it off unless the source is "
+     "really HDR.",
+     "note"},
     {"buffering", "Use buffering", "bool", "", true},
     {"",
      "Buffering smooths capture delivery with a two-frame delay (about 33 ms at 60 fps) "
@@ -2186,6 +2303,15 @@ constexpr FieldSpec kCamera[] = {
      "note"},
     {"autoReset", "Autoreset on timeout", "bool", "", false},
     {"timeoutFrames", "Frames until timeout", "int", "", false, 5, "", "frames"},
+#ifdef __APPLE__
+    {"useCoreMediaIO", "Capture with CoreMediaIO", "bool", "", true},
+    {"",
+     "CoreMediaIO reads the device directly and skips the macOS video effects (face and gesture "
+     "detection) that AVFoundation applies to every frame, using less CPU. On by default for "
+     "capture cards and other external devices; off for Apple's built-in cameras, whose Center "
+     "Stage and Portrait features need AVFoundation.",
+     "note"},
+#endif
 };
 
 #endif
@@ -2449,8 +2575,17 @@ ldoc::ParamMap default_settings(std::string_view type) {
         else
             out.emplace(f.key, std::string{f.text});
     }
-    if (type == "source.v4l2" && !videos_now().empty())
-        out["device"] = videos_now().front().path;
+    if (type == "source.v4l2") {
+        if (!videos_now().empty()) out["device"] = videos_now().front().path;
+#ifdef __APPLE__
+        out["resolution"] = std::string{"Leave unchanged"};
+        out["frameRate"] = std::string{"Leave unchanged"};
+        // CoreMediaIO by default for external devices; Apple cameras keep AVFoundation.
+        if (const auto device = out.find("device"); device != out.end())
+            if (const auto* path = std::get_if<std::string>(&device->second))
+                out["useCoreMediaIO"] = munkicast::capture::cmio_by_default(*path);
+#endif
+    }
 #ifdef _WIN32
     if (type == "source.blackmagic")
         for (const auto& device : videos_now())
@@ -2465,6 +2600,15 @@ ldoc::ParamMap default_settings(std::string_view type) {
 
 } // namespace
 
+
+bool Document::coreMediaIODefault(const QString& device) const {
+#ifdef __APPLE__
+    return munkicast::capture::cmio_by_default(to_std(device));
+#else
+    (void)device;
+    return false;
+#endif
+}
 
 QVariantList Document::addableKinds() const {
     QVariantList out = sourceTypes();
@@ -2509,6 +2653,13 @@ QVariantList Document::sourceTypes() const {
     };
     QVariantList out;
     for (const Entry& e : kTypes) {
+#ifdef __APPLE__
+        const std::string_view type{e.id};
+        if (type == "source.window" || type == "source.game" ||
+            type == "source.blackmagic" ||
+            type == "source.audio-output")
+            continue;
+#endif
         QVariantMap m;
         m["id"] = QString::fromLatin1(e.id);
         m["title"] = QString::fromLatin1(e.title);
@@ -2648,6 +2799,19 @@ QVariantMap Document::source_tile(const ldoc::Source& src) const {
     }
     m["icon"] = icon;
     m["typeTitle"] = type_title;
+
+    // An image is a file on disk, so its tile can draw it with no renderer at all -- which is
+    // just as well, because the preview path deliberately skips images and would never produce
+    // a still for one. Empty for every other type, which goes through the renderer.
+    QString file;
+    if (src.type == "source.image") {
+        const auto it = src.settings.find("file");
+        const auto* path =
+            it == src.settings.end() ? nullptr : std::get_if<std::string>(&it->second);
+        if (path != nullptr && !path->empty() && path->front() == '/')
+            file = QString::fromStdString(*path);
+    }
+    m["file"] = file;
 
     int uses = 0;
     for (const ldoc::Scene& sc : p.scenes) {
@@ -2789,6 +2953,20 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
         }
         const QString choices = QString::fromLatin1(f.choices);
         QStringList options = choices.isEmpty() ? QStringList{} : choices.split(QLatin1Char('|'));
+#ifdef __APPLE__
+        if (type == QLatin1String("source.v4l2")) {
+            const std::string_view key{f.key};
+            if (key == "resolution" || key == "frameRate") {
+                options.removeAll(QStringLiteral("Match incoming signal"));
+                m["value"] = QStringLiteral("Leave unchanged");
+            }
+            if (key == "colourRange") options = {QStringLiteral("Default")};
+            if (is_note(f) && std::string_view{f.label}.starts_with("Match incoming signal"))
+                m["label"] = QStringLiteral("macOS does not report HDMI input timing. Select a supported "
+                    "resolution and frame rate, or keep the current device mode. Colour conversion "
+                    "uses the device's range metadata.");
+        }
+#endif
         if ((type == QLatin1String("source.v4l2")
 #ifdef _WIN32
              || type == QLatin1String("source.blackmagic")
@@ -2803,6 +2981,14 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
             for (const auto& source : session_->project().sources) {
                 options.append(id_str(source.id));
                 labels[id_str(source.id)] = qstr(source.name);
+            }
+            // Scenes too, because nesting a scene inside a scene is the whole point of a clone
+            // and OBS lists both in one place. A clone naming a scene draws as the precomp it
+            // describes (`ldoc::clone_scene`). Suffixed so two things of the same name in the
+            // one dropdown can be told apart.
+            for (const auto& scene : session_->project().scenes) {
+                options.append(id_str(scene.id));
+                labels[id_str(scene.id)] = qstr(scene.name) + QStringLiteral(" (scene)");
             }
             m["choiceLabels"] = labels;
         }
@@ -2913,6 +3099,26 @@ QVariantMap Document::sourceDetails(const QString& id) const {
     }
     m["settings"] = settings;
     m["fieldCount"] = static_cast<int>(settings.size());
+    // The anchor of the nodes drawing this source, so the settings page can show it. It lives on
+    // the node, not the source, and the page edits all of them at once -- so the value shown is
+    // the first node's, and "mixed" is reported when they disagree rather than one node's
+    // setting being presented as everyone's.
+    const ldoc::Project& p = session_->project();
+    std::optional<ldoc::Vec2> common;
+    bool mixed = false;
+    for (const ldoc::Scene& scene : p.scenes)
+        ldoc::visit(scene.roots, [&](const ldoc::Node& node) {
+            const auto* placed = std::get_if<ldoc::SourceData>(&node.data);
+            if (!placed || !placed->source || *placed->source != src->id)
+                return;
+            if (!common)
+                common = node.layout.anchor;
+            else if (!(*common == node.layout.anchor))
+                mixed = true;
+        });
+    m["anchorX"] = common ? common->x : 0.0;
+    m["anchorY"] = common ? common->y : 0.0;
+    m["anchorMixed"] = mixed;
     return m;
 }
 
@@ -2988,8 +3194,9 @@ void Document::applySourceSettings(const QString& id, const QString& name,
                 source = copy;
         const auto it = copy.settings.find("target");
         const auto* target = it == copy.settings.end() ? nullptr : std::get_if<std::string>(&it->second);
-        if (target && !target->empty() && !ldoc::resolve_source(candidate, copy)) {
-            emit notice(QStringLiteral("Choose an existing source without a clone cycle."));
+        if (target && !target->empty() && !ldoc::resolve_source(candidate, copy) &&
+            !ldoc::clone_scene(candidate, copy)) {
+            emit notice(QStringLiteral("Choose an existing source or scene without a clone cycle."));
             return;
         }
     }
@@ -3058,6 +3265,53 @@ QStringList Document::scenesUsing(const QString& sourceId) const {
             out << qstr(s.name);
     }
     return out;
+}
+
+QVariantList Document::scenesUsingDetail(const QString& sourceId) const {
+    const auto parsed = parse_id(sourceId);
+    if (!parsed)
+        return {};
+    QVariantList out;
+    const ldoc::Project& p = session_->project();
+    for (const ldoc::Scene& s : p.scenes) {
+        int placements = 0;
+        ldoc::visit(s.roots, [&](const ldoc::Node& n) {
+            const auto* placed = std::get_if<ldoc::SourceData>(&n.data);
+            if (placed && placed->source && *placed->source == *parsed)
+                ++placements;
+        });
+        if (placements == 0)
+            continue;
+        QVariantMap entry;
+        entry["id"] = id_str(s.id);
+        entry["name"] = qstr(s.name);
+        entry["placements"] = placements;
+        // Which canvas, because two canvases can hold scenes of the same name and selecting one
+        // means selecting its canvas first.
+        if (const ldoc::Canvas* on = p.canvas(s.canvas)) {
+            entry["canvasId"] = id_str(on->id);
+            entry["canvasName"] = qstr(on->name);
+        } else {
+            entry["canvasId"] = QString{};
+            entry["canvasName"] = QString{};
+        }
+        out.append(entry);
+    }
+    return out;
+}
+
+void Document::showSceneInBackground(const QString& sceneId) {
+    const auto parsed = parse_id(sceneId);
+    const ldoc::Scene* scene = parsed ? session_->project().scene(*parsed) : nullptr;
+    if (!scene) {
+        emit notice(QStringLiteral("That scene is no longer in the project."));
+        return;
+    }
+    // The canvas first: selecting a scene is relative to the canvas being worked on, so a scene
+    // on another canvas would otherwise select nothing. Neither is an edit -- this moves what is
+    // being looked at, not what the document says, so there is no undo step for it.
+    selectCanvas(id_str(scene->canvas));
+    selectScene(id_str(scene->id));
 }
 
 void Document::removeSourceAndUses(const QString& id) {
@@ -3272,11 +3526,12 @@ int Document::pasteWouldMissCanvas() const {
     // A node sitting entirely past the right or bottom edge, or before the left or top one.
     // Counted rather than listed: the operator asked to be told that something is off, not
     // which things (ADR-0036).
-    const auto misses = [c](const ldoc::Node& n) {
+    // Fractions of the canvas (ADR-0070), so the canvas's own edges are 0 and 1 and the test
+    // needs no pixel sizes at all. `c` is still required: a paste onto no canvas misses nothing.
+    const auto misses = [](const ldoc::Node& n) {
         const double w = n.layout.size.x > 0 ? n.layout.size.x : 0.0;
         const double h = n.layout.size.y > 0 ? n.layout.size.y : 0.0;
-        return n.transform.position.x >= static_cast<double>(c->width) ||
-               n.transform.position.y >= static_cast<double>(c->height) ||
+        return n.transform.position.x >= 1.0 || n.transform.position.y >= 1.0 ||
                n.transform.position.x + w <= 0.0 || n.transform.position.y + h <= 0.0;
     };
     int off = 0;
@@ -3676,6 +3931,10 @@ QVariantList Document::codecs() const {
 #ifdef _WIN32
         {"h264", "mediafoundation", "H.264 (Windows Media Foundation; checked at start)"},
 #else
+#ifdef __APPLE__
+        {"h264", "videotoolbox", "H.264 (Apple Hardware)"},
+        {"hevc", "videotoolbox", "HEVC (Apple Hardware)"},
+#endif
         {"h264", "nvenc", "H.264 (NVENC)"}, {"h264", "qsv", "H.264 (QuickSync)"},
         {"h264", "vaapi", "H.264 (VAAPI)"}, {"h264", "x264", "H.264 (x264)"},
         {"hevc", "nvenc", "HEVC (NVENC)"},  {"hevc", "qsv", "HEVC (QuickSync)"},
@@ -4552,6 +4811,15 @@ void Document::setRecordingDirectory(const QString& outputId, const QString& pat
     setOutputDestination(outputId, QStringLiteral("file"), directory);
 }
 
+QStringList Document::fontStyles(const QString& family) const {
+    auto styles = QFontDatabase::styles(family);
+    // A family Qt does not know returns nothing, and a field with no options cannot be set at
+    // all, so fall back to the one style every face has rather than offering an empty list.
+    if (styles.isEmpty())
+        styles.append(QStringLiteral("Regular"));
+    return styles;
+}
+
 QString Document::recordingDirectory() const {
     for (const auto& output : session_->project().outputs)
         if (output.destination.kind == ldoc::DestinationKind::File &&
@@ -5171,8 +5439,10 @@ void Document::ungroupNode(const QString& nodeId) {
                                    "clipping and blending. Move its sources out individually."));
         return;
     }
-    if (const auto* canvas = current_canvas(); canvas &&
-        (!group_space(*group, *canvas).isIdentity() || group->blend.opacity != 1.0)) {
+    const ldoc::Scene* group_scene = current_scene();
+    if (const auto* canvas = current_canvas(); canvas && group_scene &&
+        (!group_space(*group, node_space(*group_scene, group->id, *canvas)).isIdentity() ||
+         group->blend.opacity != 1.0)) {
         emit notice(QStringLiteral("Reset the group's transform and opacity before ungrouping; "
                                    "ungrouping now would change its children's picture."));
         return;
@@ -5530,13 +5800,27 @@ void Document::moveNode(const QString& id, int delta) {
 
 // ---- properties -------------------------------------------------------------------------------
 
+/// The pixel size of the surface the selected node is positioned against: the canvas, or the
+/// group's surface when it is nested. Every px-to-fraction conversion in the shell divides by
+/// this (ADR-0070). Falls back to 1x1 rather than 0x0 so a conversion is never a division by
+/// zero -- a canvas with no size has nothing placed on it anyway.
+ldoc::Vec2 Document::current_node_space() const {
+    const ldoc::Scene* s = current_scene();
+    const ldoc::Node* n = current_node();
+    const ldoc::Canvas* c = current_canvas();
+    if (!s || !n || !c || c->width <= 0 || c->height <= 0)
+        return {1.0, 1.0};
+    return node_space(*s, n->id, *c);
+}
+
 void Document::setNodePosition(double x, double y) {
     const ldoc::Scene* s = current_scene();
     const ldoc::Node* n = current_node();
     if (!s || !n)
         return;
+    const ldoc::Vec2 space = current_node_space();
     ldoc::Transform t = n->transform;
-    t.position = ldoc::Vec2{x, y};
+    t.position = ldoc::Vec2{x / space.x, y / space.y};
     run(ldoc::SetNodeTransform{s->id, n->id, t});
 }
 
@@ -5586,20 +5870,57 @@ void Document::setDrawnRect(double x, double y, double width, double height, boo
     if (!std::isfinite(x) || !std::isfinite(y) || !(width > 0.0) || !(height > 0.0))
         return;
     bool invertible = false;
-    const auto inverse = parent_space(*scene, node->id, *canvas).inverted(&invertible);
+    ldoc::Vec2 space{static_cast<double>(canvas->width), static_cast<double>(canvas->height)};
+    const auto inverse =
+        parent_space(*scene, node->id, *canvas, &space).inverted(&invertible);
     if (!invertible) return;
     const auto local = inverse.mapRect(QRectF(x, y, width, height));
     x = local.x(); y = local.y(); width = local.width(); height = local.height();
     double natural_w = 0.0;
     double natural_h = 0.0;
     const bool have = natural_size(session_->project(), *canvas, *node, natural_w, natural_h);
-    const auto solved =
-        lcomp::solve_drawn_rect(*node, natural_w, natural_h, have, x, y, width, height);
+    // Solves back into the stored unit: `solved.x`/`y` are fractions of `space` (ADR-0070).
+    const auto solved = lcomp::solve_drawn_rect(*node, space.x, space.y, natural_w, natural_h,
+                                                have, x, y, width, height);
     if (!solved)
         return;
     ldoc::Transform t = node->transform;
     t.position = ldoc::Vec2{solved->x, solved->y};
     t.scale = ldoc::Vec2{solved->scale_x, solved->scale_y};
+
+    // Resizing text re-rasterises it rather than magnifying a bitmap. Every other source has a
+    // fixed number of pixels and scaling one is the only thing a handle can mean, but type has
+    // no native size -- it has a size it was asked for -- so magnifying it is the one thing a
+    // handle must not do. Folding the scale into the font size and leaving the scale at 1 makes
+    // the soft result unreachable instead of merely avoidable, and it is what an operator
+    // coming from OBS expects, where the texture is always re-rendered from the font size.
+    //
+    // Uniform only, from the larger of the two factors: a font has one size, so a handle drag
+    // that stretched one axis has no type size to mean. The aspect it does not satisfy is left
+    // to the box and the alignment, which is where a shape belongs.
+    if (const auto* placed = std::get_if<ldoc::SourceData>(&node->data);
+        placed && placed->source && !dragging) {
+        if (const ldoc::Source* src = session_->project().source(*placed->source);
+            src && src->type == "source.text") {
+            const double factor = std::max(std::abs(t.scale.x), std::abs(t.scale.y));
+            const auto current = number_setting(src->settings, "size").value_or(48.0);
+            const double wanted = std::round(current * factor);
+            // Clamped to what the worker will draw (it clamps to 1..1024 itself), and skipped
+            // when the drag did not change the size enough to move the type by a whole pixel --
+            // otherwise a nudge would rewrite the source for no visible gain.
+            const double sized = std::clamp(wanted, 1.0, 1024.0);
+            if (std::abs(sized - current) >= 1.0) {
+                ldoc::Source resized = *src;
+                resized.settings["size"] = static_cast<std::int64_t>(sized);
+                // The sign is the flip and is kept; the magnitude has become the font size.
+                t.scale = ldoc::Vec2{t.scale.x < 0.0 ? -1.0 : 1.0, t.scale.y < 0.0 ? -1.0 : 1.0};
+                run(ldoc::SetSource{std::move(resized)});
+                run(ldoc::SetNodeTransform{scene->id, node->id, t});
+                return;
+            }
+        }
+    }
+
     if (t == node->transform)
         return;
     const ldoc::SetNodeTransform command{scene->id, node->id, t};
@@ -5826,8 +6147,9 @@ void Document::setNodeBoxSize(double w, double h) {
     const ldoc::Node* n = current_node();
     if (!s || !n)
         return;
+    const ldoc::Vec2 space = current_node_space();
     ldoc::Layout l = n->layout;
-    l.size = ldoc::Vec2{std::max(0.0, w), std::max(0.0, h)};
+    l.size = ldoc::Vec2{std::max(0.0, w) / space.x, std::max(0.0, h) / space.y};
     run(ldoc::SetNodeLayout{s->id, n->id, l});
 }
 
@@ -5850,6 +6172,92 @@ void Document::setNodeAlignment(double x, double y) {
     ldoc::Layout l = n->layout;
     l.alignment = ldoc::Vec2{std::clamp(x, 0.0, 1.0), std::clamp(y, 0.0, 1.0)};
     run(ldoc::SetNodeLayout{s->id, n->id, l});
+}
+
+void Document::setNodeAnchor(double x, double y) {
+    const ldoc::Scene* s = current_scene();
+    const ldoc::Node* n = current_node();
+    const ldoc::Canvas* c = current_canvas();
+    if (!s || !n || !c)
+        return;
+    const ldoc::Vec2 wanted{std::clamp(x, 0.0, 1.0), std::clamp(y, 0.0, 1.0)};
+    if (wanted == n->layout.anchor)
+        return;
+    // Moving the anchor must not move the content. The position says where the anchor point
+    // sits, so changing which point that is would slide the node by the difference -- not what
+    // an operator picking "centre" is asking for. The position is corrected by the same offset
+    // in the same command, so the node stays exactly where it is and only what it is measured
+    // from changes. Both are one SetNodeLayout plus one SetNodeTransform, so one undo puts both
+    // back.
+    const ldoc::Vec2 space = current_node_space();
+    double natural_w = 0.0;
+    double natural_h = 0.0;
+    const bool have = natural_size(session_->project(), *c, *n, natural_w, natural_h);
+    lcomp::GapReason why = lcomp::GapReason::NoSize;
+    const auto frame = lcomp::drawn_frame(*n, space.x, space.y, natural_w, natural_h, have, why);
+    ldoc::Layout l = n->layout;
+    l.anchor = wanted;
+    // Without a drawn rectangle there is no offset to compensate -- an unplaceable node has no
+    // size yet -- so the anchor is still recorded and the position left alone.
+    if (frame && frame->width > 0.0 && frame->height > 0.0 && space.x > 0.0 && space.y > 0.0) {
+        ldoc::Transform t = n->transform;
+        t.position.x += (wanted.x - n->layout.anchor.x) * frame->width / space.x;
+        t.position.y += (wanted.y - n->layout.anchor.y) * frame->height / space.y;
+        run(ldoc::SetNodeTransform{s->id, n->id, t});
+    }
+    run(ldoc::SetNodeLayout{s->id, n->id, l});
+}
+
+/// The anchor for every node drawing this source, as one undo step.
+///
+/// The source settings page says "Used in N places. Changing it changes all of them" at the top,
+/// and this honours that rather than making one row on the page an exception. Properties stays
+/// the place to anchor a single node differently from its siblings.
+///
+/// Each node is compensated against its own drawn rectangle, because two nodes using one source
+/// can be at different scales, so the offset that keeps a node still is not the same for both.
+void Document::setSourceAnchor(const QString& sourceId, double x, double y) {
+    const auto id = ldoc::Id::parse(to_std(sourceId));
+    if (!id || !session_)
+        return;
+    const ldoc::Vec2 wanted{std::clamp(x, 0.0, 1.0), std::clamp(y, 0.0, 1.0)};
+    const ldoc::Project& p = session_->project();
+    std::vector<ldoc::Command> steps;
+    for (const ldoc::Scene& scene : p.scenes) {
+        const ldoc::Canvas* canvas = nullptr;
+        for (const ldoc::Canvas& c : p.canvases)
+            if (c.id == scene.canvas)
+                canvas = &c;
+        if (!canvas)
+            continue;
+        const ldoc::Vec2 space{static_cast<double>(canvas->width),
+                               static_cast<double>(canvas->height)};
+        ldoc::visit(scene.roots, [&](const ldoc::Node& node) {
+            const auto* placed = std::get_if<ldoc::SourceData>(&node.data);
+            if (!placed || !placed->source || *placed->source != *id)
+                return;
+            if (node.layout.anchor == wanted)
+                return;
+            double natural_w = 0.0;
+            double natural_h = 0.0;
+            const bool have = natural_size(p, *canvas, node, natural_w, natural_h);
+            lcomp::GapReason why = lcomp::GapReason::NoSize;
+            const auto frame =
+                lcomp::drawn_frame(node, space.x, space.y, natural_w, natural_h, have, why);
+            if (frame && frame->width > 0.0 && frame->height > 0.0) {
+                ldoc::Transform t = node.transform;
+                t.position.x += (wanted.x - node.layout.anchor.x) * frame->width / space.x;
+                t.position.y += (wanted.y - node.layout.anchor.y) * frame->height / space.y;
+                steps.push_back(ldoc::SetNodeTransform{scene.id, node.id, t});
+            }
+            ldoc::Layout l = node.layout;
+            l.anchor = wanted;
+            steps.push_back(ldoc::SetNodeLayout{scene.id, node.id, l});
+        });
+    }
+    if (steps.empty())
+        return;
+    run(ldoc::make_batch(std::move(steps), "Anchor text"));
 }
 
 void Document::setNodeBlendMode(const QString& mode) {

@@ -39,7 +39,7 @@ class FileDialog : public QObject {
   private:
     QString choose(const QString& title, const QString& currentPath, bool imagesOnly,
                    bool directory, bool save);
-#if !defined(_WIN32) && !defined(WIN32)
+#if !defined(_WIN32) && !defined(WIN32) && !defined(__APPLE__)
     Q_SLOT void portalResponse(uint response, const QVariantMap& results);
 #endif
 

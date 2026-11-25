@@ -186,17 +186,17 @@ void check_reversible(const char* what,
     const Project before = f.project;
     const Command command = make_command(f);
 
-    auto applied = apply(f.project, command);
+    auto applied = ldoc::apply(f.project, command);
     REQUIRE_MSG(applied.has_value(), "{}: {}", what, applied.error());
     CHECK_MSG(!(f.project == before), "{}: applying it changed nothing", what);
     CHECK_MSG(!applied->description.empty(), "{}: has no description", what);
 
-    auto undone = apply(f.project, applied->inverse);
+    auto undone = ldoc::apply(f.project, applied->inverse);
     REQUIRE_MSG(undone.has_value(), "{} (inverse): {}", what, undone.error());
     CHECK_MSG(f.project == before, "{}: undoing it did not restore the project exactly", what);
 
     // And the inverse of the inverse puts it back, which is what redo relies on.
-    auto redone = apply(f.project, undone->inverse);
+    auto redone = ldoc::apply(f.project, undone->inverse);
     REQUIRE_MSG(redone.has_value(), "{} (redo): {}", what, redone.error());
 }
 
@@ -579,7 +579,7 @@ LTEST_CASE(a_refused_command_changes_nothing) {
     };
     for (const Command& c : bad) {
         const Project before = f.project;
-        const auto r = apply(f.project, c);
+        const auto r = ldoc::apply(f.project, c);
         CHECK_MSG(!r.has_value(), "{} was accepted when it should not have been",
                   command_name(c));
         CHECK_MSG(f.project == before, "{} mutated the project before failing",
@@ -595,11 +595,11 @@ LTEST_CASE(pointing_at_something_that_does_not_exist_is_allowed_and_reported_lat
     Fixture f;
     const Id nowhere = Id::generate();
 
-    REQUIRE(apply(f.project, SetDeckProgram{f.deck, nowhere}).has_value());
+    REQUIRE(ldoc::apply(f.project, SetDeckProgram{f.deck, nowhere}).has_value());
     CHECK_MSG(is_valid(f.project), "a dangling deck pointer was treated as unrenderable");
     CHECK(!validate(f.project).empty());
 
-    REQUIRE(apply(f.project, SetNodeSource{f.scene, f.loose, nowhere}).has_value());
+    REQUIRE(ldoc::apply(f.project, SetNodeSource{f.scene, f.loose, nowhere}).has_value());
     CHECK(is_valid(f.project));
     const auto problems = validate(f.project);
     CHECK(std::all_of(problems.begin(), problems.end(), [](const Problem& p) {
@@ -615,7 +615,7 @@ LTEST_CASE(a_node_cannot_be_added_with_an_id_the_project_already_uses) {
     const Project before = f.project;
     Node clash = make_node(NodeKind::Source, "clash");
     clash.id = f.child_a;
-    const auto r = apply(f.project, AddNode{f.scene, std::nullopt, 0, clash});
+    const auto r = ldoc::apply(f.project, AddNode{f.scene, std::nullopt, 0, clash});
     CHECK(!r.has_value());
     CHECK(r.error().find("already in the project") != std::string::npos);
     CHECK(f.project == before);
@@ -625,14 +625,14 @@ LTEST_CASE(a_node_cannot_be_added_with_an_id_the_project_already_uses) {
     Node inner = make_node(NodeKind::Source, "inner");
     inner.id = f.loose;
     g.children()->push_back(std::move(inner));
-    CHECK(!apply(f.project, AddNode{f.scene, std::nullopt, 0, g}).has_value());
+    CHECK(!ldoc::apply(f.project, AddNode{f.scene, std::nullopt, 0, g}).has_value());
     CHECK(f.project == before);
 }
 
 LTEST_CASE(only_a_group_can_be_added_to) {
     Fixture f;
     const Project before = f.project;
-    const auto r = apply(f.project, AddNode{f.scene, f.loose, 0,
+    const auto r = ldoc::apply(f.project, AddNode{f.scene, f.loose, 0,
                                             make_node(NodeKind::Source, "n")});
     CHECK(!r.has_value());
     CHECK(r.error().find("not a group") != std::string::npos);
@@ -644,11 +644,11 @@ LTEST_CASE(a_group_cannot_be_moved_inside_itself) {
     Fixture f;
     const Project before = f.project;
 
-    const auto into_self = apply(f.project, MoveNode{f.scene, f.group, f.group, 0});
+    const auto into_self = ldoc::apply(f.project, MoveNode{f.scene, f.group, f.group, 0});
     CHECK(!into_self.has_value());
     CHECK(f.project == before);
 
-    const auto into_child = apply(f.project, MoveNode{f.scene, f.group, f.child_a, 0});
+    const auto into_child = ldoc::apply(f.project, MoveNode{f.scene, f.group, f.child_a, 0});
     CHECK_MSG(!into_child.has_value(), "a group was moved inside its own child");
     CHECK(f.project == before);
 
@@ -661,7 +661,7 @@ LTEST_CASE(a_group_cannot_be_moved_inside_itself) {
 LTEST_CASE(removing_a_group_takes_its_children_and_undo_brings_them_all_back) {
     Fixture f;
     const Project before = f.project;
-    auto applied = apply(f.project, RemoveNode{f.scene, f.group});
+    auto applied = ldoc::apply(f.project, RemoveNode{f.scene, f.group});
     REQUIRE(applied.has_value());
 
     std::vector<Id> left;
@@ -669,7 +669,7 @@ LTEST_CASE(removing_a_group_takes_its_children_and_undo_brings_them_all_back) {
     CHECK(std::find(left.begin(), left.end(), f.child_a) == left.end());
     CHECK(std::find(left.begin(), left.end(), f.child_b) == left.end());
 
-    REQUIRE(apply(f.project, applied->inverse).has_value());
+    REQUIRE(ldoc::apply(f.project, applied->inverse).has_value());
     CHECK_MSG(f.project == before, "undoing a group removal did not restore its children");
 }
 
@@ -678,7 +678,7 @@ LTEST_CASE(an_opacity_outside_the_legal_range_is_refused) {
     const Project before = f.project;
     Blend b;
     b.opacity = 1.5;
-    CHECK(!apply(f.project, SetNodeBlend{f.scene, f.loose, b}).has_value());
+    CHECK(!ldoc::apply(f.project, SetNodeBlend{f.scene, f.loose, b}).has_value());
     CHECK(f.project == before);
 }
 
@@ -901,7 +901,7 @@ LTEST_CASE(the_version_1_name_for_binding_a_source_is_still_read) {
                     f.scene.to_string(), f.loose.to_string(), source.to_string()));
     REQUIRE_MSG(old_name.has_value(), "{}", old_name.error());
     CHECK(std::holds_alternative<SetNodeSource>(*old_name));
-    CHECK(apply(f.project, *old_name).has_value());
+    CHECK(ldoc::apply(f.project, *old_name).has_value());
 
     CHECK_EQ(std::string{command_name(SetNodeSource{f.scene, f.loose, source})},
              std::string{"node.set-source"});
@@ -921,7 +921,7 @@ LTEST_CASE(every_applied_command_survives_the_journal_shaped_round_trip) {
     int applied = 0;
     for (int step = 0; step < 400; ++step) {
         const Command c = random_command(rng, live);
-        const auto direct = apply(live, c);
+        const auto direct = ldoc::apply(live, c);
         if (!direct)
             continue;
         ++applied;
@@ -929,7 +929,7 @@ LTEST_CASE(every_applied_command_survives_the_journal_shaped_round_trip) {
         const auto text = command_to_json(c);
         const auto parsed = command_from_json(text);
         REQUIRE_MSG(parsed.has_value(), "step {}: {}", step, parsed.error());
-        const auto second = apply(replayed, *parsed);
+        const auto second = ldoc::apply(replayed, *parsed);
         REQUIRE_MSG(second.has_value(), "step {}: replaying {} failed: {}", step,
                     command_name(c), second.error());
         REQUIRE_MSG(live == replayed, "step {}: replaying {} diverged", step, command_name(c));
@@ -961,8 +961,8 @@ LTEST_CASE(designating_an_emergency_scene_is_an_ordinary_undoable_command) {
     // permits would make an inverse unapplicable and break undo at an arbitrary depth. Judging
     // whether a scene is a *suitable* safety net belongs to the designation flow, which runs
     // check_emergency_scene before it ever issues this.
-    CHECK(!apply(f.project, SetCanvasEmergencyScene{Id::generate(), f.scene}).has_value());
-    CHECK(apply(f.project, SetCanvasEmergencyScene{f.canvas, Id::generate()}).has_value());
+    CHECK(!ldoc::apply(f.project, SetCanvasEmergencyScene{Id::generate(), f.scene}).has_value());
+    CHECK(ldoc::apply(f.project, SetCanvasEmergencyScene{f.canvas, Id::generate()}).has_value());
 }
 
 LTEST_CASE(a_source_node_can_be_bound_to_a_source_and_unbound) {
@@ -978,7 +978,7 @@ LTEST_CASE(a_source_node_can_be_bound_to_a_source_and_unbound) {
                .source.has_value());
 
     // A group is not a source node, so there is nothing to bind.
-    CHECK(!apply(f.project, SetNodeSource{f.scene, f.group, f.existing_source}).has_value());
+    CHECK(!ldoc::apply(f.project, SetNodeSource{f.scene, f.group, f.existing_source}).has_value());
 }
 
 LTEST_CASE(a_canvas_that_something_renders_to_cannot_be_removed) {
@@ -989,13 +989,13 @@ LTEST_CASE(a_canvas_that_something_renders_to_cannot_be_removed) {
     const Project before = f.project;
 
     // Main is refused outright, before any of that (ADR-0027).
-    const auto main = apply(f.project, RemoveCanvas{f.canvas});
+    const auto main = ldoc::apply(f.project, RemoveCanvas{f.canvas});
     CHECK(!main.has_value());
     CHECK(main.error().find("Main cannot be removed") != std::string::npos);
 
     // The vertical one is not Main, but a scene belongs to it.
     const Id vertical = f.project.scene(f.vertical_scene)->canvas;
-    const auto with_scene = apply(f.project, RemoveCanvas{vertical});
+    const auto with_scene = ldoc::apply(f.project, RemoveCanvas{vertical});
     CHECK(!with_scene.has_value());
     CHECK(with_scene.error().find("move or delete it first") != std::string::npos);
 
@@ -1005,7 +1005,7 @@ LTEST_CASE(a_canvas_that_something_renders_to_cannot_be_removed) {
     second.name = "Spare deck";
     second.canvas = f.spare_canvas;
     f.project.decks.push_back(std::move(second));
-    const auto with_deck = apply(f.project, RemoveCanvas{f.spare_canvas});
+    const auto with_deck = ldoc::apply(f.project, RemoveCanvas{f.spare_canvas});
     CHECK(!with_deck.has_value());
     CHECK(with_deck.error().find("point it at another one first") != std::string::npos);
 
@@ -1026,13 +1026,13 @@ LTEST_CASE(main_is_the_first_canvas_and_the_command_layer_says_so) {
     Canvas extra;
     extra.id = Id::generate();
     extra.name = "Before Main";
-    const auto at_front = apply(f.project, AddCanvas{extra, 0});
+    const auto at_front = ldoc::apply(f.project, AddCanvas{extra, 0});
     CHECK(!at_front.has_value());
     CHECK(at_front.error().find("nothing can be put before it") != std::string::npos);
 
     Canvas renamed = f.project.canvases[0];
     renamed.name = "Something Else";
-    const auto rename = apply(f.project, SetCanvas{renamed});
+    const auto rename = ldoc::apply(f.project, SetCanvas{renamed});
     CHECK(!rename.has_value());
     CHECK(rename.error().find("Main cannot be renamed") != std::string::npos);
 
@@ -1040,7 +1040,7 @@ LTEST_CASE(main_is_the_first_canvas_and_the_command_layer_says_so) {
     Canvas resized = f.project.canvases[0];
     resized.width = 3840;
     resized.height = 2160;
-    CHECK(apply(f.project, SetCanvas{resized}).has_value());
+    CHECK(ldoc::apply(f.project, SetCanvas{resized}).has_value());
     CHECK_EQ(f.project.canvases[0].width, 3840);
 }
 
@@ -1048,7 +1048,7 @@ LTEST_CASE(a_scene_link_obeys_the_three_rules_that_make_a_cue_unambiguous) {
     Fixture f;
 
     // Same canvas: a scene activating itself.
-    const auto same = apply(f.project, AddSceneLink{
+    const auto same = ldoc::apply(f.project, AddSceneLink{
         SceneLink{Id::generate(), f.scene, f.spare_scene}, 0});
     CHECK(!same.has_value());
     CHECK(same.error().find("same canvas") != std::string::npos);
@@ -1058,14 +1058,14 @@ LTEST_CASE(a_scene_link_obeys_the_three_rules_that_make_a_cue_unambiguous) {
     another_vertical.id = Id::generate();
     another_vertical.name = "Vertical B";
     another_vertical.canvas = f.project.scene(f.vertical_scene)->canvas;
-    REQUIRE(apply(f.project, AddScene{another_vertical, 0}).has_value());
-    const auto twice = apply(f.project, AddSceneLink{
+    REQUIRE(ldoc::apply(f.project, AddScene{another_vertical, 0}).has_value());
+    const auto twice = ldoc::apply(f.project, AddSceneLink{
         SceneLink{Id::generate(), f.scene, another_vertical.id}, 0});
     CHECK(!twice.has_value());
     CHECK(twice.error().find("at most one scene per canvas") != std::string::npos);
 
     // But a *different* scene cueing the same canvas is the three-canvas case and is fine.
-    CHECK(apply(f.project, AddSceneLink{
+    CHECK(ldoc::apply(f.project, AddSceneLink{
         SceneLink{Id::generate(), f.spare_scene, another_vertical.id}, 0}).has_value());
 }
 
@@ -1085,21 +1085,21 @@ LTEST_CASE(a_link_can_only_start_on_main) {
     Canvas third;
     third.id = Id::generate();
     third.name = "Ticker";
-    REQUIRE(apply(f.project, AddCanvas{third, f.project.canvases.size()}).has_value());
+    REQUIRE(ldoc::apply(f.project, AddCanvas{third, f.project.canvases.size()}).has_value());
     Scene on_third;
     on_third.id = Id::generate();
     on_third.name = "Ticker A";
     on_third.canvas = third.id;
-    REQUIRE(apply(f.project, AddScene{on_third, 0}).has_value());
+    REQUIRE(ldoc::apply(f.project, AddScene{on_third, 0}).has_value());
 
-    const auto sideways = apply(
+    const auto sideways = ldoc::apply(
         f.project, AddSceneLink{SceneLink{Id::generate(), f.vertical_scene, on_third.id}, 0});
     CHECK(!sideways.has_value());
     CHECK(sideways.error().find("is not on") != std::string::npos);
 
     // The same link from Main is fine, which is what makes the refusal above about the source
     // and not about the destination.
-    CHECK(apply(f.project, AddSceneLink{SceneLink{Id::generate(), f.spare_scene, on_third.id}, 0})
+    CHECK(ldoc::apply(f.project, AddSceneLink{SceneLink{Id::generate(), f.spare_scene, on_third.id}, 0})
               .has_value());
 }
 
@@ -1110,16 +1110,16 @@ LTEST_CASE(a_cue_and_a_safety_net_cannot_be_the_same_scene) {
     const Id vertical_canvas = f.project.scene(f.vertical_scene)->canvas;
 
     // The scene is already cued by the fixture's link, so it cannot become the safety net.
-    const auto net = apply(f.project,
+    const auto net = ldoc::apply(f.project,
                            SetCanvasEmergencyScene{vertical_canvas, f.vertical_scene});
     CHECK(!net.has_value());
     CHECK(net.error().find("cannot also be the safety net") != std::string::npos);
 
     // And the other way round: drop the link, make it the net, then try to cue it again.
-    REQUIRE(apply(f.project, RemoveSceneLink{f.existing_link}).has_value());
-    REQUIRE(apply(f.project, SetCanvasEmergencyScene{vertical_canvas, f.vertical_scene})
+    REQUIRE(ldoc::apply(f.project, RemoveSceneLink{f.existing_link}).has_value());
+    REQUIRE(ldoc::apply(f.project, SetCanvasEmergencyScene{vertical_canvas, f.vertical_scene})
                 .has_value());
-    const auto cue = apply(f.project,
+    const auto cue = ldoc::apply(f.project,
                            AddSceneLink{SceneLink{Id::generate(), f.scene, f.vertical_scene}, 0});
     CHECK(!cue.has_value());
     CHECK(cue.error().find("emergency scene") != std::string::npos);
@@ -1130,12 +1130,12 @@ LTEST_CASE(removing_a_scene_takes_its_links_and_undo_brings_them_back) {
     const Project before = f.project;
     REQUIRE(f.project.scene_links.size() == 1);
 
-    auto removed = apply(f.project, RemoveScene{f.vertical_scene});
+    auto removed = ldoc::apply(f.project, RemoveScene{f.vertical_scene});
     REQUIRE_MSG(removed.has_value(), "{}", removed.error());
     CHECK_MSG(f.project.scene_links.empty(),
               "a link was left pointing at a scene that is gone");
 
-    auto undone = apply(f.project, removed->inverse);
+    auto undone = ldoc::apply(f.project, removed->inverse);
     REQUIRE_MSG(undone.has_value(), "{}", undone.error());
     CHECK_MSG(f.project == before, "undoing the removal did not restore the link");
 }
@@ -1162,11 +1162,11 @@ LTEST_CASE(a_canvas_cannot_be_given_an_impossible_size_or_rate) {
     const Project before = f.project;
     Canvas bad = f.project.canvases.front();
     bad.width = 0;
-    CHECK(!apply(f.project, SetCanvas{bad}).has_value());
+    CHECK(!ldoc::apply(f.project, SetCanvas{bad}).has_value());
 
     bad = f.project.canvases.front();
     bad.fps = Fps{30, 0};
-    CHECK(!apply(f.project, SetCanvas{bad}).has_value());
+    CHECK(!ldoc::apply(f.project, SetCanvas{bad}).has_value());
     CHECK(f.project == before);
 }
 
@@ -1226,23 +1226,23 @@ LTEST_CASE(an_output_needs_a_canvas_but_a_bus_does_not_need_its_listeners) {
     orphan.id = Id::generate();
     orphan.name = "Nowhere";
     orphan.encode = Id::generate();
-    CHECK(!apply(f.project, AddOutput{orphan, 0}).has_value());
+    CHECK(!ldoc::apply(f.project, AddOutput{orphan, 0}).has_value());
     CHECK(f.project == before);
 
     Encode broke = f.project.encodes.front();
     broke.encoder.bitrate_kbps = 0;
-    CHECK(!apply(f.project, SetEncode{broke}).has_value());
+    CHECK(!ldoc::apply(f.project, SetEncode{broke}).has_value());
 
     Output live = f.project.outputs.front();
     live.enabled = true;
     live.destination.url.clear();
-    CHECK_MSG(!apply(f.project, SetOutput{live}).has_value(),
+    CHECK_MSG(!ldoc::apply(f.project, SetOutput{live}).has_value(),
               "an output was enabled with nowhere to send to");
     CHECK(f.project == before);
 
     // Removing a bus an audio encode reads is refused, the same way removing an encode an
     // output sends is: a bitstream with nothing to encode has no meaning.
-    CHECK_MSG(!apply(f.project, RemoveBus{f.encoded_bus}).has_value(),
+    CHECK_MSG(!ldoc::apply(f.project, RemoveBus{f.encoded_bus}).has_value(),
               "a bus was removed out from under an audio encode");
 
     // Removing a bus a source node routes to is allowed, and reported afterwards.
@@ -1435,7 +1435,7 @@ LTEST_CASE(a_batch_that_cannot_finish_leaves_nothing_behind) {
     cam.type = "source.v4l2";
 
     const Id nowhere = Id::generate();
-    const auto r = apply(f.project, make_batch({AddSource{cam, f.project.sources.size()},
+    const auto r = ldoc::apply(f.project, make_batch({AddSource{cam, f.project.sources.size()},
                                                 RenameScene{nowhere, "no such scene"}},
                                                "Add Doomed"));
     CHECK_MSG(!r.has_value(), "a batch with an impossible member was accepted");
@@ -1450,11 +1450,11 @@ LTEST_CASE(an_empty_batch_and_a_nested_one_are_refused) {
     Fixture f;
     const Project before = f.project;
 
-    CHECK(!apply(f.project, make_batch({}, "Nothing")).has_value());
+    CHECK(!ldoc::apply(f.project, make_batch({}, "Nothing")).has_value());
     CHECK_EQ(f.project, before);
 
     const Command inner = make_batch({RenameScene{f.scene, "Inner"}}, "Inner");
-    const auto nested = apply(f.project, make_batch({inner}, "Outer"));
+    const auto nested = ldoc::apply(f.project, make_batch({inner}, "Outer"));
     CHECK_MSG(!nested.has_value(), "a batch inside a batch was accepted");
     CHECK_EQ(f.project, before);
 }
@@ -1492,7 +1492,7 @@ LTEST_CASE(replay_can_be_enabled_without_a_network_address) {
     replay.destination.kind = DestinationKind::Replay;
     replay.destination.url.clear();
     replay.enabled = true;
-    const auto applied = apply(f.project, SetOutput{replay});
+    const auto applied = ldoc::apply(f.project, SetOutput{replay});
     REQUIRE_MSG(applied.has_value(), "{}", applied.error());
     CHECK(f.project.outputs.front().enabled);
     CHECK(f.project.outputs.front().destination.url.empty());

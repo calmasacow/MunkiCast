@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <windows.h>
 #else
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -313,26 +314,20 @@ std::expected<ProjectLock, std::string> ProjectLock::acquire(const fs::path& dir
     if (fd < 0)
         return std::unexpected(why("open", path));
 
-    // An open-file-description lock, not a plain F_SETLK process lock.
-    //
-    // POSIX record locks are owned by the *process*, so a second open_project() in the same
-    // process takes the lock again and both callers believe they hold it exclusively -- which is
-    // exactly the case that matters for us, where the UI and a background importer live in one
-    // process. OFD locks are owned by the file description, so two independent opens conflict
-    // the way anyone would expect, and they are still released by the kernel when the holder
-    // dies. Phase 3 wants flock() on macOS and LockFileEx() on Windows for the same property.
+    // Linux OFD record locks and macOS flock locks are tied to this open file description. A
+    // second open in the same process conflicts, and the kernel releases the lock when its fd
+    // closes.
+#ifdef F_OFD_SETLK
     struct flock fl{};
     fl.l_type = F_WRLCK;
     fl.l_whence = SEEK_SET;
     fl.l_start = 0;
     fl.l_len = 0;
     fl.l_pid = 0;
-#ifdef F_OFD_SETLK
-    const int lock_cmd = F_OFD_SETLK;
+    if (::fcntl(fd, F_OFD_SETLK, &fl) != 0) {
 #else
-    const int lock_cmd = F_SETLK;
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
 #endif
-    if (::fcntl(fd, lock_cmd, &fl) != 0) {
         const int err = errno;
         ::close(fd);
         if (err == EACCES || err == EAGAIN)
