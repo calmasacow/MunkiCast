@@ -170,7 +170,7 @@ class AlphaVideo {
         avio_context_free(&io_);
     }
 
-    bool open(const QString& path) {
+    bool open(const QString& path, bool alpha_only = true) {
         // ponytail: whole-file read up to 64 MB; longer clips still stream from disk.
         if (QFile file(path); file.size() > 0 && file.size() <= 64 * 1024 * 1024 &&
                               file.open(QIODevice::ReadOnly)) {
@@ -197,15 +197,14 @@ class AlphaVideo {
             return false;
         const auto* stream = input_->streams[stream_];
         const auto* alpha = av_dict_get(stream->metadata, "alpha_mode", nullptr, 0);
-        if (!alpha || std::string_view(alpha->value) != "1")
-            return false;
+        const bool has_alpha = alpha && std::string_view(alpha->value) == "1";
+        if (alpha_only && !has_alpha) return false;
         const auto codec = stream->codecpar->codec_id;
-        const auto* implementation =
-            avcodec_find_decoder_by_name(codec == AV_CODEC_ID_VP9   ? "libvpx-vp9"
-                                         : codec == AV_CODEC_ID_VP8 ? "libvpx"
-                                                                    : "");
+        const auto* implementation = has_alpha ?
+            avcodec_find_decoder_by_name(codec == AV_CODEC_ID_VP9 ? "libvpx-vp9" : "libvpx") :
+            avcodec_find_decoder(codec);
         if (!implementation)
-            throw std::runtime_error("WebM alpha requires FFmpeg libvpx decoder");
+            throw std::runtime_error(has_alpha ? "WebM alpha requires FFmpeg libvpx decoder" : "Media decoder unavailable");
         decoder_ = avcodec_alloc_context3(implementation);
         if (!decoder_ || avcodec_parameters_to_context(decoder_, stream->codecpar) < 0)
             throw std::runtime_error("alpha video decoder allocation failed");

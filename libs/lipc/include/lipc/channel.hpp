@@ -4,6 +4,7 @@
 
 #include "lipc/fd.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -31,7 +32,8 @@ enum class Empty : std::uint8_t {
 
 /// One end of a connected pair of sockets, carrying whole messages and file descriptors.
 ///
-/// `SOCK_SEQPACKET`, not `SOCK_STREAM`. A stream socket would make every reader responsible for
+/// Linux uses `SOCK_SEQPACKET`; Darwin uses a bounded length prefix over `SOCK_STREAM`.
+/// The transport owns framing so callers receive whole messages. A bare stream would require
 /// finding message boundaries in a byte soup, and a framing bug there is the kind that only
 /// appears under load -- which, for this program, means only during a show. Sequenced packets
 /// make the boundary the kernel's problem: one `send` is one `receive`, or an error.
@@ -78,7 +80,13 @@ public:
     [[nodiscard]] std::expected<bool, std::string> wait(int timeout_ms) const;
 
     /// Close this end. The peer's next receive reports `PeerGone`.
-    void close() { socket_.close(); }
+    void close() {
+        socket_.close();
+#ifdef __APPLE__
+        incoming_ = {};
+        received_ = 0;
+#endif
+    }
 
     /// Hand the descriptor to a child process. The channel is empty afterwards.
     [[nodiscard]] Fd take_socket() { return std::move(socket_); }
@@ -94,6 +102,11 @@ public:
 
 private:
     Fd socket_;
+#ifdef __APPLE__
+    std::array<std::byte, 4> header_{};
+    Message incoming_;
+    std::size_t received_ = 0;
+#endif
 };
 
 } // namespace lipc

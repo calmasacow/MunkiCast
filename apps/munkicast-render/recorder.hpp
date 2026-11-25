@@ -41,6 +41,10 @@ class Recorder {
         return encoder_ && munkicast::encode::encoder_takes_device_frames(*encoder_);
     }
 
+    [[nodiscard]] std::array<std::uint32_t, 2> device_output_size() const {
+        return takes_device_frames() ? output_size_ : std::array<std::uint32_t, 2>{};
+    }
+
     /// Which canvas is being recorded, or nil. The preview loop asks this to decide whether a
     /// canvas has to be composited at full size as well as preview size.
     [[nodiscard]] const ldoc::Id& canvas() const { return canvas_; }
@@ -191,6 +195,7 @@ class Recorder {
         canvas_ = canvas->id;
         width_ = cfg.source_width;
         height_ = cfg.source_height;
+        output_size_ = {cfg.width, cfg.height};
         frame_rate_ = static_cast<double>(cfg.fps_num) / cfg.fps_den;
         video_origin_ = -1;
         last_video_slot_ = -1;
@@ -207,11 +212,16 @@ class Recorder {
         if (!encoder_ || canvas != canvas_)
             return std::nullopt;
         std::string error;
+        const bool device_frame = bool(picture.nv12)
+#ifdef __APPLE__
+            || bool(picture.apple_nv12)
+#endif
+            ;
         if (picture.width != static_cast<std::int32_t>(width_) ||
             picture.height != static_cast<std::int32_t>(height_)) {
             error = "Output stopped because the canvas size changed.";
-        } else if (const auto* pixels = picture.nv12 ? nullptr : picture.read_from();
-                   pixels || (picture.nv12 && takes_device_frames())) {
+        } else if (const auto* pixels = device_frame ? nullptr : picture.read_from();
+                   pixels || (device_frame && takes_device_frames())) {
             const auto pts =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(frame_time - started_).count();
             // Match the encoder time base; early ticks must not submit duplicate timestamps.
@@ -225,11 +235,19 @@ class Recorder {
                 encode_lag_ += std::min(gap, encode_blocked_slots_);
                 const auto encode_started = std::chrono::steady_clock::now();
                 const auto& gpu = picture.nv12;
-                if (gpu ? munkicast::encode::encoder_video_device(*encoder_, gpu->fd, gpu->size,
+                bool sent = false;
+#ifdef __APPLE__
+                if (picture.apple_nv12)
+                    sent = munkicast::encode::encoder_video_apple(*encoder_, picture.apple_nv12.get(),
+                        picture.apple_nv12, pts, error);
+                else
+#endif
+                sent = gpu ? munkicast::encode::encoder_video_device(*encoder_, gpu->fd, gpu->size,
                                                                  gpu->id, gpu->pitch, gpu, pts,
                                                                  error)
                         : munkicast::encode::encoder_video(*encoder_, pixels, picture.stride, pts,
-                                                          error)) {
+                                                          error);
+                if (sent) {
                     last_video_slot_ = slot;
                     ++frames_;
                 }
@@ -376,6 +394,7 @@ class Recorder {
     ldoc::Id canvas_ = ldoc::Id::nil();
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
+    std::array<std::uint32_t, 2> output_size_{};
     std::chrono::steady_clock::time_point started_{};
     std::uint64_t frames_ = 0, missed_ = 0, encode_lag_ = 0, encode_blocked_slots_ = 0;
     double frame_rate_ = 0;

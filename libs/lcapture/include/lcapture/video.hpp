@@ -9,6 +9,9 @@
 #include <string>
 #include <vector>
 
+#ifdef __APPLE__
+struct __CVBuffer;
+#endif
 namespace munkicast::capture {
 struct VideoDevice {
     std::string path, name;
@@ -33,8 +36,16 @@ struct VideoOptions {
     /// out to be 8-bit, so this is a setting instead. A card with no 10-bit format ignores it,
     /// and a 10-bit format carrying 8-bit values is left alone rather than tone-mapped.
     bool ten_bit = false;
+    /// macOS only. Auto reads external devices straight from CoreMediaIO, bypassing the
+    /// AVCaptureSession graph and the system video effects (Vision, Reactions) it runs on every
+    /// frame; Apple's built-in cameras keep AVFoundation. Cmio/AVFoundation force one path.
+    enum class Backend : std::uint8_t { Auto, Cmio, AVFoundation } backend = Backend::Auto;
     friend bool operator==(const VideoOptions&, const VideoOptions&) = default;
 };
+#ifdef __APPLE__
+/// True when Auto would read this device through CoreMediaIO.
+[[nodiscard]] bool cmio_by_default(const std::string& path);
+#endif
 /// Raw camera layouts the GPU compositor converts itself. Bgra is already converted.
 enum class VideoLayout : std::uint8_t { Bgra, Yuyv, I420, Nv12 };
 struct VideoFrame {
@@ -47,6 +58,11 @@ struct VideoFrame {
     std::vector<std::uint8_t> pixels;
     VideoLayout layout = VideoLayout::Bgra;
     bool bt709 = false, full_range = false;
+#ifdef __APPLE__
+    /// Raw NV12 only: the retained capture CVPixelBuffer instead of copied `pixels`, which then
+    /// stay empty. IOSurface-backed, so the Metal compositor samples it without a host copy.
+    std::shared_ptr<__CVBuffer> surface{};
+#endif
 };
 class VideoCapture {
   public:
@@ -58,6 +74,9 @@ class VideoCapture {
     void start(Callback callback);
     void stop();
     [[nodiscard]] double negotiated_fps() const;
+#ifdef __APPLE__
+    [[nodiscard]] std::string last_error() const;
+#endif
     /// Poll incoming timing at most once per second for automatic modes. Explicit modes stay fixed.
     [[nodiscard]] bool signal_changed();
   private:

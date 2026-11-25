@@ -113,8 +113,14 @@ if os.environ.get("MUNKICAST_TEST_OBS"):
     sys.exit(0)
 
 listener = f"00000000:{int(sys.argv[1]):04X}"
-assert any(row.split()[1] == listener and row.split()[3] == "0A"
-           for row in Path("/proc/net/tcp").read_text().splitlines()[1:]), "Server must bind to 0.0.0.0"
+if sys.platform == "darwin":
+    listeners = subprocess.check_output(
+        ["/usr/sbin/lsof", "-nP", "-a", f"-iTCP:{int(sys.argv[1])}", "-sTCP:LISTEN", "-Fn"],
+        text=True)
+    assert f"n*:{int(sys.argv[1])}" in listeners.splitlines(), "Server must bind to all IPv4 interfaces"
+else:
+    assert any(row.split()[1] == listener and row.split()[3] == "0A"
+               for row in Path("/proc/net/tcp").read_text().splitlines()[1:]), "Server must bind to 0.0.0.0"
 bad = Client()
 assert bad.identify("wrong-password").get("closed")
 bad.socket.close()
@@ -174,8 +180,9 @@ client.request("SetCurrentSceneTransition", {"transitionName": "Fade"})
 client.request("SetCurrentSceneTransitionDuration", {"transitionDuration": 250})
 assert client.request("GetCurrentSceneTransition")["transitionDuration"] == 250
 client.request("SetCurrentSceneTransition", {"transitionName": "Cut"})
-assert "source.audio-input" in client.request("GetInputKindList")["inputKinds"]
-added = client.request("CreateInput", {**identity, "inputName": "Remote audio", "inputKind": "source.audio-input"})
+audio_kind = "source.media" if sys.platform == "darwin" else "source.audio-input"
+assert audio_kind in client.request("GetInputKindList")["inputKinds"]
+added = client.request("CreateInput", {**identity, "inputName": "Remote audio", "inputKind": audio_kind})
 input_id = {"inputUuid": added["inputUuid"]}
 item_id = {**identity, "sceneItemId": added["sceneItemId"]}
 assert client.request("GetSceneItemId", {**identity, "sourceUuid": added["inputUuid"]})["sceneItemId"] == added["sceneItemId"]

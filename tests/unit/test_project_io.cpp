@@ -11,11 +11,13 @@
 #include "ltest.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <filesystem>
 #include <format>
 #include <string>
 #include <vector>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -383,6 +385,28 @@ LTEST_CASE(a_project_cannot_be_opened_twice_at_once) {
     CHECK(!first->lock.held());
     const auto third = open_project(sd.project());
     CHECK_MSG(third.has_value(), "{}", third.has_value() ? std::string{} : third.error());
+}
+
+LTEST_CASE(a_project_lock_is_released_when_its_process_exits_without_cleanup) {
+    const ScratchDir sd{"lock-process-exit"};
+    REQUIRE(create_project(two_scene_project(), sd.project()).has_value());
+
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        const auto lock = ProjectLock::acquire(sd.project());
+        ::_exit(lock.has_value() ? 0 : 1); // No destructors: the kernel must release the lock.
+    }
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = ::waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    REQUIRE(waited == child);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+    CHECK(ProjectLock::acquire(sd.project()).has_value());
 }
 
 LTEST_CASE(a_project_from_a_newer_build_opens_read_only) {

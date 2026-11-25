@@ -148,6 +148,9 @@ std::expected<OmarchyTheme, std::string> read_omarchy(const std::filesystem::pat
         return std::unexpected(std::format("{}: line {}: {}", colors.string(),
                                            e.source().begin.line,
                                            std::string_view{e.description()}));
+    } catch (const std::exception& e) {
+        // Some shared toml++ builds do not preserve parse_error RTTI across the dylib boundary.
+        return std::unexpected(std::format("{}: {}", colors.string(), e.what()));
     }
 
     std::vector<std::pair<std::string, Color>> tokens;

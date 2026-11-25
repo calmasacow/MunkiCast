@@ -19,6 +19,9 @@
 #include <limits>
 #include <span>
 #include <spawn.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -216,8 +219,10 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
         }
         if (auto wrote = write_memfd(slot->fd, pixels); !wrote)
             return std::unexpected(wrote.error());
+#ifndef __APPLE__
         if (immutable && ::fcntl(slot->fd.get(), F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) != 0)
             return std::unexpected(std::format("seal immutable frame: {}", std::strerror(errno)));
+#endif
     }
 
     std::vector<std::byte> payload;
@@ -629,14 +634,18 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
             return std::unexpected(std::format("fstat: {}", std::strerror(errno)));
         if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) < need)
             return std::unexpected(std::string{"the frame buffer is shorter than the frame"});
+#ifdef __APPLE__
+        // Darwin cannot seal writes. Copy worker frames before acknowledging/reusing them.
+        const bool borrow = false;
+        constexpr int populate = 0;
+#else
         const int seals = ::fcntl(fresh.fd.get(), F_GET_SEALS);
         constexpr int immutable_seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW;
         const bool borrow =
             borrow_immutable_ && seals >= 0 && (seals & immutable_seals) == immutable_seals;
-        // Establish page tables on the receiver thread, before GPU upload reads
-        // the frame. Thousands of minor faults otherwise land on the render path.
-        fresh.view = ::mmap(nullptr, need, PROT_READ, MAP_SHARED | (borrow ? MAP_POPULATE : 0),
-                            fresh.fd.get(), 0);
+        const int populate = borrow ? MAP_POPULATE : 0;
+#endif
+        fresh.view = ::mmap(nullptr, need, PROT_READ, MAP_SHARED | populate, fresh.fd.get(), 0);
         if (fresh.view == MAP_FAILED)
             return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
         fresh.bytes = need;
@@ -1169,6 +1178,23 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
     }
 }
 
+std::filesystem::path worker_executable(const std::filesystem::path& build_path) {
+#ifdef __APPLE__
+    std::uint32_t size = 0;
+    (void)_NSGetExecutablePath(nullptr, &size);
+    std::vector<char> buffer(size);
+    if (_NSGetExecutablePath(buffer.data(), &size) == 0) {
+        std::error_code error;
+        const auto executable = std::filesystem::canonical(buffer.data(), error);
+        if (!error) {
+            const auto adjacent = executable.parent_path() / build_path.filename();
+            if (std::filesystem::is_regular_file(adjacent, error)) return adjacent;
+        }
+    }
+#endif
+    return build_path;
+}
+
 std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& exe,
                                                  lipc::Fd child_end) {
     if (!child_end.valid())
@@ -1188,10 +1214,30 @@ std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& ex
 
     if (const int rc = ::posix_spawn_file_actions_adddup2(&actions, child_end.get(), 3); rc != 0)
         return std::unexpected(std::format("dup2: {}", std::strerror(rc)));
+#ifdef __APPLE__
+    for (int fd = 0; fd < 3; ++fd) {
+        if (::fcntl(fd, F_GETFD) >= 0) {
+            if (const int rc = ::posix_spawn_file_actions_addinherit_np(&actions, fd); rc != 0)
+                return std::unexpected(std::format("inherit standard descriptor: {}", std::strerror(rc)));
+        }
+    }
+#else
     if (const int rc = ::posix_spawn_file_actions_addclosefrom_np(&actions, 4); rc != 0)
         return std::unexpected(std::format("closefrom: {}", std::strerror(rc)));
+#endif
+    posix_spawnattr_t attributes;
+    if (const int rc = ::posix_spawnattr_init(&attributes); rc != 0)
+        return std::unexpected(std::format("spawn attributes: {}", std::strerror(rc)));
+    struct Attributes {
+        posix_spawnattr_t* value;
+        ~Attributes() { ::posix_spawnattr_destroy(value); }
+    } attributes_guard{&attributes};
+#ifdef __APPLE__
+    if (const int rc = ::posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT); rc != 0)
+        return std::unexpected(std::format("spawn close-on-exec: {}", std::strerror(rc)));
+#endif
 
-    std::string path = exe.string();
+    std::string path = worker_executable(exe).string();
     std::vector<std::string> owned;
     for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
         const std::string_view item{*entry};
@@ -1208,7 +1254,7 @@ std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& ex
     char* argv[] = {path.data(), nullptr};
 
     pid_t pid = 0;
-    const int rc = ::posix_spawn(&pid, path.c_str(), &actions, nullptr, argv, envp.data());
+    const int rc = ::posix_spawn(&pid, path.c_str(), &actions, &attributes, argv, envp.data());
     if (rc != 0)
         return std::unexpected(std::format("could not start the renderer: {}", std::strerror(rc)));
     return pid;

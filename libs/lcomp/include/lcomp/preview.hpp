@@ -318,6 +318,9 @@ serve_preview(lipc::Channel channel, FrameSource frames = {}, FramesDone done = 
 /// a fork there can only call async-signal-safe functions. The child's descriptor is 3, named
 /// by `MUNKICAST_CHANNEL_FD`, so it does not depend on which number this process happened to
 /// hold.
+/// Locate a worker beside the running app in a macOS bundle, or use its build-tree path.
+[[nodiscard]] std::filesystem::path worker_executable(const std::filesystem::path& build_path);
+
 [[nodiscard]] std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& exe,
                                                                lipc::Fd child_end);
 

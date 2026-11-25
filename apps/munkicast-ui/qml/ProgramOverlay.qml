@@ -402,6 +402,8 @@ Item {
     }
 
     function projectorRows() {
+        if (Qt.platform.os === "osx")
+            return [overlay.row(qsTr("Projectors unavailable on macOS"), "", false, () => {})];
         function choices(preview) {
             const children = [overlay.row(qsTr("Windowed"), "", true,
                 () => Preview.openProjector(overlay.canvasId, preview, false, "")),
