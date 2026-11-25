@@ -4,6 +4,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Controls as Controls
 import MunkiCast
 
 /// What one source is configured to be: the gear at the bottom of the Sources panel, and a
@@ -69,9 +70,30 @@ Item {
                                            "source.slideshow", "source.playlist", "source.screen",
                                            "source.window", "source.game", "source.browser"]
                                           .indexOf(dialog.typeId) >= 0
+    /// Settings worth previewing before OK: the ones chosen in one go, rather than typed.
+    ///
+    /// A file, a device, a screen, a window. Picking one of these is a single decision with a
+    /// single answer, and seeing it is the reason the operator picked it. The typed fields --
+    /// a resolution, a URL, a frame rate -- are deliberately not here: each keystroke would be
+    /// a reconfigure, and the picture would blank on the way to every digit.
+    readonly property var previewKeys: ["file", "device", "output", "window", "url", "playlist"]
+
+    function previewEdits() {
+        const out = {};
+        for (const key of dialog.previewKeys) {
+            const value = dialog.pending[key];
+            if (value !== undefined && String(value) !== String(dialog.details.settings[key]))
+                out[key] = value;
+        }
+        return out;
+    }
+
     function refreshPreview() {
-        dialog.previewKey = Preview.setPreviewTarget(
-            "settings", dialog.visible && dialog.renderPreview ? dialog.sourceId : "");
+        const wanted = dialog.visible && dialog.renderPreview ? dialog.sourceId : "";
+        // Opening and closing the dialog has to re-ask, not only a resize of the card.
+        Preview.requestSize(preview, wanted === "" ? 0 : preview.previewEdge);
+        dialog.previewKey = Preview.setPreviewTargetWith(
+            "settings", wanted, wanted === "" ? ({}) : dialog.previewEdits());
     }
 
     signal closed
@@ -96,6 +118,14 @@ Item {
         dialog.refreshPreview();
     }
 
+    // The anchor is the node's, applied immediately, so our copy of `details` goes stale the
+    // moment we write one -- and `value` is bound to that copy, so the field snapped back to the
+    // old choice until the dialog was reopened. Re-read after writing.
+    function setAnchor(x, y) {
+        Document.setSourceAnchor(dialog.sourceId, x, y);
+        dialog.details = Document.sourceDetails(dialog.sourceId);
+    }
+
     function close() {
         dialog.visible = false;
         dialog.sourceId = "";
@@ -114,6 +144,10 @@ Item {
         if (key === "device" && next.useCoreMediaIO !== undefined)
             next.useCoreMediaIO = Document.coreMediaIODefault(String(value));
         dialog.pending = next;
+        // Picking a file or a device is the moment to show it, not OK. `refreshPreview` is a
+        // no-op when nothing it cares about moved, so this costs nothing on the other keys.
+        if (dialog.previewKeys.indexOf(key) >= 0)
+            dialog.refreshPreview();
     }
 
     /// Back to what a brand-new source of this type would be. The name is left alone: nobody
@@ -128,6 +162,11 @@ Item {
     }
 
     function accept() {
+        // A click on OK does not move keyboard focus, so a field still being typed into never
+        // fires its own commit: the URL you just typed stays in the TextInput and `pending`
+        // keeps the value it had when the dialog opened. Taking focus first makes every
+        // half-typed field finish into `pending` before it is read.
+        dialog.forceActiveFocus();
         Document.applySourceSettings(dialog.sourceId, dialog.pendingName, dialog.pending);
         dialog.close();
     }
@@ -156,7 +195,17 @@ Item {
         y: (parent.height - height) / 2
         DialogGeometry { minimumWidth: 480; minimumHeight: 400 }
         width: Math.min(parent.width - 48, 760)
-        height: Math.min(parent.height - 48, 660)
+        // Tall enough for the fields it actually has, up to what the window will give it. The
+        // old fixed 660 cut the last rows off below the fold of a dialog that does not scroll by
+        // dragging and showed no scrollbar, so a setting that was present read as missing --
+        // which is exactly how the text anchor rows were reported as not existing.
+        // Sized from the fields alone, never from `preview`: the preview's own height is a
+        // fraction of this one, so including it is a binding loop that QML breaks by keeping a
+        // stale value -- measured, that made the dialog *shorter* than the fixed height it
+        // replaced. The preview is 30% of the frame, hence dividing by 0.7 rather than adding
+        // it, and 110 covers the title and button bars.
+        height: Math.min(parent.height - 48,
+                         Math.max(400, (fields.implicitHeight + 110) / 0.7))
         color: Theme.c.panelBackground
         border.width: 1
         border.color: Theme.c.accent
@@ -223,6 +272,19 @@ Item {
             id: preview
 
             objectName: "sourceSettingsPreview"
+
+            // Every other preview surface tells the renderer how big a picture it wants; this
+            // one never did, so the hidden canvas it asks for was composited at whatever edge
+            // the rest of the shell happened to want -- and with no other preview on screen,
+            // at a single pixel. The card then drew "waiting for a picture" indefinitely.
+            readonly property int previewEdge:
+                Math.ceil(Math.max(width, height) * Screen.devicePixelRatio)
+            onPreviewEdgeChanged:
+                Preview.requestSize(preview,
+                                    dialog.visible && dialog.renderPreview ? previewEdge : 0)
+            Component.onCompleted:
+                Preview.requestSize(preview,
+                                    dialog.visible && dialog.renderPreview ? previewEdge : 0)
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: titleBar.bottom
@@ -389,6 +451,9 @@ Item {
             contentHeight: fields.implicitHeight
             clip: true
             boundsBehavior: Flickable.StopAtBounds
+            // Shown whenever the fields do not fit, so "there is more below" is visible rather
+            // than something the operator has to guess at by scrolling.
+            Controls.ScrollBar.vertical: Controls.ScrollBar { policy: Controls.ScrollBar.AsNeeded }
             // Nothing here scrolls by being dragged (ADR-0039). The wheel has to come back,
             // because Flickable drops it along with the drag.
             interactive: false
@@ -459,8 +524,14 @@ Item {
                         }
                         labelWidth: 150
                         currentValue: dialog.pending[settingRow.modelData.key]
+                        // A font row edits the family and its style, which are two settings. The
+                        // style's key is the family's with "Style" appended -- "font" and
+                        // "fontStyle" -- so one row knows both without a second spec.
+                        styleValue: dialog.pending[settingRow.modelData.key + "Style"]
                         onCommitted: newValue =>
                             dialog.setValue(settingRow.modelData.key, newValue)
+                        onStyleCommitted: newValue =>
+                            dialog.setValue(settingRow.modelData.key + "Style", newValue)
                         onBrowseRequested: {
                             const key = settingRow.modelData.key;
                             const current = dialog.pending[key];
@@ -472,6 +543,61 @@ Item {
                             else if (FileDialog.lastError() !== "")
                                 NoticeLog.add(FileDialog.lastError());
                         }
+                    }
+                }
+
+                // Where the type sits on the canvas, on the page the type is set on rather than
+                // only in Properties. These are the node's, not the source's -- so unlike every
+                // field above they are applied immediately, to all the places this source is
+                // used, which is what the header promises. OK and Cancel govern the settings;
+                // these say so themselves rather than pretending to be pending edits.
+                Column {
+                    width: fields.width
+                    visible: dialog.typeId === "source.text"
+                    spacing: 2
+
+                    ChoiceField {
+                        width: parent.width
+                        objectName: "sourceAnchorH"
+                        label: qsTr("Anchor H")
+                        labelWidth: 150
+                        // Right-aligned like every SettingRow caption above, so these sit in the
+                        // same column rather than reading as a different kind of field.
+                        labelAlign: Text.AlignRight
+                        choices: ["0", "0.5", "1"]
+                        choiceLabels: ({"0": qsTr("Left"), "0.5": qsTr("Centre"), "1": qsTr("Right")})
+                        value: dialog.known ? String(dialog.details.anchorX) : "0"
+                        onCommitted: newValue => dialog.setAnchor(
+                            Number(newValue), dialog.known ? dialog.details.anchorY : 0)
+                    }
+
+                    ChoiceField {
+                        width: parent.width
+                        objectName: "sourceAnchorV"
+                        label: qsTr("Anchor V")
+                        labelWidth: 150
+                        // Right-aligned like every SettingRow caption above, so these sit in the
+                        // same column rather than reading as a different kind of field.
+                        labelAlign: Text.AlignRight
+                        choices: ["0", "0.5", "1"]
+                        choiceLabels: ({"0": qsTr("Top"), "0.5": qsTr("Middle"), "1": qsTr("Bottom")})
+                        value: dialog.known ? String(dialog.details.anchorY) : "0"
+                        onCommitted: newValue => dialog.setAnchor(
+                            dialog.known ? dialog.details.anchorX : 0, Number(newValue))
+                    }
+
+                    Text {
+                        x: 154
+                        width: Math.max(40, parent.width - x)
+                        wrapMode: Text.WordWrap
+                        text: dialog.known && dialog.details.anchorMixed
+                            ? qsTr("Which corner or edge of the text its position marks. The places this text is used do not agree right now; choosing here sets all of them.")
+                            : qsTr("Which corner or edge of the text its position marks. Right pins the text's right edge, so it grows leftwards. Applied as soon as you choose it, to every place this text is used.")
+                        font.pixelSize: 10
+                        color: dialog.known && dialog.details.anchorMixed
+                            ? Theme.c.warning : Theme.c.textMuted
+                        topPadding: 2
+                        bottomPadding: 6
                     }
                 }
 

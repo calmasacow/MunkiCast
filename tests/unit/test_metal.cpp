@@ -139,7 +139,7 @@ ldoc::Project show(int width = 16, int height = 16) {
     auto node = ldoc::make_node(ldoc::NodeKind::Source, "screen");
     std::get<ldoc::SourceData>(node.data).source = source.id;
     node.layout.fit = ldoc::FitMode::Stretch;
-    node.layout.size = {static_cast<double>(width), static_cast<double>(height)};
+    node.layout.size = {1.0, 1.0}; // The whole canvas, whatever its size (ADR-0070).
     ldoc::Scene scene;
     scene.id = ldoc::Id::generate();
     scene.canvas = p.canvases[0].id;

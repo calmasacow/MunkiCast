@@ -447,6 +447,98 @@ int main(int argc, char** argv) {
                     return false;
                 });
             };
+            // The text settings dialog shows its own anchor rows, and the Properties panel
+            // hides the box controls for text.
+            //
+            // Checked against the live scene graph, not the QML source, because the bug this
+            // covers was not a missing control: the vertical rows existed and were wired up,
+            // but as the second of a pair they carried an empty label and read as nothing at
+            // all. A control nobody can identify is a control nobody has, so the caption is
+            // checked as well as the visibility.
+            {
+                // No `settle` in this scope -- it is defined with the main check further down --
+                // so events are pumped directly.
+                const auto pump = [] {
+                    for (int i = 0; i < 20; ++i) {
+                        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                        QThread::msleep(10);
+                    }
+                };
+                workspace.selectWorkspace(0);
+                workspace.resetLayout();
+                report(document.createCollection(QStringLiteral("Text controls QA")),
+                       "create isolated collection for the text control check");
+                document.addScene(QStringLiteral("Text scene"));
+                document.addNewSourceToScene(QStringLiteral("Anchor check"),
+                                             QStringLiteral("source.text"));
+                // Properties is a tab beside Info and Log, so it has to be brought to the
+                // front: a panel that is not the active tab is not loaded, and its rows do not
+                // exist to be found.
+                workspace.openPanel(QStringLiteral("properties"));
+                workspace.activate(QStringLiteral("properties"));
+                pump();
+                const auto labelled = [&](const QString& name, const QString& caption) {
+                    return wait_until([&] {
+                        for (auto* field : collect(window->contentItem(), name)) {
+                            if (!field->isVisible() || field->width() <= 0.0) continue;
+                            QList<QQuickItem*> stack{field};
+                            while (!stack.isEmpty()) {
+                                QQuickItem* item = stack.takeLast();
+                                if (item->isVisible() &&
+                                    item->property("text").toString() == caption)
+                                    return true;
+                                stack.append(item->childItems());
+                            }
+                        }
+                        return false;
+                    });
+                };
+                const auto absent = [&](const QString& name) {
+                    for (auto* field : collect(window->contentItem(), name))
+                        if (field->isVisible() && field->width() > 0.0) return false;
+                    return true;
+                };
+                report(labelled(QStringLiteral("anchorH"), QStringLiteral("Anchor H")) &&
+                           labelled(QStringLiteral("anchorV"), QStringLiteral("Anchor V")),
+                       "Properties shows both anchor axes, each saying which one it is");
+                report(absent(QStringLiteral("alignH")) && absent(QStringLiteral("alignV")),
+                       "and hides the box alignment, which a text node has no box for");
+                for (auto* dialog : collect(window->contentItem(),
+                                            QStringLiteral("sourceSettingsDialog"))) {
+                    QMetaObject::invokeMethod(dialog, "open",
+                                              Q_ARG(QVariant, document.nodeProperties()
+                                                                  .value("sourceId")));
+                    pump();
+                    report(labelled(QStringLiteral("sourceAnchorH"),
+                                    QStringLiteral("Anchor H")) &&
+                               labelled(QStringLiteral("sourceAnchorV"),
+                                        QStringLiteral("Anchor V")),
+                           "the text settings page carries both anchor axes itself");
+                    // The anchor is applied immediately to the nodes, so the field has to show
+                    // the new choice straight away. It used to snap back to the old one and only
+                    // read correctly after the dialog was closed and reopened.
+                    const auto shown = [&](const QString& name) {
+                        for (auto* field : collect(window->contentItem(), name))
+                            if (field->isVisible())
+                                return field->property("value").toString();
+                        return QString{};
+                    };
+                    QMetaObject::invokeMethod(dialog, "setAnchor", Q_ARG(QVariant, 1.0),
+                                              Q_ARG(QVariant, 1.0));
+                    pump();
+                    report(shown(QStringLiteral("sourceAnchorH")) == QStringLiteral("1") &&
+                               shown(QStringLiteral("sourceAnchorV")) == QStringLiteral("1"),
+                           "and both fields show a new anchor without being reopened");
+                    if (parser.isSet(shot_opt)) {
+                        QDir().mkpath(parser.value(shot_opt));
+                        window->grabWindow().save(parser.value(shot_opt) +
+                                                  QStringLiteral("/text-settings.png"));
+                    }
+                    QMetaObject::invokeMethod(dialog, "close");
+                    pump();
+                }
+            }
+
             workspace.selectWorkspace(0);
             workspace.resetLayout();
             report(document.createCollection(QStringLiteral("Panel QA first")),
@@ -2045,6 +2137,32 @@ int main(int argc, char** argv) {
                         settle();
                         report(bitrate->property("value").toInt() == original.encoder.bitrate_kbps,
                                "undo refreshes Encode properties");
+                        // Half-typed input is incomplete, so it is worth nothing and the last
+                        // committed value is worth keeping. A draft started against one value must
+                        // never be written over a different one that arrived meanwhile -- here an
+                        // undo, but a collection switch or a remote command does the same thing.
+                        if (auto* input = bitrate->findChild<QObject*>(QStringLiteral("numberInput"))) {
+                            auto* typed = qobject_cast<QQuickItem*>(input);
+                            typed->forceActiveFocus();
+                            QKeyEvent select_all{QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier};
+                            QCoreApplication::sendEvent(window, &select_all);
+                            QKeyEvent digits{QEvent::KeyPress, 0, Qt::NoModifier, QStringLiteral("9500")};
+                            QCoreApplication::sendEvent(window, &digits);
+                            settle();
+                            report(typed->property("text").toString() == QStringLiteral("9500"),
+                                   "a number field holds a draft while it is being typed into");
+                            document.redo();
+                            settle();
+                            report(typed->property("text").toString() == QStringLiteral("40000"),
+                                   "a value arriving underneath replaces the draft rather than queueing behind it");
+                            typed->setFocus(false);
+                            settle();
+                            report(document.encodeSettings(id).value("bitrate").toInt() == 40000 &&
+                                       bitrate->property("value").toInt() == 40000,
+                                   "leaving a field whose value moved keeps that value, not the abandoned draft");
+                            document.undo();
+                            settle();
+                        }
                     }
                     if (auto* scale = field("encodeRescale")) {
                         QMetaObject::invokeMethod(scale, "committed", Q_ARG(QString, QStringLiteral("lanczos")));
@@ -2590,12 +2708,12 @@ int main(int argc, char** argv) {
                                      {"loop", true}};
                     auto background = ldoc::make_node(ldoc::NodeKind::Source, "Preview red");
                     std::get<ldoc::SourceData>(background.data).source = red.id;
-                    background.layout.size = {static_cast<double>(canvas.width), static_cast<double>(canvas.height)};
+                    background.layout.size = {1.0, 1.0}; // fractions of the canvas (ADR-0070), not pixels
                     auto sound = ldoc::make_node(ldoc::NodeKind::Source, "Preview tone");
                     auto& soundData = std::get<ldoc::SourceData>(sound.data);
                     soundData.source = tone.id;
                     soundData.audio.bus = graphProject.buses.front().id;
-                    sound.layout.size = {32, 32};
+                    sound.layout.size = {32.0 / canvas.width, 32.0 / canvas.height};
                     ldoc::Scene scene;
                     scene.id = ldoc::Id::generate();
                     scene.canvas = canvas.id;
@@ -3316,8 +3434,14 @@ int main(int argc, char** argv) {
             const QString placed = document.selectedNode();
             report(!document.placedRect(QString{}, placed).isEmpty(),
                    "each visual worker source exposes its actual output box to transform tools");
+            // Halved against the node's own width rather than against 1920: a text source is
+            // as wide as its laid-out type, not as wide as a setting, so there is no one number
+            // every worker type shares any more.
+            const double full = document.placedRect(QString{}, placed).value("width").toDouble();
             document.setNodeScale(0.5, 1.0);
-            report(std::abs(document.placedRect(QString{}, placed).value("width").toDouble() - 960.0) < 1.0,
+            report(full > 0.0 &&
+                       std::abs(document.placedRect(QString{}, placed).value("width").toDouble() -
+                                full / 2.0) < 1.0,
                    "resizing a worker source updates its visible transform rectangle");
             document.undo();
             document.undo();
@@ -3561,6 +3685,45 @@ int main(int argc, char** argv) {
                        "opening a capture source's settings asks for a live preview");
                 report(control("sourceSettingsLive") != nullptr,
                        "and the card has somewhere to draw it");
+                {
+                    // Choosing a device is one decision with one answer, and seeing it is why
+                    // the operator chose it -- so the preview follows the pending edit rather
+                    // than waiting for OK. The typed fields deliberately do not, because each
+                    // keystroke would reconfigure the worker and blank the picture.
+                    const auto before = dialog->property("previewKey").toString();
+                    QMetaObject::invokeMethod(dialog, "setValue",
+                                              Q_ARG(QVariant, QStringLiteral("device")),
+                                              Q_ARG(QVariant, QStringLiteral("/dev/video9")));
+                    settle();
+                    QVariant pending;
+                    const bool asked = QMetaObject::invokeMethod(dialog, "previewEdits",
+                                                                 Q_RETURN_ARG(QVariant, pending));
+                    report(asked && pending.toMap().value(QStringLiteral("device")).toString() ==
+                                        QStringLiteral("/dev/video9"),
+                           "picking a device previews the choice before OK is pressed");
+                    QMetaObject::invokeMethod(dialog, "setValue",
+                                              Q_ARG(QVariant, QStringLiteral("timeoutFrames")),
+                                              Q_ARG(QVariant, 9));
+                    settle();
+                    QVariant typed;
+                    QMetaObject::invokeMethod(dialog, "previewEdits",
+                                              Q_RETURN_ARG(QVariant, typed));
+                    report(!typed.toMap().contains(QStringLiteral("timeoutFrames")),
+                           "but a typed field does not, so the picture does not blank per keystroke");
+                    report(!before.isEmpty(), "and the preview key survived the edit");
+                    // Asking for a target is only half of it: the renderer also has to be told
+                    // how big a picture to composite. Without this the hidden canvas was drawn
+                    // at whatever edge the rest of the shell wanted, or at one pixel when
+                    // nothing else wanted a picture at all, and the card never filled in.
+                    const auto cards =
+                        collect(window->contentItem(), QStringLiteral("sourceSettingsPreview"));
+                    QQuickItem* card = nullptr;
+                    for (QQuickItem* item : cards)
+                        if (item->isVisible())
+                            card = item;
+                    report(card != nullptr && card->property("previewEdge").toInt() > 1,
+                           "and the settings card asks for a picture bigger than one pixel");
+                }
                 for (const char* key : {"settingInput_deactivateWhenHidden", "settingInput_buffering",
                                         "settingInput_autoReset"}) {
                     auto* checkbox = control(key);
@@ -4094,6 +4257,60 @@ int main(int argc, char** argv) {
                            document.undoDescription() == after_add,
                        "one undo puts the resize back where it started");
 
+                // Anchoring. The unit tests cover the placement arithmetic; what they cannot
+                // cover is that the overlay, the solver and the stored position still agree
+                // once a real pointer has dragged an anchored node -- which is exactly where a
+                // sign error hides, because it only shows as a jump on the first grab.
+                {
+                    const QVariantMap before = document.nodeProperties();
+                    document.setNodeAnchor(0.5, 0.5);
+                    settle();
+                    const QVariantMap centred = document.nodeProperties();
+                    report(std::abs(centred.value(QStringLiteral("anchorX")).toDouble() - 0.5) <
+                                   1e-6 &&
+                               std::abs(centred.value(QStringLiteral("anchorY")).toDouble() -
+                                        0.5) < 1e-6,
+                           "a node can be anchored by its centre rather than its corner");
+                    // Changing what the position is measured from must not move the picture, so
+                    // the stored position has to shift by half the node's width to compensate.
+                    report(std::abs(centred.value(QStringLiteral("positionX")).toDouble() -
+                                    before.value(QStringLiteral("positionX")).toDouble()) > 0.5,
+                           "anchoring by the centre moves the stored position to compensate");
+
+                    const QPointF from = frame->mapToScene(
+                        QPointF(frame->width() / 2.0, frame->height() / 2.0));
+                    const QPointF to = frame->mapToScene(
+                        QPointF(frame->width() / 2.0 + 40.0, frame->height() / 2.0));
+                    post(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+                    post(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+                    post(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+                    settle();
+                    const double wanted = 40.0 * 1920.0 / frame->width();
+                    const QVariantMap dragged = document.nodeProperties();
+                    // The node has to move by what the pointer moved, not by that plus half its
+                    // own width: an anchor the solver did not invert would show up here.
+                    report(std::abs(dragged.value(QStringLiteral("positionX")).toDouble() -
+                                    centred.value(QStringLiteral("positionX")).toDouble() -
+                                    wanted) < 2.0,
+                           "dragging an anchored node moves it by the drag, not by the anchor");
+                    // Three commands to put back, not two: the drag, and the pair that
+                    // `setNodeAnchor` runs to move the anchor without moving the picture. Undoing
+                    // two left the node anchored by its centre, which moved every resize the
+                    // checks below go on to make -- so the anchor is asserted back to where it
+                    // started rather than assumed.
+                    document.undo();
+                    document.undo();
+                    document.undo();
+                    settle();
+                    const QVariantMap back = document.nodeProperties();
+                    report(std::abs(back.value(QStringLiteral("anchorX")).toDouble()) < 1e-6 &&
+                               std::abs(back.value(QStringLiteral("anchorY")).toDouble()) < 1e-6 &&
+                               std::abs(back.value(QStringLiteral("positionX")).toDouble() -
+                                        before.value(QStringLiteral("positionX")).toDouble()) <
+                                   0.05,
+                           "undo puts the anchor and the position back together");
+                }
+
                 const auto drag_handle = [&](QPointF to, Qt::KeyboardModifiers mods) {
                     post(QEvent::MouseButtonPress, corner, Qt::LeftButton, Qt::LeftButton, mods);
                     post(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton, mods);
@@ -4617,6 +4834,82 @@ int main(int argc, char** argv) {
                         tile = t;
                 }
                 report(tile != nullptr, "the new source has a tile to right-click");
+                {
+                    // Every tile that is not a colour carries somewhere to draw a still, and
+                    // the dialog walks them one at a time rather than asking the renderer for
+                    // a live composite per tile. Headless there is no renderer to produce a
+                    // picture, so what is checked is that the asking happens and is bounded.
+                    int holders = 0;
+                    for (QQuickItem* t :
+                         collect(window->contentItem(), QStringLiteral("existingSourceTile"))) {
+                        if (!t->isVisible() ||
+                            !t->property("modelData").toMap().value("swatch").toString().isEmpty())
+                            continue;
+                        if (!collect(t, QStringLiteral("existingSourceThumb")).isEmpty())
+                            ++holders;
+                    }
+                    report(holders > 0, "every non-colour tile carries somewhere to draw a still");
+                    const auto first = preview.keepStill(clicked);
+                    report(!first.isEmpty() && first != preview.canvasKey(QString{}),
+                           "warming a tile draws it into its own canvas, not the programme's");
+                    report(preview.keepStill(QString{}).isEmpty(),
+                           "and the dialog releases that slot when it has nothing left to warm");
+                    report(!preview.hasStill(QStringLiteral("not-a-source")),
+                           "a source that never drew reports no still rather than a blank one");
+                    // A text source carries a `color` for its glyphs. Reading that as a swatch
+                    // painted the whole tile in the font colour, which said nothing about the
+                    // text and stopped it ever being given a turn at a real thumbnail.
+                    bool text_swatch = false, colour_swatch = false, image_file = false;
+                    for (const QVariant& entry : document.sourcesOfType(QStringLiteral("source.text")))
+                        text_swatch = text_swatch || !entry.toMap().value("swatch").toString().isEmpty();
+                    for (const QVariant& entry : document.sourcesOfType(QStringLiteral("source.color")))
+                        colour_swatch = colour_swatch || !entry.toMap().value("swatch").toString().isEmpty();
+                    // An image added here has the type's defaults, and the default file is
+                    // empty, so one has to be given a path before the tile can carry it.
+                    for (const QVariant& entry : document.sourcesOfType(QStringLiteral("source.image"))) {
+                        const auto id = entry.toMap().value("id").toString();
+                        auto settings =
+                            document.sourceDetails(id).value(QStringLiteral("settings")).toMap();
+                        settings[QStringLiteral("file")] = QStringLiteral("/tmp/not-read.png");
+                        document.applySourceSettings(id, QString{}, settings);
+                        break;
+                    }
+                    settle();
+                    for (const QVariant& entry : document.sourcesOfType(QStringLiteral("source.image")))
+                        image_file = image_file || !entry.toMap().value("file").toString().isEmpty();
+                    report(!text_swatch, "a text source's font colour is not read as a tile swatch");
+                    report(colour_swatch, "but a colour source still paints its own swatch");
+                    report(image_file, "and an image tile carries its file, so it draws without the renderer");
+                    // "Used by 3" says how many, not which. The menu answers which, and acts.
+                    const auto used = document.scenesUsingDetail(clicked);
+                    const auto names = document.scenesUsing(clicked);
+                    report(used.size() == names.size(),
+                           "the Used by list names the same scenes the delete warning does");
+                    if (!used.isEmpty()) {
+                        const auto first = used.front().toMap();
+                        report(!first.value("id").toString().isEmpty() &&
+                                   first.value("placements").toInt() > 0,
+                               "and carries a scene id and a placement count, not just a name");
+                        document.showSceneInBackground(first.value("id").toString());
+                        settle();
+                        report(document.selectedScene() == first.value("id").toString(),
+                               "and picking one selects that scene behind the dialog");
+                        report(document.currentCanvas() == first.value("canvasId").toString(),
+                               "together with the canvas it belongs to");
+                    }
+                    report(document.scenesUsingDetail(QStringLiteral("not-an-id")).isEmpty(),
+                           "and a source that is not there is used by nothing");
+                    // Selecting a scene rebuilds the grid, so the delegate `tile` pointed at is
+                    // gone. Not null -- destroyed -- so it has to be found again rather than
+                    // guarded against.
+                    tile = nullptr;
+                    for (QQuickItem* t :
+                         collect(window->contentItem(), QStringLiteral("existingSourceTile"))) {
+                        const QVariant data = t->property("modelData");
+                        if (data.toMap().value("id").toString() == clicked)
+                            tile = t;
+                    }
+                }
                 report(tile && tile->property("modelData").toMap().value("name").toString() ==
                                    QStringLiteral("Named input"),
                        "source rename updates the open category without switching it");
@@ -7295,7 +7588,11 @@ int main(int argc, char** argv) {
                     if (!source)
                         return false;
                     lcomp::GapReason why = lcomp::GapReason::NoSize;
-                    const auto frame = lcomp::drawn_frame(*source, 1920, 1080, true, why);
+                    // 1080x1920 is the portrait canvas this scene is on, and is the space the
+                    // node's fractions are measured against (ADR-0070); 1920x1080 is the
+                    // source's natural size.
+                    const auto frame =
+                        lcomp::drawn_frame(*source, 1080, 1920, 1920, 1080, true, why);
                     return frame && std::abs(frame->x - x) < 0.1 && std::abs(frame->y - y) < 0.1;
                 };
                 report(transform_action(QStringLiteral("Center to screen")) && at_position(340, 810),
@@ -7327,6 +7624,35 @@ int main(int argc, char** argv) {
                            document.nodeProperties().value("scaleX").toDouble() == 1 &&
                            document.nodeProperties().value("scaleY").toDouble() == 1,
                        "Vertical Sources Transform resets its selected source");
+                document.undo();
+                settle();
+
+                // What ADR-0070 is for, and why `SetCanvas` needs no rescaling pass: a node
+                // centred at one resolution is still centred at another, because its position
+                // is a fraction of the canvas rather than a count of pixels. Checked on the
+                // vertical canvas because it is resized here already.
+                //
+                // `at_position` measures against 1080x1920, so the canvas is put back to that
+                // size before the comparison -- the test is that the geometry survived the
+                // round trip, not that the rectangle is resolution-independent in pixels.
+                {
+                    const auto centred = transform_action(QStringLiteral("Center to screen"));
+                    const auto before = document.nodeProperties();
+                    document.setCanvasSize(vertical_id, 2160, 3840);
+                    settle();
+                    const bool doubled =
+                        document.canvasSizeOf(vertical_id) == QSize(2160, 3840) &&
+                        std::abs(before.value("positionX").toDouble() * 2.0 -
+                                 document.nodeProperties().value("positionX").toDouble()) < 0.02 &&
+                        std::abs(before.value("positionY").toDouble() * 2.0 -
+                                 document.nodeProperties().value("positionY").toDouble()) < 0.02;
+                    document.setCanvasSize(vertical_id, 1080, 1920);
+                    settle();
+                    report(centred && doubled && at_position(340, 810),
+                           "a canvas resize keeps a node where it was on the canvas");
+                }
+                document.undo();
+                settle();
                 for (auto* menu : collect(window->contentItem(), QStringLiteral("nodeMenu")))
                     QMetaObject::invokeMethod(menu, "close");
                 for (int i = 0; i < 12 && document.canUndo() &&
@@ -8266,6 +8592,14 @@ int main(int argc, char** argv) {
                     settle();
                     report(document.countdowns().front().toMap().value("periodMs").toLongLong() == 5000,
                            "the four period fields set the timer's duration");
+                    // Force fixed-width is the one thing a timer may change about how its text
+                    // looks, so it has to survive the write and come back: a checkbox that
+                    // reads back false is a checkbox that does nothing, which is how this was
+                    // first reported.
+                    document.configureCountdown(timer, {{"fixedWidth", true}});
+                    settle();
+                    report(document.countdowns().front().toMap().value("fixedWidth").toBool(),
+                           "Force fixed-width is stored on the timer and reads back");
                     auto buttons = collect(window->contentItem(), "countdownStartPause");
                     report(!buttons.isEmpty(), "timer row exposes Start/Pause");
                     if (!buttons.isEmpty()) clickTimer(buttons.front());
@@ -8587,6 +8921,8 @@ int main(int argc, char** argv) {
                        cache->preparedPath(assetPath) != firstPrepared && cache->itemsTotal() == 1 &&
                        cache->preparedPath(unrelatedPath).isEmpty(),
                    "an item cache request rebuilds only that item's existing cache");
+            report(!QFileInfo::exists(firstPrepared),
+                   "and the copy it replaced is gone rather than left behind unindexed");
             report(!cache->build(true, QStringList{}) && !cache->building(),
                    "an empty item cache request never builds the entire project");
             document.removeSourceAndUses(unrelated);
@@ -8666,6 +9002,24 @@ int main(int argc, char** argv) {
                 document.removeSourceAndUses(broken);
             }
 
+            // 6b. A rebuild that fails must not cost the copy that worked. Retiring the old
+            //     file is what makes a rebuild not leak; doing it when there is nothing to
+            //     replace it with would mean a full disk takes a working prepared asset away.
+            {
+                const auto good = cache->preparedPath(assetPath);
+                report(!good.isEmpty() && QFileInfo::exists(good),
+                       "the asset has a prepared copy to lose");
+                QFile::setPermissions(assetPath, QFileDevice::WriteOwner);
+                cache->build(true, document.sourceAssetPaths(source));
+                report(await_build(), "a rebuild over an unreadable original finishes");
+                QFile::setPermissions(assetPath, QFileDevice::WriteOwner | QFileDevice::ReadOwner);
+                report(QFileInfo::exists(good),
+                       "and leaves the copy that worked on disk rather than retiring it");
+                report(cache->build(true, document.sourceAssetPaths(source)) && await_build() &&
+                           state_of() == QLatin1String("ok") && !QFileInfo::exists(good),
+                       "a rebuild that succeeds then retires it");
+            }
+
             // 7. Stage 3: an oversized clip is re-encoded at canvas size rather than copied,
             //    and resizing the canvas makes that copy stale -- it is the wrong number of
             //    pixels for the show it is in. A 64x48 fixture against a 32x24 canvas, so the
@@ -8735,6 +9089,20 @@ int main(int argc, char** argv) {
                            .entryInfoList({QStringLiteral("*.part")}, QDir::Files)
                            .isEmpty(),
                        "a cancelled build leaves no .part files behind");
+            }
+
+            // 9. Clearing accounts for every file this feature made, including ones a failed
+            //    index write left waiting to be retired. Otherwise "Clear Cache" would report
+            //    success over a directory that still held generated copies.
+            {
+                document.applySourceSettings(source, QStringLiteral("Cached still"),
+                                             {{"file", assetPath}, {"useCache", true}});
+                settle();
+                report(cache->build(true, document.sourceAssetPaths(source)) && await_build(),
+                       "an asset is prepared to clear");
+                report(cache->clear(), "clearing the cache reports success");
+                report(QDir(cacheDir.path()).entryInfoList(QDir::Files).isEmpty(),
+                       "and the cache directory holds nothing this feature wrote");
             }
 
             document.activateScene(original_scene);

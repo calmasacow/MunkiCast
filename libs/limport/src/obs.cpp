@@ -14,6 +14,7 @@ extern "C" {
 #include <json/json.h>
 #include <lcomp/composite.hpp>
 #include <lcomp/filters.hpp>
+#include <ldoc/migrate.hpp>
 #include <ldoc/project_io.hpp>
 #include <limport/obs.hpp>
 #include <map>
@@ -421,8 +422,12 @@ struct Converter {
             p["target"] = std::string{};
             const auto name = str(s, "clone");
             const auto found = names.find(name);
+            // A scene is a legitimate target, not a rejected one: nesting a scene inside a scene
+            // is what a precomp does, and a clone naming a scene resolves to exactly that
+            // (`ldoc::clone_scene`). Refusing it here is what left six `.SC` sources from a real
+            // collection as `source.obs-unsupported` placeholders that could never draw.
             if (integer(s, "clone_type", 0, 0, 2) == 0 && found != names.end() &&
-                found->second.size() == 1 && !entries[found->second.front()].scene)
+                found->second.size() == 1)
                 p["target"] = entries[found->second.front()].id.to_string();
             else
                 warn(e, "clone target unavailable: " + name + "; select a native source input");
@@ -879,6 +884,21 @@ struct Converter {
         for (auto& entry : entries) {
             if (entry.type != "source-clone") continue;
             const auto* source = result.project.source(entry.id);
+            // A clone of a scene takes the scene's canvas size, the way the precomp it becomes
+            // does. The source branch below reads the input's own width/height, which a scene
+            // has none of.
+            if (source) {
+                if (const auto cloned = ldoc::clone_scene(result.project, *source)) {
+                    const auto* inner = result.project.scene(cloned->scene);
+                    const auto* canvas = inner ? result.project.canvas(inner->canvas) : nullptr;
+                    if (canvas)
+                        if (const auto size =
+                                lcomp::filter_size(cloned->effects, static_cast<double>(canvas->width),
+                                                   static_cast<double>(canvas->height)))
+                            entry.size = *size;
+                    continue;
+                }
+            }
             const auto input = source ? ldoc::resolve_source(result.project, *source) : std::nullopt;
             if (!input) continue;
             const auto width = input->settings.find("width");
@@ -1042,6 +1062,16 @@ import_obs(const fs::path& collection, const fs::path& destination, const ObsOpt
         canvas.height = options.height;
         canvas.fps = options.fps;
         converter.run(root);
+        // OBS stores geometry in canvas pixels and this document stores fractions of the
+        // containing space (ADR-0070). The converter above builds the scene in OBS's unit and
+        // this is the single conversion out of it -- the same pass the version 4 -> 5 migration
+        // runs, rather than a second copy that could disagree with it.
+        {
+            std::vector<ldoc::Problem> converted;
+            ldoc::geometry_to_fractions(converter.result.project, converted);
+            for (const ldoc::Problem& problem : converted)
+                converter.result.warnings.push_back(problem.message);
+        }
         const auto& main_canvas = converter.result.project.canvases.front();
         std::string report = "# OBS Import Report\n\nCanvas: " + std::to_string(main_canvas.width) +
                              "x" + std::to_string(main_canvas.height) + " at " +

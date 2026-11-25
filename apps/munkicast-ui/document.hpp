@@ -163,6 +163,15 @@ public:
     /// The rectangle the program picture draws for this node, in canvas pixels, and the terms a
     /// resize needs to keep the opposite edge still. Empty when this canvas's program scene does
     /// not draw that node.
+    /// The pixel size of the surface a node is positioned against, as `width` and `height`.
+    ///
+    /// The document stores a position and box as fractions of that surface (ADR-0070), so
+    /// anything speaking pixels -- the OBS protocol, which does -- multiplies and divides by
+    /// this. Unlike `placedRect` it names the scene rather than assuming the canvas's program
+    /// scene, and it answers for a node that is not currently drawable. Empty when the scene,
+    /// the node or a sized canvas is missing.
+    Q_INVOKABLE [[nodiscard]] QVariantMap nodeSpace(const QString& sceneId,
+                                                    const QString& nodeId) const;
     Q_INVOKABLE [[nodiscard]] QVariantMap placedRect(const QString& canvasId,
                                                      const QString& nodeId) const;
     /// Every such rectangle in the program scene, topmost first, so a click can find a source.
@@ -428,6 +437,13 @@ public:
     /// The scenes holding a node bound to this source, by name, each listed once however many
     /// times it appears there. What the delete confirmation shows before it is agreed to.
     Q_INVOKABLE [[nodiscard]] QStringList scenesUsing(const QString& sourceId) const;
+    /// The same question, answered with enough to act on: each scene's id, name, canvas and how
+    /// many nodes in it are bound to this source. For the "Used by" menu, which selects one.
+    Q_INVOKABLE [[nodiscard]] QVariantList scenesUsingDetail(const QString& sourceId) const;
+    /// Select a scene, and its canvas with it, without closing whatever is on top. Selection is
+    /// not an edit, so this makes no undo step: it moves what is being looked at behind the
+    /// dialog, ready for when the operator closes it.
+    Q_INVOKABLE void showSceneInBackground(const QString& sceneId);
     /// Delete the source *and* every node bound to it, as one undoable step (ADR-0033). The
     /// bare `removeSource` leaves those nodes bound to nothing on purpose; the manager does
     /// not, because "remove it from those scenes" is what the operator was shown and agreed to.
@@ -623,6 +639,12 @@ public:
     /// Where a recording of this encode would be written: beside the project when there is
     /// one, in the home directory when there is not, stamped so a second take does not
     /// overwrite the first. Empty when the encode is not in the project.
+    /// The styles a font family actually has -- "Regular", "Bold", "Oblique" and whatever else
+    /// the face ships. Asked of the family rather than offered as a fixed list, because a face
+    /// with no italic must not be offered one: Qt would synthesise a slanted Regular and the
+    /// result is not the same thing as a drawn italic.
+    Q_INVOKABLE [[nodiscard]] QStringList fontStyles(const QString& family) const;
+
     Q_INVOKABLE void setRecordingDirectory(const QString& outputId, const QString& path);
     Q_INVOKABLE [[nodiscard]] QString recordingDirectory() const;
     Q_INVOKABLE [[nodiscard]] QString recordingPathFor(const QString& encodeId) const;
@@ -658,10 +680,17 @@ public:
 
     // ---- the selected node's properties ------------------------------------------------------
 
+    /// In canvas pixels, like everything else the shell exposes; converted to the stored
+    /// fraction on the way in (ADR-0070).
     Q_INVOKABLE void setNodePosition(double x, double y);
     /// Position and scale together. `dragging` makes the whole gesture one undo step; the caller
     /// finishes with `endGesture()`. A canvas handle changes scale, not the layout box: with the
     /// default fit the box is not the rectangle on screen.
+    ///
+    /// **`x` and `y` here are fractions of the containing space, not pixels**, because the only
+    /// thing that ever fed them was `solve_drawn_rect`, which now returns fractions. Nothing
+    /// calls this today -- `setDrawnRect` is what the canvas handles use -- so it is left as it
+    /// is rather than given a pixel boundary no caller would exercise.
     Q_INVOKABLE void setNodeFrame(double x, double y, double scaleX, double scaleY,
                                   bool dragging = false);
     /// The drawn rectangle, in canvas pixels. Rotation stays, and so does the sign of the
@@ -693,6 +722,13 @@ public:
     Q_INVOKABLE void setNodeBoxSize(double w, double h);
     Q_INVOKABLE void setNodeCrop(double left, double top, double right, double bottom);
     Q_INVOKABLE void setNodeAlignment(double x, double y);
+    /// Which point of the drawn content the position locates: `{0,0}` top-left (the default and
+    /// what every node did before), `{0.5,0.5}` centre, `{1,1}` bottom-right. Corrects the
+    /// position so the content does not move when the anchor does.
+    Q_INVOKABLE void setNodeAnchor(double x, double y);
+    /// The same anchor on every node drawing this source, as one undo step. What the source
+    /// settings page calls Anchor, because that page edits all the places a source is used.
+    Q_INVOKABLE void setSourceAnchor(const QString& sourceId, double x, double y);
 
     Q_PROPERTY(QStringList fitModes READ fitModes CONSTANT)
     [[nodiscard]] QStringList fitModes() const;
@@ -771,6 +807,10 @@ private:
     bool prepare_transform(const ldoc::Scene*& scene, const ldoc::Node*& node);
     QVariantMap placed_rect(const ldoc::Scene& scene, const ldoc::Canvas& canvas,
                             const ldoc::Node& node) const;
+    /// The pixel size of the surface the selection is positioned against -- the canvas, or a
+    /// containing group's surface. The document stores position and box as fractions of it
+    /// (ADR-0070); this is what the shell multiplies and divides by to keep showing pixels.
+    [[nodiscard]] ldoc::Vec2 current_node_space() const;
     /// The canvas the shell is currently working against. One canvas until Phase 2 gives the UI
     /// a way to choose; taking the first is honest rather than pretending otherwise.
     [[nodiscard]] const ldoc::Canvas* current_canvas() const;

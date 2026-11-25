@@ -358,7 +358,7 @@ LTEST_CASE(native_capture_card_delivers_video_audio_and_renderer_preview_when_re
         {"resolution", std::string{"1920x1080"}}, {"frameRate", std::string{"60"}},
         {"colourRange", std::string{"Default"}}};
     auto& node = project.scenes[0].roots[0];
-    node.layout.size = {256, 144};
+    node.layout.size = {1.0, 1.0}; // The whole canvas (ADR-0070).
     std::get<ldoc::SourceData>(node.data).audio.bus = project.buses[0].id;
     Renderer renderer;
     bool complete = false;
@@ -416,8 +416,9 @@ LTEST_CASE(native_capture_card_records_filtered_1080p60_without_render_lag_when_
     correction.params["saturation"] = 0.2;
     project.sources[0].effects = {correction};
     auto& node = project.scenes[0].roots[0];
-    node.layout.size = {width * 5.0 / 6, height * 5.0 / 6};
-    node.transform.position = {width / 12.0, height / 12.0};
+    // Letterboxed inside the canvas; fractions of it (ADR-0070).
+    node.layout.size = {5.0 / 6, 5.0 / 6};
+    node.transform.position = {1.0 / 12, 1.0 / 12};
     std::get<ldoc::SourceData>(node.data).audio.bus = project.buses[0].id;
     ldoc::Encode encode;
     encode.id = ldoc::Id::generate();
