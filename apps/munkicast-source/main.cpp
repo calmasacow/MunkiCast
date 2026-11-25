@@ -6,6 +6,7 @@
 #else
 #include "frame_win32.hpp"
 
+#include <QAudioDevice>
 #include <QCamera>
 #include <QCameraDevice>
 #include <QCameraFormat>
@@ -836,9 +837,12 @@ class Content : public QObject {
             if (ldoc::has_audio(source)) {
                 std::string audio_error;
 #ifdef _WIN32
-                browser_audio_ = munkicast::capture::AudioCapture::open(
-                    "process:" + std::to_string(QCoreApplication::applicationPid()), true,
-                    [this](auto pcm) { append_audio(pcm); }, audio_error, true);
+                if (QMediaDevices::audioOutputs().isEmpty())
+                    audio_error = "Browser playback requires an active Windows audio output";
+                else
+                    browser_audio_ = munkicast::capture::AudioCapture::open(
+                        "process:" + std::to_string(QCoreApplication::applicationPid()), true,
+                        [this](auto pcm) { append_audio(pcm); }, audio_error, true);
 #else
                 const std::string sink = "munkicast_browser_" + std::to_string(getpid());
                 browser_sink_ = munkicast::capture::AudioSink::open(sink, audio_error);

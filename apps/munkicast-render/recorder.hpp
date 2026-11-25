@@ -41,6 +41,9 @@ class Recorder {
         return encoder_ && munkicast::encode::encoder_takes_device_frames(*encoder_);
     }
 
+    /// Host NV12 can bypass conversion when the encoder and canvas sizes match.
+    [[nodiscard]] bool takes_host_nv12() const { return encoder_ && host_nv12_; }
+
     /// Which canvas is being recorded, or nil. The preview loop asks this to decide whether a
     /// canvas has to be composited at full size as well as preview size.
     [[nodiscard]] const ldoc::Id& canvas() const { return canvas_; }
@@ -199,6 +202,8 @@ class Recorder {
         canvas_ = canvas->id;
         width_ = cfg.source_width;
         height_ = cfg.source_height;
+        host_nv12_ = munkicast::encode::encoder_is_nv12(*encoder_) && cfg.width == width_ &&
+                     cfg.height == height_ && width_ % 2 == 0 && height_ % 2 == 0;
         frame_rate_ = static_cast<double>(cfg.fps_num) / cfg.fps_den;
         video_origin_ = -1;
         last_video_slot_ = -1;
@@ -233,11 +238,19 @@ class Recorder {
                 encode_lag_ += std::min(gap, encode_blocked_slots_);
                 const auto encode_started = std::chrono::steady_clock::now();
                 const auto& gpu = picture.nv12;
-                if (gpu ? munkicast::encode::encoder_video_device(*encoder_, gpu->fd, gpu->size,
-                                                                 gpu->id, gpu->pitch, gpu, pts,
-                                                                 error)
-                        : munkicast::encode::encoder_video(*encoder_, pixels, picture.stride, pts,
-                                                          error)) {
+                bool encoded = false;
+                if (gpu)
+                    encoded = munkicast::encode::encoder_video_device(
+                        *encoder_, gpu->fd, gpu->size, gpu->id, gpu->pitch, gpu, pts, error);
+                else if (picture.host_nv12)
+                    encoded = munkicast::encode::encoder_video_nv12(
+                        *encoder_, pixels, static_cast<int>(picture.stride),
+                        pixels + static_cast<std::size_t>(picture.stride) * picture.height,
+                        static_cast<int>(picture.stride), pts, error);
+                else
+                    encoded = munkicast::encode::encoder_video(*encoder_, pixels, picture.stride,
+                                                               pts, error);
+                if (encoded) {
                     last_video_slot_ = slot;
                     ++frames_;
                 }
@@ -384,6 +397,7 @@ class Recorder {
     ldoc::Id canvas_ = ldoc::Id::nil();
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
+    bool host_nv12_ = false;
     std::chrono::steady_clock::time_point started_{};
     std::uint64_t frames_ = 0, missed_ = 0, encode_lag_ = 0, encode_blocked_slots_ = 0;
     double frame_rate_ = 0;

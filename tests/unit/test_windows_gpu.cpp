@@ -3,6 +3,8 @@
 #include "ltest.hpp"
 
 #include <QCoreApplication>
+#include <array>
+#include <cmath>
 #include <lcomp/composite.hpp>
 #include <lrhi/composite.hpp>
 
@@ -51,6 +53,85 @@ LTEST_CASE(native_gpu_matches_shared_cpu_plan_and_preview) {
         for (std::size_t i = 0; i < full.pixels.size(); ++i)
             maximum = std::max(maximum, std::abs(int(full.pixels[i]) - int(expected.pixels[i])));
         CHECK_MSG(maximum <= 2, "GPU/CPU maximum channel error {}", maximum);
+    }
+}
+
+LTEST_CASE(native_gpu_converts_encoder_nv12_without_changing_rgba_previews) {
+    std::string error;
+    auto gpu = munkicast::rhi::GpuCompositor::create(*device, error);
+    REQUIRE_MSG(gpu, "{}", error);
+    // Padded rows, buffer reuse at another size, then the odd-size RGBA fallback.
+    for (const auto [width, height] : {std::pair{66, 34}, {64, 32}, {65, 33}}) {
+        auto project = ldoc::make_default_project("NV12 output");
+        auto& canvas = project.canvases.front();
+        canvas.width = width;
+        canvas.height = height;
+        ldoc::Source source;
+        source.id = ldoc::Id::generate();
+        source.type = "source.v4l2";
+        project.sources.push_back(source);
+        auto node = ldoc::make_node(ldoc::NodeKind::Source, "Pattern");
+        std::get<ldoc::SourceData>(node.data).source = source.id;
+        node.layout.fit = ldoc::FitMode::Stretch;
+        node.layout.size = {double(width), double(height)};
+        project.scenes.front().roots.push_back(node);
+        std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 4);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) {
+                const auto at = (static_cast<std::size_t>(y) * width + x) * 4;
+                pixels[at] = static_cast<std::uint8_t>(x * 255 / (width - 1));
+                pixels[at + 1] = static_cast<std::uint8_t>(y * 255 / (height - 1));
+                pixels[at + 2] = static_cast<std::uint8_t>((x + y) % 2 ? 255 : 0);
+                pixels[at + 3] = 255;
+            }
+        const auto plan = lcomp::plan_canvas(project, canvas.id, [&](const auto&) {
+            lcomp::CapturedPicture picture{width, height, pixels.data(), pixels.size()};
+            picture.bgra = false;
+            return picture;
+        });
+        const auto expected = lcomp::execute_cpu(plan);
+        lcomp::Picture full;
+        const auto preview = gpu->render(plan, 16, error, &full, {}, false, true);
+        REQUIRE_MSG(preview, "{}", error);
+        CHECK(!preview->host_nv12 && !preview->nv12);
+        CHECK(preview->width == 16 && preview->stride == 64);
+        CHECK(preview->pixels.size() == preview->stride * preview->height);
+        if (width % 2 || height % 2) {
+            CHECK(!full.host_nv12);
+            CHECK(full.stride == static_cast<std::uint32_t>(width * 4));
+            continue;
+        }
+        REQUIRE(full.host_nv12 && !full.nv12);
+        CHECK(full.stride == static_cast<std::uint32_t>((width + 3) & ~3));
+        REQUIRE(full.pixels.size() == full.stride * height * 3 / 2);
+        const auto rgb = [&](int x, int y, int channel) {
+            return double(
+                       expected.pixels[(static_cast<std::size_t>(y) * width + x) * 4 + channel]) /
+                   255.0;
+        };
+        int maximum = 0;
+        const auto check = [&](std::size_t at, double value) {
+            maximum = std::max(maximum, std::abs(int(full.pixels[at]) - int(std::lround(value))));
+        };
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) {
+                const double luma =
+                    .2126 * rgb(x, y, 0) + .7152 * rgb(x, y, 1) + .0722 * rgb(x, y, 2);
+                check(static_cast<std::size_t>(y) * full.stride + x, 16 + 219 * luma);
+            }
+        for (int y = 0; y < height; y += 2)
+            for (int x = 0; x < width; x += 2) {
+                std::array<double, 3> average{};
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx)
+                        for (int c = 0; c < 3; ++c)
+                            average[c] += rgb(x + dx, y + dy, c) / 4;
+                const double luma = .2126 * average[0] + .7152 * average[1] + .0722 * average[2];
+                const auto at = static_cast<std::size_t>(height + y / 2) * full.stride + x;
+                check(at, 128 + 224 * (average[2] - luma) / (2 * (1 - .0722)));
+                check(at + 1, 128 + 224 * (average[0] - luma) / (2 * (1 - .2126)));
+            }
+        CHECK_MSG(maximum <= 2, "GPU NV12/BT.709 maximum channel error {}", maximum);
     }
 }
 

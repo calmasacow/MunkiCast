@@ -90,9 +90,9 @@ struct DeviceNv12 {
 struct Picture {
     std::int32_t width = 0;
     std::int32_t height = 0;
-    /// Bytes from one row to the next. Width times 4; there is no padding to discover.
+    /// Bytes from one row to the next. Width times 4 for RGBA; plane pitch for host NV12.
     std::uint32_t stride = 0;
-    /// `stride * height` bytes, R, G, B, A in that order. Empty when `status` is Unsupported.
+    /// RGBA rows, or NV12 planes when `host_nv12` is set. Empty when `status` is Unsupported.
     std::vector<std::uint8_t> pixels;
     /// When set, the pixels to read are these rather than `pixels` -- a buffer owned by someone
     /// else for the length of one call. Used for a captured frame, which is 33 MB at 4K and must
@@ -102,6 +102,9 @@ struct Picture {
     std::shared_ptr<const void> owner{};
     /// Set instead of `pixels` when the frame never left the GPU.
     std::shared_ptr<const DeviceNv12> nv12{};
+    /// Host NV12 encoder output: luma at 0, interleaved chroma at `stride * height`,
+    /// both with `stride` bytes per row. Preview pictures remain RGBA.
+    bool host_nv12 = false;
 
     /// Where to read from: the borrowed buffer when there is one, otherwise our own.
     [[nodiscard]] const std::uint8_t* read_from() const {

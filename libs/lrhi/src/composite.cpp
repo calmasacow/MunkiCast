@@ -887,11 +887,12 @@ struct GpuCompositor::Impl {
 #endif
     }
 
-    // Straight RGBA8 canvas to NV12 in `slot`. The caller's fence wait completes the write before
+    // Straight RGBA8 canvas to NV12. The caller's fence wait completes the write before
     // the encoder sees the frame.
     // ponytail: host fence wait orders Vulkan before CUDA; an exported timeline semaphore
     // would let the next frame start without that wait.
-    void convert_nv12(Image& src, Nv12Slot& slot) {
+    void convert_nv12(Image& src, VkBuffer buffer, int width, int height, int pitch,
+                      bool host_output = false) {
         VkDescriptorSetAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         ai.descriptorPool = descriptors;
@@ -901,7 +902,7 @@ struct GpuCompositor::Impl {
         checked(vkAllocateDescriptorSets(c->device, &ai, &set), "allocate composite descriptors");
         ++dispatches;
         const VkDescriptorImageInfo source{sampler, src.view, VK_IMAGE_LAYOUT_GENERAL};
-        const VkDescriptorBufferInfo target{slot.buffer, 0, VK_WHOLE_SIZE};
+        const VkDescriptorBufferInfo target{buffer, 0, VK_WHOLE_SIZE};
         std::array<VkWriteDescriptorSet, 2> writes{};
         for (auto& w : writes) {
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -915,25 +916,25 @@ struct GpuCompositor::Impl {
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[1].pBufferInfo = &target;
         vkUpdateDescriptorSets(c->device, 2, writes.data(), 0, nullptr);
-        const auto pitch = static_cast<int>(slot.frame->pitch);
         Push push;
-        push.rect = {slot.width, slot.height, pitch, pitch * slot.height};
+        push.rect = {width, height, pitch, pitch * height};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nv12);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0,
                                 nullptr);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(cmd, (static_cast<std::uint32_t>(slot.width) + 31) / 32,
-                      (static_cast<std::uint32_t>(slot.height) + 15) / 16, 1);
+        vkCmdDispatch(cmd, (static_cast<std::uint32_t>(width) + 31) / 32,
+                      (static_cast<std::uint32_t>(height) + 15) / 16, 1);
         VkBufferMemoryBarrier written{};
         written.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
         written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        written.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        written.dstAccessMask = host_output ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_MEMORY_READ_BIT;
         written.srcQueueFamilyIndex = written.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        written.buffer = slot.buffer;
+        written.buffer = buffer;
         written.size = VK_WHOLE_SIZE;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1, &written, 0,
-                             nullptr);
+                             host_output ? VK_PIPELINE_STAGE_HOST_BIT
+                                         : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 1, &written, 0, nullptr);
     }
 
     void dispatch(Image& dest, Image& src, VkPipeline pipe, const Push& push, int width, int height,
@@ -1122,7 +1123,7 @@ struct GpuCompositor::Impl {
 
     lcomp::Picture render(const lcomp::DrawPlan& plan, std::uint32_t max_edge,
                           lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
-                          bool nv12_output) {
+                          bool nv12_output, bool host_nv12_output) {
         const auto begin = std::chrono::steady_clock::now();
         lcomp::Picture out;
         out.width = plan.width;
@@ -1236,12 +1237,23 @@ struct GpuCompositor::Impl {
             auto* slot = nv12_output && plan.width % 2 == 0 && plan.height % 2 == 0
                              ? nv12_slot(plan.width, plan.height)
                              : nullptr;
-            export_picture(*full_output, 0, full_readback, slot == nullptr);
+            const bool host_nv12 =
+                host_nv12_output && !slot && plan.width % 2 == 0 && plan.height % 2 == 0;
+            export_picture(*full_output, 0, full_readback, !slot && !host_nv12);
             if (slot) {
-                convert_nv12(*full_rgba, *slot);
+                convert_nv12(*full_rgba, slot->buffer, slot->width, slot->height,
+                             static_cast<int>(slot->frame->pitch));
                 full_output->nv12 = slot->frame;
                 full_output->stride = 0;
                 full_output->pixels.clear();
+            } else if (host_nv12) {
+                // The shader owns four luma bytes per store, including row padding.
+                full_output->stride = (static_cast<std::uint32_t>(plan.width) + 3u) & ~3u;
+                full_output->host_nv12 = true;
+                buffer(full_readback, static_cast<VkDeviceSize>(full_output->stride) *
+                                          static_cast<VkDeviceSize>(plan.height) * 3 / 2);
+                convert_nv12(*full_rgba, full_readback->buffer, plan.width, plan.height,
+                             static_cast<int>(full_output->stride), true);
             }
         }
         export_picture(out, max_edge, readback);
@@ -1354,8 +1366,9 @@ struct GpuCompositor::Impl {
             }
         }
         const auto copy_picture = [](lcomp::Picture& picture, const Buffer& source) {
-            const auto size =
-                static_cast<std::size_t>(picture.stride) * static_cast<std::size_t>(picture.height);
+            const auto size = static_cast<std::size_t>(picture.stride) *
+                              static_cast<std::size_t>(picture.height) *
+                              (picture.host_nv12 ? 3 : 2) / 2;
             picture.pixels.resize(size);
             std::memcpy(picture.pixels.data(), source.mapped, size);
         };
@@ -1411,9 +1424,9 @@ std::optional<lcomp::Picture> GpuCompositor::render(const lcomp::DrawPlan& plan,
                                                     std::uint32_t max_edge, std::string& error,
                                                     lcomp::Picture* full_output,
                                                     std::span<const PresentationTarget> displays,
-                                                    bool nv12_output) {
+                                                    bool nv12_output, bool host_nv12_output) {
     try {
-        return impl_->render(plan, max_edge, full_output, displays, nv12_output);
+        return impl_->render(plan, max_edge, full_output, displays, nv12_output, host_nv12_output);
     } catch (const std::exception& e) {
         error = e.what();
         return std::nullopt;

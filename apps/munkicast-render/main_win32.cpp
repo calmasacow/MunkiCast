@@ -168,6 +168,7 @@ int main(int argc, char** argv) {
                          gpu ? munkicast::rhi::vk_device_name(*device).c_str() : error.c_str());
         }
         WindowsProjectors displays(device.get());
+        bool recording_nv12 = false;
         // Alternate readback ownership with the encode task; no extra full-frame copy.
         std::array<std::shared_ptr<std::vector<std::uint8_t>>, 2> recording_pixels;
         const lcomp::CanvasRenderer render_canvas = [&](const auto& project, const auto& canvas,
@@ -193,7 +194,8 @@ int main(int argc, char** argv) {
                 const auto targets = display_output
                                          ? displays.acquire(canvas)
                                          : std::vector<munkicast::rhi::PresentationTarget>{};
-                auto picture = gpu->render(plan, edge, error, output, targets);
+                auto picture =
+                    gpu->render(plan, edge, error, output, targets, false, recording_nv12);
                 if (picture) {
                     if (pixels) {
                         output->pixels.swap(*pixels);
@@ -230,6 +232,10 @@ int main(int argc, char** argv) {
                     state.clip_path = pending->clip_path;
             }
             recording_canvas = recorder.running() ? recorder.canvas() : ldoc::Id::nil();
+            recording_nv12 = recorder.takes_host_nv12();
+            if (r.start && state.running)
+                std::fprintf(stderr, "Windows recording input: %s\n",
+                             gpu && recording_nv12 ? "GPU-converted NV12" : "RGBA");
             return state;
         };
         recording.wants = [&](const auto& id) { return recording_canvas == id; };

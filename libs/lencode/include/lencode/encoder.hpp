@@ -128,7 +128,7 @@ bool encoder_finish(Encoder& enc, std::string& error);
 const EncoderStats& encoder_stats(Encoder& enc);
 
 /// Submits a frame already in the encoder's NV12 layout from host memory, skipping colour
-/// conversion. Used by the encode spike (ADR-0019); the app uses encoder_video_device.
+/// conversion. Planes must match the encoder's output size, with positive strides.
 bool encoder_video_nv12(Encoder& enc, const std::uint8_t* y, int y_stride, const std::uint8_t* uv,
                         int uv_stride, std::int64_t pts_ns, std::string& error);
 

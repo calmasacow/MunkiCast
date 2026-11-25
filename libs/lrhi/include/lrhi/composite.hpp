@@ -19,7 +19,8 @@ struct PresentationTarget {
 
 /// Executes the shared plan on one device. With `nv12_output`, `full_output` comes back as a
 /// GPU-resident NV12 frame (`Picture::nv12`) when possible, and as RGBA pixels otherwise.
-/// The device and all borrowed frames must outlive it.
+/// `host_nv12_output` instead requests host NV12 for even-sized encoder frames. Preview
+/// pictures remain RGBA. The device and all borrowed frames must outlive it.
 class GpuCompositor {
   public:
     static std::unique_ptr<GpuCompositor> create(VkCtx& device, std::string& error);
@@ -27,7 +28,7 @@ class GpuCompositor {
     [[nodiscard]] std::optional<lcomp::Picture>
     render(const lcomp::DrawPlan& plan, std::uint32_t max_edge, std::string& error,
            lcomp::Picture* full_output = nullptr, std::span<const PresentationTarget> displays = {},
-           bool nv12_output = false);
+           bool nv12_output = false, bool host_nv12_output = false);
 
   private:
     GpuCompositor();

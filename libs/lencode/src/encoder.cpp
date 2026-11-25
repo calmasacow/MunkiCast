@@ -123,6 +123,7 @@ struct Encoder {
     std::int64_t audio_samples = 0; ///< the master clock, in samples
 
     AVPacket* pkt = nullptr;
+    bool video_header_sent = false;
 
     /// The shared time origin, set by whichever stream submits first. Without one, the two streams
     /// start at different zeroes and the file plays with a fixed offset that looks like drift.
@@ -284,8 +285,26 @@ void write_output(Encoder& output) {
         }
         // av_interleaved_write_frame consumes the packet reference, including its size.
         const auto bytes = static_cast<std::size_t>(packet->size);
+        // The writer owns its muxer's parameters. MOV needs the delayed header before its
+        // first fragment; FLV consumes the packet side data itself and emits a sequence tag.
+        int result = 0;
+        std::size_t header_size = 0;
+        const auto* header =
+            av_packet_get_side_data(packet.get(), AV_PKT_DATA_NEW_EXTRADATA, &header_size);
+        if (!output.network && packet->stream_index == output.vst->index && header &&
+            !output.vst->codecpar->extradata_size) {
+            auto* copy =
+                static_cast<std::uint8_t*>(av_mallocz(header_size + AV_INPUT_BUFFER_PADDING_SIZE));
+            if (copy) {
+                std::memcpy(copy, header, header_size);
+                output.vst->codecpar->extradata = copy;
+                output.vst->codecpar->extradata_size = static_cast<int>(header_size);
+            } else
+                result = AVERROR(ENOMEM);
+        }
         NetworkOperation operation(output);
-        int result = av_interleaved_write_frame(output.fmt, packet.get());
+        if (result >= 0)
+            result = av_interleaved_write_frame(output.fmt, packet.get());
         if (result >= 0 && output.fmt->pb && output.fmt->pb->error < 0)
             result = output.fmt->pb->error;
         std::lock_guard lock(output.output_mutex);
@@ -376,7 +395,8 @@ bool open_muxer(Encoder* enc, std::string& error) {
         }
         enc->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
         // Fragmented containers remain playable after an interrupted recording.
-        av_dict_set(&opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+        // Some hardware encoders publish their sequence header only after the first frame.
+        av_dict_set(&opts, "movflags", "frag_keyframe+delay_moov+default_base_moof", 0);
     }
     enc->fmt->flags |= AVFMT_FLAG_FLUSH_PACKETS;
     if ((r = avformat_write_header(enc->fmt, &opts)) < 0) {
@@ -449,6 +469,18 @@ bool drain(Encoder& enc, AVCodecContext* ctx, AVStream*, std::uint64_t& bytes, s
         if (r < 0) {
             error = std::format("avcodec_receive_packet: {}", av_err(r));
             return false;
+        }
+        // Media Foundation can supply H.264 headers during its first stream-format change.
+        // Publish them before the first packet reaches a writer or a replay snapshot.
+        if (ctx == enc.vctx && !enc.video_header_sent && ctx->extradata_size > 0) {
+            auto* header =
+                av_packet_new_side_data(enc.pkt, AV_PKT_DATA_NEW_EXTRADATA, ctx->extradata_size);
+            if (!header) {
+                error = "Cannot copy the encoder's sequence header";
+                return false;
+            }
+            std::memcpy(header, ctx->extradata, ctx->extradata_size);
+            enc.video_header_sent = true;
         }
         bytes += static_cast<std::uint64_t>(enc.pkt->size);
         buffer_packet(enc, ctx);
@@ -900,9 +932,9 @@ EncoderPtr copy_output(Encoder& enc, const std::string& path, std::string& error
         error = "Cannot create output container";
         return nullptr;
     }
-    const auto stream = [&](AVStream* source) -> AVStream* {
+    const auto stream = [&](AVStream* source, AVCodecContext* codec) -> AVStream* {
         auto* copy = avformat_new_stream(output->fmt, nullptr);
-        if (!copy || avcodec_parameters_copy(copy->codecpar, source->codecpar) < 0)
+        if (!copy || avcodec_parameters_from_context(copy->codecpar, codec) < 0)
             return nullptr;
         copy->codecpar->codec_tag = 0;
         copy->time_base = source->time_base;
@@ -910,9 +942,9 @@ EncoderPtr copy_output(Encoder& enc, const std::string& path, std::string& error
         copy->r_frame_rate = source->r_frame_rate;
         return copy;
     };
-    output->vst = stream(enc.vst);
+    output->vst = stream(enc.vst, enc.vctx);
     if (enc.ast)
-        output->ast = stream(enc.ast);
+        output->ast = stream(enc.ast, enc.actx);
     if (!output->vst || (enc.ast && !output->ast)) {
         error = "Cannot copy output stream parameters";
         return nullptr;
@@ -1229,6 +1261,10 @@ bool encoder_video_nv12(Encoder& enc, const std::uint8_t* y, int y_stride, const
                         int uv_stride, std::int64_t pts_ns, std::string& error) {
     if (enc.vctx->pix_fmt != AV_PIX_FMT_NV12) {
         error = "encoder was not opened with NV12; the GPU convert path cannot feed it";
+        return false;
+    }
+    if (!y || !uv || y_stride < enc.vctx->width || uv_stride < enc.vctx->width) {
+        error = "invalid NV12 frame planes or strides";
         return false;
     }
     if (enc.t0_ns == AV_NOPTS_VALUE)

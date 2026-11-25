@@ -114,11 +114,28 @@ LTEST_CASE(windows_hardware_encoder_is_negotiated_or_reports_software_fallback) 
     std::fprintf(stderr, "Media Foundation 1080p: %s\n",
                  encoder_stats(*encoder).hardware ? "hardware" : "software fallback");
     std::vector<std::uint8_t> pixels(1920 * 1080 * 4, 255);
-    for (int i = 0; i < 30; ++i)
+    for (int i = 0; i < 15; ++i)
         REQUIRE_MSG(encoder_video(*encoder, pixels.data(), 1920 * 4, 1000000000ll * i / 60, error),
+                    "{}", error);
+    REQUIRE(encoder_is_nv12(*encoder));
+    // Padded host planes exercise the same API used by Vulkan's NV12 readback.
+    constexpr int pitch = 1928;
+    std::vector<std::uint8_t> nv12(pitch * 1080 * 3 / 2, 128);
+    std::fill_n(nv12.begin(), pitch * 1080, std::uint8_t{235});
+    const auto* uv = nv12.data() + pitch * 1080;
+    CHECK(!encoder_video_nv12(*encoder, nullptr, pitch, uv, pitch, 0, error));
+    CHECK(!encoder_video_nv12(*encoder, nv12.data(), pitch, nullptr, pitch, 0, error));
+    CHECK(!encoder_video_nv12(*encoder, nv12.data(), 1919, uv, pitch, 0, error));
+    CHECK(!encoder_video_nv12(*encoder, nv12.data(), pitch, uv, 1919, 0, error));
+    error.clear();
+    for (int i = 15; i < 30; ++i)
+        REQUIRE_MSG(encoder_video_nv12(*encoder, nv12.data(), pitch, uv, pitch,
+                                       1000000000ll * i / 60, error),
                     "{}", error);
     REQUIRE_MSG(encoder_finish(*encoder, error), "{}", error);
     CHECK(encoder_stats(*encoder).video_frames == 30);
+    CHECK(encoder_stats(*encoder).convert_ms.size() == 15);
+    CHECK(encoder_stats(*encoder).copy_ms.size() == 15);
 }
 
 LTEST_CASE(windows_encoder_publishes_h264_to_local_rtmp_receiver) {
@@ -151,16 +168,20 @@ LTEST_CASE(windows_encoder_publishes_h264_to_local_rtmp_receiver) {
         }
         AVPacket* packet = av_packet_alloc();
         int packets = 0;
+        bool sequence_header = false;
         if (packet) {
             while (av_read_frame(input, packet) >= 0) {
-                if (input->streams[packet->stream_index]->codecpar->codec_id == AV_CODEC_ID_H264)
+                const auto* codec = input->streams[packet->stream_index]->codecpar;
+                if (codec->codec_id == AV_CODEC_ID_H264) {
+                    sequence_header |= codec->extradata_size > 0;
                     ++packets;
+                }
                 av_packet_unref(packet);
             }
         }
         av_packet_free(&packet);
         avformat_close_input(&input);
-        return packets;
+        return sequence_header ? packets : -3;
     });
     ::Sleep(250);
     RuntimeConfig config;

@@ -274,6 +274,7 @@ these DLLs, VST worker and added license notices. Redistribution review remains 
 - [x] Desktop cursor including RDP; rotated SDR frame handling implemented.
 - [x] Runtime NVIDIA GPU/encoder utilization and VRAM telemetry; generic native telemetry self-check.
 - [ ] Shared GPU capture/encoder transport (optional optimization; 4K60 is outside this machine's target).
+- [x] GPU conversion to host NV12 for matching SDR encoder sizes; smaller readback, no CPU color conversion.
 - [ ] HDR with explicit color handling; deferred because this system has no HDR hardware. Physical rotated-display acceptance needs a suitable display setup.
 - [x] Sustained 1920x1080/60 capture/recording: 120-second real HDMI acceptance, fully decoded video/audio.
 - [x] Source-worker crash/restart and real Elgato reacquisition: three forced restarts at 1080p60.
@@ -387,3 +388,49 @@ restored output/stinger/projector controls, live Elgato at 1080p60, save/reopen/
 The three existing launch folders were refreshed and all four product executable hashes checked.
 This remains an unsigned portable stage; physical hotplug, other GPU vendors, clean machines,
 Linux runtime/sanitizers and installer/signing/redistribution gates remain explicitly unqualified.
+
+## GPU conversion and current-main review
+
+Reviewed `origin/main` at `d7f8786`, including native NV12 capture, Metal conversion/scaling,
+IOSurface sampling and VideoToolbox input. Those device APIs are macOS-specific. Windows now
+uses the same principle through its existing Vulkan NV12 shader and Media Foundation encoder:
+matching, even-sized SDR outputs convert on the GPU before host readback. A 1920x1080 frame
+reads back 3,110,400 bytes instead of 8,294,400 (62.5% less), then enters the existing NV12 encode
+API without CPU color conversion. Previews remain RGBA. Rescaled outputs, non-NV12 encoders
+and CPU composition retain their existing conversion path. The two owned frame buffers and
+asynchronous encoder task remain in use. This is still host transport, not shared GPU surfaces.
+The review did not merge main's document/schema/UI changes into the Windows branch.
+
+Runtime negotiation on this run selected Intel Quick Sync H.264, exposing a delayed sequence
+header problem also reproduced with the previously delivered renderer. Headers now travel with
+the first encoded packet to the destination writer; MP4 delays its initialization metadata until
+the first fragment, FLV emits its sequence tag, and replay copies current encoder parameters.
+The recording, RTMP-header, replay and forced-termination checks pass with this encoder.
+
+Capture-card audio now uses the actual DirectShow Null Renderer. The previous GUID named the
+WaveOut playback renderer, which failed without playback hardware and could play captured audio
+locally. Real HDMI audio capture/recording now works without a Windows playback endpoint.
+Browser audio still needs an active playback endpoint for Chromium to produce sound; a missing
+endpoint now reports an explicit source error while browser video continues. This session has
+no active playback endpoints, so its source suite validates that error path. Non-silent browser
+audio remains qualified by earlier runs, not requalified in this session.
+
+`nv12-build.log` records the MSVC build; `nv12-ctest.log` records 26/26 passing tests. Added
+checks cover BT.709 limited-range luma/chroma against CPU reference pixels, padded NV12 rows,
+buffer reuse, odd-size RGBA fallback, invalid planes/strides and bypassed CPU conversion.
+`nv12-soak.log` records the 120-second real Elgato 1080p60 run with active previews: 7,199
+encoded frames (59.99 fps), 3,635 preview updates, two missed slots, 22,557,634,560 decoded video
+bytes and 46,088,192 decoded float PCM bytes. Every frame decoded at 1920x1080, both streams
+reached end of stream, and audio peak was 0.235205. `nv12-soak-render.log` confirms Quadro P1000
+composition, Intel hardware encoding and GPU-converted NV12 input. This meets the unchanged
+59 fps minimum; it is not a zero-drop guarantee. A 68.03-second steady-state renderer-only CPU
+sample averaged 0.666 logical CPU cores (`nv12-soak-cpu.json`); it excludes the source worker
+and UI, and is not a controlled CPU comparison with the previous build.
+
+SDK-free PATH acceptance passed in a fresh portable stage: `nv12-portable-product.log`
+(10 cases), `nv12-portable-gpu.log` (two pixel-reference cases), `nv12-portable-sources.log`
+(10 cases, including the missing-playback error path), and `nv12-portable-ui.log` (all 15 source
+types, actual Elgato select/apply/live picture, workspace save/reopen and AAC recording).
+`nv12-native-ui.png` and its source/capture companion images are local evidence. The current
+session exposes no attached desktop displays; screen-capture/projector hardware acceptance
+was not repeated. The stable launch remains `build/windows-x64/package-final/munkicast-ui.exe`.

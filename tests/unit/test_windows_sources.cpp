@@ -7,6 +7,7 @@
 #include "lcapture/screen.hpp"
 #include "ltest.hpp"
 
+#include <QAudioDevice>
 #include <QCamera>
 #include <QCameraDevice>
 #include <QCameraFormat>
@@ -283,6 +284,13 @@ LTEST_CASE(windows_browser_process_audio_reaches_source_transport) {
         std::string("file:///") + MUNKICAST_IMAGE_FIXTURES + "/browser-tone.html";
     const auto result = capture(source, 1, true);
     REQUIRE_MSG(!result.frames.empty(), "{}", result.status.error);
+    if (QMediaDevices::audioOutputs().isEmpty()) {
+        CHECK_MSG(result.status.error.find("requires an active Windows audio output") !=
+                      std::string::npos,
+                  "Missing playback endpoint must be reported: {}", result.status.error);
+        std::printf("Browser audio: no playback endpoint; visible error verified, video works\n");
+        return;
+    }
     CHECK(result.audio_samples > 4800);
     CHECK(result.peak > 0.001f);
 }
