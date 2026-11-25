@@ -179,9 +179,10 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
     const auto rows = static_cast<std::size_t>(std::max(0, picture.height));
     const auto size =
         static_cast<std::size_t>(picture.stride) * rows * (picture.yuv >= 2 ? 3 : 2) / 2;
-    const bool immutable = picture.borrowed && picture.owner;
+    const bool borrowed = picture.borrowed && picture.owner;
+    const bool immutable = borrowed && picture.seal_transport;
     const bool have_pixels =
-        picture.stride > 0 && picture.read_from() && (immutable || picture.pixels.size() == size);
+        picture.stride > 0 && picture.read_from() && (borrowed || picture.pixels.size() == size);
     const std::span<const std::uint8_t> pixels{picture.read_from(), have_pixels ? size : 0};
 
     bool fresh = false;

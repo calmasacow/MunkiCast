@@ -560,3 +560,66 @@ The unsigned portable stage is `build/windows-x64/package-optimized`; all four p
 are refreshed together in `package`, `package-final` and `package-sources`, with SHA-256 verification.
 The stable launch remains `build/windows-x64/package-final/munkicast-ui.exe`. Main remains included
 through `d7f8786`, confirmed against a fresh fetch before delivery.
+
+## Rendering and main-thread optimization
+
+The follow-up rendering pass uses hardware sRGB sampling for owned RGBA8 inputs when mutable
+UNORM/sRGB image views are supported. Filters keep their existing sampling/color behavior.
+Opaque normal draws avoid destination reads; a guaranteed opaque first draw covering the canvas
+also avoids the initial full-frame clear. Seven supported blend modes at full/half opacity,
+alpha patterns and packed camera formats remain checked against CPU/reference pixels.
+
+Native D3D11 output can submit without waiting for its fence on the render thread. Completion
+is checked before command pools, descriptors, staging memory or input leases can be reused.
+Capture leases remain retained until completion; encoder and projector surfaces still carry the
+current frame. Preview uses the last completed readback with retained, reusable CPU storage,
+avoiding another full preview-vector copy. UI receivers copy reusable transport mappings; source
+workers retain their sealed immutable transport. Existing synchronous output remains the fallback.
+
+Deferred previews add **one preview refresh of age** (about 33 ms with a 30 Hz preview).
+Encoding/projector frames are not delayed by that preview history. Deferral currently requires a
+single-canvas project; multiple canvases retain synchronous previews. Native projector creation,
+resize and swapchain recreation can still stall during display changes. The combined recording /
+projector check exercises pixels, resize and Escape, but does not claim zero misses during those
+operations. HDR and other-platform runtime qualifications remain deferred as described above.
+
+Back-to-back live Elgato 1920x1080/60 three-second runs compare the delivered `7a1a0ce` renderer
+with this pass using the same test, source and 960-pixel preview requests:
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| Main-thread rendering wall time, average, timing trace off | 4.062 ms | 1.638 ms |
+| Renderer kernel + user CPU time per encoded frame | 6.906 ms | 5.784 ms |
+| Vulkan GPU submission, median / p95, timing trace on | 2.445 / 3.313 ms | 2.204 / 2.461 ms |
+| Fence completion check/wait, median / p95 | 2.597 / 3.837 ms | 0.006 / 0.007 ms |
+
+Main-thread render occupancy fell 59.7%; renderer process CPU time fell 16.2% in those short runs.
+Process CPU time sums all renderer threads and is not wall latency. Vulkan timing excludes native
+D3D11 processing and encoding. Scene planning measured 0.013 ms median / 0.019 ms p95, so no scene
+cache was introduced. Both product runs encoded 181 frames with zero reported misses or encode
+lag and decoded video/audio. These measurements describe this workload/hardware, not a general
+latency guarantee.
+
+Raw evidence is under `build/windows-x64`: `render-before-capture.log`,
+`render-before-timing.log`, `render-final-capture.log`, `render-final-timing.log`,
+`render-cpu-before.log`, `render-cpu-after.log`, `render-storage-gpu.log`,
+`render-storage-pipeline.log`, `render-projector.log`, `render-projector-validation.log`,
+`render-final-build-check.log` and `render-final-ctest.log`. Vulkan validation is clean for six GPU
+cases, including deferred preview pixels, current encoder pixels, retained capture/preview
+leases and a return to synchronous rendering. Transport checks cover reusable borrowed preview
+storage alongside sealed worker frames. Windows CTest passed 26/26.
+
+The follow-up 120-second live soak (`render-soak.log`, `render-soak-render.log`) encoded 7,201
+frames, delivered 3,636 previews and reported zero missed output slots or encode lag. Main-thread
+rendering averaged 1.611 ms during the soak. All video decoded at 1920x1080 (22,563,901,440 NV12
+bytes); audio decoded to end of stream (46,088,192 float PCM bytes, peak 0.000055).
+
+SDK-free acceptance for `package-render-optimized` passed: `render-portable-native.log` (10 native
+encoder/product cases), `render-portable-sources.log` (10 source cases),
+`render-portable-gpu.log` (six GPU cases), `render-portable-projector.log` (simultaneous recording,
+GPU presentation, resize and Escape), and `render-portable-ui.log` (all 15 source types, actual
+Elgato select/apply/live pixels and workspace recording). `render-portable-ui.png` and companion
+screenshots remain local evidence. Stable launch folders `package`, `package-final` and
+`package-sources` are refreshed with all four executables and verified by SHA-256 in
+`render-package-hashes.log`. The launch path remains `build/windows-x64/package-final/munkicast-ui.exe`.
+Main remains included through `d7f8786`, verified against a fresh fetch.

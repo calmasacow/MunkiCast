@@ -53,8 +53,12 @@ void main() {
     }
     if (p.flags.w != 2) s.rgb *= s.a;
     s *= p.opacity.x;
-    vec4 b = imageLoad(target,pos);
     int mode = int(p.opacity.y);
+    if (mode == 0 && s.a == 1.0) {
+        imageStore(target,pos,s);
+        return;
+    }
+    vec4 b = imageLoad(target,pos);
     if (mode != 0 && s.a > 0 && b.a > 0) {
         vec3 straight_s = s.rgb/s.a;
         s.rgb = s.a * mix(straight_s, blend_rgb(b.rgb/b.a, straight_s, mode), b.a);

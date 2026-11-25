@@ -130,6 +130,9 @@ struct Picture {
     const std::uint8_t* borrowed = nullptr;
     /// Retains an immutable borrowed source image through transport.
     std::shared_ptr<const void> owner{};
+    /// Workers seal retained borrowed frames. UI-only previews may reuse transport mappings;
+    /// their receivers copy pixels before acknowledging the message.
+    bool seal_transport = true;
     /// Set instead of `pixels` when the frame never left the GPU.
     std::shared_ptr<const DeviceNv12> nv12{};
     /// Host NV12 encoder output: luma at 0, interleaved chroma at `stride * height`,

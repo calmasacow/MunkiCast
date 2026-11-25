@@ -246,7 +246,14 @@ int main(int argc, char** argv) {
         const lcomp::CanvasRenderer render_canvas = [&](const auto& project, const auto& canvas,
                                                         std::uint32_t edge, lcomp::Picture* output,
                                                         bool display_output, auto) {
+            const auto plan_started = std::chrono::steady_clock::now();
             auto plan = lcomp::plan_canvas(transitions.project(project), canvas, frames);
+            if (std::getenv("MUNKICAST_GPU_TIMING"))
+                std::fprintf(stderr, "Scene plan: %.3f ms, %zu operations\n",
+                             std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - plan_started)
+                                 .count(),
+                             plan.ops.size());
             if (gpu) {
                 std::shared_ptr<std::vector<std::uint8_t>> pixels;
                 if (output) {
@@ -266,8 +273,11 @@ int main(int argc, char** argv) {
                 const auto targets = display_output
                                          ? displays.acquire(canvas)
                                          : std::vector<munkicast::rhi::PresentationTarget>{};
-                auto picture = gpu->render(plan, edge, error, output, targets, false,
-                                           recording_nv12, recording_d3d11);
+                // ponytail: one preview history; use per-canvas readbacks for multi-canvas
+                // deferral.
+                auto picture =
+                    gpu->render(plan, edge, error, output, targets, false, recording_nv12,
+                                recording_d3d11, project.canvases.size() == 1);
                 if (picture) {
                     if (pixels) {
                         output->pixels.swap(*pixels);
@@ -275,6 +285,11 @@ int main(int argc, char** argv) {
                         output->owner = std::move(pixels);
                     }
                     displays.present(canvas);
+                    if (std::getenv("MUNKICAST_GPU_TIMING"))
+                        std::fprintf(stderr, "Render CPU: %.3f ms\n",
+                                     std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - plan_started)
+                                         .count());
                     return std::move(*picture);
                 }
                 (void)displays.control("{\"closeAll\":true}", project);

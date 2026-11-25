@@ -161,20 +161,27 @@ LTEST_CASE(native_preview_reallocates_when_pixel_format_or_stride_changes) {
                 picture.status = lcomp::PictureStatus::Complete;
                 picture.format =
                     mode && mode < 3 ? lcomp::PixelFormat::Rgba16 : lcomp::PixelFormat::Rgba8;
-                picture.yuv = mode >= 3 ? static_cast<std::uint8_t>(mode - 2) : 0;
+                picture.yuv = (mode >= 3 && mode <= 5) ? static_cast<std::uint8_t>(mode - 2) : 0;
                 picture.yuv_matrix = picture.yuv ? 3 : 0;
-                picture.stride = mode >= 3   ? (mode == 3 ? 4 : 2)
+                picture.stride = (mode >= 3 && mode <= 5) ? (mode == 3 ? 4 : 2)
                                  : mode == 2 ? 20
                                              : 2 * lcomp::bytes_per_pixel(picture.format);
                 picture.pixels.assign(picture.stride * (picture.yuv >= 2 ? 3 : 2),
                                       static_cast<std::uint8_t>(20 + mode));
+                if (mode == 6) {
+                    auto lease =
+                        std::make_shared<std::vector<std::uint8_t>>(std::move(picture.pixels));
+                    picture.borrowed = lease->data();
+                    picture.owner = lease;
+                    picture.seal_transport = false;
+                }
                 return picture;
             });
     });
     lcomp::PreviewLink link{std::move(pair->first), true};
     REQUIRE(link.take_hello(5000));
     auto project = ldoc::make_default_project("Pixel formats");
-    for (const std::int64_t mode : {0, 1, 2, 3, 4, 5, 0}) {
+    for (const std::int64_t mode : {0, 6, 1, 2, 3, 4, 5, 0, 6}) {
         project.settings.extra["testFormat"] = mode;
         REQUIRE(link.send_project(project));
         bool frame = false, ack = false;
@@ -189,9 +196,11 @@ LTEST_CASE(native_preview_reallocates_when_pixel_format_or_stride_changes) {
                 const auto expected =
                     mode && mode < 3 ? lcomp::PixelFormat::Rgba16 : lcomp::PixelFormat::Rgba8;
                 CHECK(pixels.format == expected);
-                CHECK(pixels.yuv == (mode >= 3 ? mode - 2 : 0));
-                CHECK(pixels.yuv_matrix == (mode >= 3 ? 3 : 0));
-                CHECK(pixels.stride == (mode >= 3   ? (mode == 3 ? 4u : 2u)
+                if (mode == 6)
+                    CHECK(!pixels.storage);
+                CHECK(pixels.yuv == ((mode >= 3 && mode <= 5) ? mode - 2 : 0));
+                CHECK(pixels.yuv_matrix == ((mode >= 3 && mode <= 5) ? 3 : 0));
+                CHECK(pixels.stride == ((mode >= 3 && mode <= 5) ? (mode == 3 ? 4u : 2u)
                                         : mode == 2 ? 20
                                                     : 2 * lcomp::bytes_per_pixel(expected)));
                 REQUIRE(pixels.bytes().size() == pixels.stride * (pixels.yuv >= 2 ? 3 : 2));

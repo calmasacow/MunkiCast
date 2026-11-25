@@ -20,7 +20,10 @@ struct PresentationTarget {
 /// Executes the shared plan on one device. With `nv12_output`, `full_output` comes back as a
 /// GPU-resident NV12 frame (`Picture::nv12`) when possible, and as RGBA pixels otherwise.
 /// `host_nv12_output` instead requests host NV12 for even-sized encoder frames. Preview
-/// pictures remain RGBA. The device and all borrowed frames must outlive it.
+/// pictures remain RGBA. With asynchronous_output and native D3D11 output, preview may be
+/// one published frame behind; GPU input leases stay retained until completion. Caller must
+/// use one canvas per compositor for deferred previews. Other outputs stay synchronous.
+/// The device must outlive the compositor.
 class GpuCompositor {
   public:
     static std::unique_ptr<GpuCompositor> create(VkCtx& device, std::string& error);
@@ -28,7 +31,8 @@ class GpuCompositor {
     [[nodiscard]] std::optional<lcomp::Picture>
     render(const lcomp::DrawPlan& plan, std::uint32_t max_edge, std::string& error,
            lcomp::Picture* full_output = nullptr, std::span<const PresentationTarget> displays = {},
-           bool nv12_output = false, bool host_nv12_output = false, bool d3d11_output = false);
+           bool nv12_output = false, bool host_nv12_output = false, bool d3d11_output = false,
+           bool asynchronous_output = false);
 
   private:
     GpuCompositor();

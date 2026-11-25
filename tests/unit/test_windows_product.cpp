@@ -660,9 +660,20 @@ static void elgato_product_capture() {
     REQUIRE_MSG(started.running, "{}", started.error);
     std::printf("Elgato 1920x1080@60: recording for %u seconds\n", capture_seconds);
     std::fflush(stdout);
+    const auto renderer_cpu = [&] {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        REQUIRE(GetProcessTimes(child->process.get(), &created, &exited, &kernel, &user));
+        const auto ticks = [](FILETIME value) {
+            return (std::uint64_t(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+        };
+        return std::pair{ticks(kernel), ticks(user)};
+    };
+    const auto cpu_started = renderer_cpu();
     // Keep preview/status traffic active as in the real workspace, alongside full-rate output.
     REQUIRE(link.refresh(960));
     std::size_t previews = 0;
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> first_render;
+    std::pair<std::uint64_t, std::uint64_t> last_render{};
     const auto record_until =
         std::chrono::steady_clock::now() + std::chrono::seconds(capture_seconds);
     auto preview_after = std::chrono::steady_clock::now();
@@ -677,6 +688,9 @@ static void elgato_product_capture() {
         if (value.kind == lcomp::PreviewEvent::Kind::Frame) {
             REQUIRE(value.frame.status == lcomp::PictureStatus::Complete);
             ++previews;
+            last_render = {value.frame.render_ns, value.frame.rendered_frames};
+            if (!first_render)
+                first_render = last_render;
         }
         if (value.kind == lcomp::PreviewEvent::Kind::Record)
             REQUIRE_MSG(value.record.error.empty(), "{}", value.record.error);
@@ -690,6 +704,10 @@ static void elgato_product_capture() {
     }
     REQUIRE(previews >= capture_seconds * 20);
     std::printf("Elgato live previews=%zu\n", previews);
+    if (first_render && last_render.second > first_render->second)
+        std::printf("Elgato render main-thread wall average_ms=%.3f\n",
+                    double(last_render.first - first_render->first) /
+                        double(last_render.second - first_render->second) / 1e6);
     request.start = false;
     REQUIRE(link.send_record(request));
     auto stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
@@ -700,6 +718,12 @@ static void elgato_product_capture() {
                 static_cast<unsigned long long>(stopped.frames),
                 static_cast<unsigned long long>(stopped.missed),
                 static_cast<unsigned long long>(stopped.encode_lag));
+    const auto cpu_finished = renderer_cpu();
+    std::printf("Elgato renderer CPU kernel_ms_per_frame=%.3f user_ms_per_frame=%.3f\n",
+                double(cpu_finished.first - cpu_started.first) / 10000 /
+                    std::max<std::uint64_t>(1, stopped.frames),
+                double(cpu_finished.second - cpu_started.second) / 10000 /
+                    std::max<std::uint64_t>(1, stopped.frames));
     std::fflush(stdout);
     REQUIRE_MSG(stopped.frames >= capture_seconds * 59,
                 "Expected at least 59 fps: frames={} seconds={}", stopped.frames, capture_seconds);
@@ -947,6 +971,13 @@ void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
     auto node = ldoc::make_node(ldoc::NodeKind::Source, "Red");
     std::get<ldoc::SourceData>(node.data).source = source.id;
     project.scenes.front().roots.push_back(node);
+    QTemporaryDir temporary;
+    REQUIRE(temporary.isValid());
+    ldoc::Encode encode;
+    encode.id = ldoc::Id::generate();
+    encode.canvas = project.canvases.front().id;
+    encode.encoder.implementation = "mediafoundation";
+    project.encodes.push_back(encode);
     auto ends = lipc::Channel::pair();
     REQUIRE(ends);
     auto child = lcomp::spawn_renderer(renderer, std::move(ends->second).take_socket());
@@ -956,6 +987,11 @@ void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
     REQUIRE(link.take_hello(5000));
     REQUIRE(link.send_project(project));
     until(link, lcomp::PreviewEvent::Kind::Ack);
+    lcomp::RecordRequest recording{true, encode.id,
+                                   (temporary.path() + "/Projector.mp4").toUtf8().toStdString()};
+    REQUIRE(link.send_record(recording));
+    const auto started = until(link, lcomp::PreviewEvent::Kind::Record).record;
+    REQUIRE_MSG(started.running, "{}", started.error);
     const auto request =
         QJsonDocument(
             QJsonObject{{"id", 1},
@@ -1032,6 +1068,13 @@ void native_projector_presents_gpu_pixels_and_handles_resize_and_close() {
             QByteArray::fromStdString(until(link, lcomp::PreviewEvent::Kind::Projector).projector))
             .object();
     CHECK(state["windows"].toArray().isEmpty());
+    recording.start = false;
+    REQUIRE(link.send_record(recording));
+    auto stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
+    while (!stopped.control_reply)
+        stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
+    CHECK_MSG(!stopped.running && stopped.error.empty(), "{}", stopped.error);
+    CHECK(stopped.frames >= 3);
     link.quit();
     REQUIRE(child->wait(5000));
 }

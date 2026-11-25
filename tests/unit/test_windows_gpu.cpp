@@ -40,23 +40,40 @@ LTEST_CASE(native_gpu_matches_shared_cpu_plan_and_preview) {
         pixels[i + 2] = 127;
         pixels[i + 3] = i % 8 ? 128 : 255;
     }
-    for (double opacity : {1.0, 0.5}) {
-        project.scenes.front().roots.front().blend.opacity = opacity;
-        const auto plan = lcomp::plan_canvas(project, canvas.id, [&](const auto&) {
-            lcomp::CapturedPicture picture{64, 32, pixels.data(), pixels.size()};
-            picture.bgra = false;
-            return picture;
-        });
-        const auto expected = lcomp::execute_cpu(plan);
-        lcomp::Picture full;
-        const auto preview = gpu->render(plan, 16, error, &full);
-        REQUIRE_MSG(preview, "{}", error);
-        CHECK(preview->width == 16 && preview->height == 8);
-        REQUIRE(full.pixels.size() == expected.pixels.size());
-        int maximum = 0;
-        for (std::size_t i = 0; i < full.pixels.size(); ++i)
-            maximum = std::max(maximum, std::abs(int(full.pixels[i]) - int(expected.pixels[i])));
-        CHECK_MSG(maximum <= 2, "GPU/CPU maximum channel error {}", maximum);
+    ldoc::Source background;
+    background.id = ldoc::Id::generate();
+    background.type = "source.color";
+    background.settings["color"] = ldoc::Rgba::from_srgb8(75, 130, 200);
+    background.settings["width"] = std::int64_t{64};
+    background.settings["height"] = std::int64_t{32};
+    project.sources.push_back(background);
+    auto background_node = ldoc::make_node(ldoc::NodeKind::Source, "Background");
+    std::get<ldoc::SourceData>(background_node.data).source = background.id;
+    project.scenes.front().roots.push_back(background_node);
+    for (const auto mode :
+         {ldoc::BlendMode::Normal, ldoc::BlendMode::Darken, ldoc::BlendMode::Multiply,
+          ldoc::BlendMode::Lighten, ldoc::BlendMode::Screen, ldoc::BlendMode::LinearDodge,
+          ldoc::BlendMode::Subtract}) {
+        project.scenes.front().roots.front().blend.mode = mode;
+        for (double opacity : {1.0, 0.5}) {
+            project.scenes.front().roots.front().blend.opacity = opacity;
+            const auto plan = lcomp::plan_canvas(project, canvas.id, [&](const auto&) {
+                lcomp::CapturedPicture picture{64, 32, pixels.data(), pixels.size()};
+                picture.bgra = false;
+                return picture;
+            });
+            const auto expected = lcomp::execute_cpu(plan);
+            lcomp::Picture full;
+            const auto preview = gpu->render(plan, 16, error, &full);
+            REQUIRE_MSG(preview, "{}", error);
+            CHECK(preview->width == 16 && preview->height == 8);
+            REQUIRE(full.pixels.size() == expected.pixels.size());
+            int maximum = 0;
+            for (std::size_t i = 0; i < full.pixels.size(); ++i)
+                maximum =
+                    std::max(maximum, std::abs(int(full.pixels[i]) - int(expected.pixels[i])));
+            CHECK_MSG(maximum <= 2, "GPU/CPU maximum channel error {}", maximum);
+        }
     }
 }
 
@@ -296,6 +313,87 @@ LTEST_CASE(native_gpu_converts_packed_camera_layouts_and_ranges) {
             }
         }
     }
+}
+
+LTEST_CASE(deferred_native_previews_keep_capture_leases_and_current_encoder_frames) {
+    using namespace munkicast;
+    if (!rhi::vk_d3d11_device(*device, true)) {
+        CHECK(!require_shared);
+        return;
+    }
+    std::string error;
+    auto gpu = rhi::GpuCompositor::create(*device, error);
+    REQUIRE_MSG(gpu, "{}", error);
+    auto project = ldoc::make_default_project("Deferred previews");
+    auto& canvas = project.canvases.front();
+    canvas.width = 66;
+    canvas.height = 34;
+    ldoc::Source source;
+    source.id = ldoc::Id::generate();
+    source.type = "source.v4l2";
+    project.sources.push_back(source);
+    auto node = ldoc::make_node(ldoc::NodeKind::Source, "Changing camera");
+    std::get<ldoc::SourceData>(node.data).source = source.id;
+    project.scenes.front().roots.push_back(node);
+    std::weak_ptr<const void> previous;
+    std::optional<lcomp::Picture> held_preview;
+    for (int channel = 0; channel < 3; ++channel) {
+        auto pixels = std::make_shared<std::vector<std::uint8_t>>(66 * 34 * 4, 0);
+        for (std::size_t i = 0; i < pixels->size(); i += 4) {
+            (*pixels)[i + channel] = 255;
+            (*pixels)[i + 3] = 255;
+        }
+        auto plan = lcomp::plan_canvas(project, canvas.id, [&](const auto&) {
+            lcomp::CapturedPicture picture{66, 34, pixels->data(), pixels->size()};
+            picture.bgra = false;
+            picture.owner = pixels;
+            return picture;
+        });
+        lcomp::Picture output;
+        auto preview = gpu->render(plan, 16, error, &output, {}, false, false, true, true);
+        REQUIRE_MSG(preview, "{}", error);
+        REQUIRE(output.windows_frame);
+        REQUIRE(preview->read_from());
+        CHECK(preview->owner && !preview->seal_transport);
+        const auto expected = channel ? channel - 1 : 0;
+        CHECK(preview->read_from()[expected] >= 253);
+        CHECK(preview->read_from()[(expected + 1) % 3] <= 2);
+        if (!held_preview)
+            held_preview = *preview;
+        CHECK(held_preview->read_from()[0] >= 253);
+        CHECK(held_preview->read_from()[1] <= 2);
+        CHECK(previous.expired());
+        previous = pixels;
+        plan.ops.clear();
+        pixels.reset();
+        if (channel)
+            CHECK(!previous.expired());
+        // Encoder surfaces carry the CURRENT frame even while preview shows the previous one.
+        const auto& allocation = output.windows_frame->allocation;
+        REQUIRE(allocation->mutex->AcquireSync(1, 1000) == S_OK);
+        auto desc = allocation->description;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = desc.MiscFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+        auto* d3d = rhi::vk_d3d11_device(*device, true);
+        REQUIRE(SUCCEEDED(d3d->CreateTexture2D(&desc, nullptr, &staging)));
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+        d3d->GetImmediateContext(&context);
+        context->CopyResource(staging.Get(), allocation->texture.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        REQUIRE(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+        const auto* rgba = static_cast<const std::uint8_t*>(mapped.pData);
+        CHECK(rgba[channel] >= 253 && rgba[(channel + 1) % 3] <= 2);
+        context->Unmap(staging.Get(), 0);
+        REQUIRE(SUCCEEDED(allocation->mutex->ReleaseSync(0)));
+    }
+    // Synchronous callers still receive current pixels after switching away from native output.
+    auto black = lcomp::plan_canvas(project, canvas.id);
+    const auto preview = gpu->render(black, 32, error);
+    REQUIRE_MSG(preview, "{}", error);
+    CHECK(previous.expired());
+    CHECK(preview->width == 32 && preview->pixels[0] == 0);
 }
 
 LTEST_CASE(native_window_capture_delivers_shared_pixels_and_resize) {
