@@ -112,6 +112,41 @@ the eight-surface pool, retain frames beyond compositor destruction, and exercis
 bicubic-output host fallbacks. The full native suite passes 26/26 checks with both hardware
 acceptance flags enabled.
 
+## CoreMediaIO capture
+
+Video Capture sources on capture cards and other external devices read the device stream
+directly through CoreMediaIO by default. AVCaptureSession runs a system graph inside our process
+that applies video effects (Vision face/hand detection, Reactions) to every frame, and no
+Info.plist key turns that off: `NSCameraReactionEffectsEnabled`,
+`NSCameraReactionEffectGesturesEnabledDefault`, `NSCameraPortraitEffectEnabled` and
+`NSCameraStudioLightEnabled` were all measured with no effect. CoreMediaIO delivers the same
+IOSurface-backed NV12 frames without that graph, so frames still reach Metal without a copy.
+
+Apple's built-in cameras and Continuity Camera (an iPhone, which reports itself as an external
+device) keep AVFoundation, because Center Stage, Desk View and Portrait need its graph.
+**Capture with CoreMediaIO** in the source's settings overrides the default per source; picking
+another device in the dialog resets it to that device's default. If CoreMediaIO cannot open a
+device on the default setting, capture uses AVFoundation and logs it. An explicit CoreMediaIO
+choice that cannot be honoured, such as on the CPU compositor or a non-NV12 mode, is an error.
+`kCMIOHardwarePropertyAllowScreenCaptureDevices` is deliberately left unset: it loads the iOS
+screen-capture plug-in, which blocked the renderer indefinitely on this host.
+
+Renderer CPU on the Elgato 4K X, same build, backend forced, 120 s soaks:
+
+| Signal | CoreMediaIO | AVFoundation |
+|---|---|---|
+| 1080p60 | 11.8% of a core | 19.0% |
+| 1440p120 | 20.1–22.0% | 29.5–30.0% |
+
+Both delivered every mode at full rate with zero-copy frames. The card tags 1440p120 frames as
+BT.601 and 1080p60 as BT.709; conversion follows the tag and defaults to BT.709 for untagged HD.
+
+```sh
+MUNKICAST_TEST_VIDEO_DEVICE='Elgato 4K X' MUNKICAST_TEST_CAPTURE_MODE=2560x1440@120 \
+  MUNKICAST_TEST_CAPTURE_BACKEND=cmio MUNKICAST_TEST_CAPTURE_SOAK=120 \
+  QT_QPA_PLATFORM=offscreen MUNKICAST_RENDER_BACKEND=gpu build/macos/tests/unit/test_macos_media
+```
+
 ## Apple hardware encoding
 
 In **Encoder Flow**, select the video encoder, then choose **H.264 (Apple Hardware)** or

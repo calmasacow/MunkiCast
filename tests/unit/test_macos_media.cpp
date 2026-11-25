@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ltest.hpp"
+#include <CoreVideo/CoreVideo.h>
+#undef nil
 #include <lcomp/preview.hpp>
 #include <lcapture/screen.hpp>
 #include <lcapture/video.hpp>
@@ -377,6 +379,20 @@ LTEST_CASE(native_capture_card_records_filtered_1080p60_without_render_lag_when_
     const auto* soak = std::getenv("MUNKICAST_TEST_CAPTURE_SOAK");
     if (!requested || !soak) return;
     const int seconds = std::clamp(std::atoi(soak), 2, 36000);
+    // Optional: MUNKICAST_TEST_CAPTURE_MODE=2560x1440@120, MUNKICAST_TEST_CAPTURE_BACKEND=cmio|avfoundation.
+    std::string resolution = "1920x1080", rate = "60";
+    if (const auto* mode = std::getenv("MUNKICAST_TEST_CAPTURE_MODE")) {
+        const std::string value = mode;
+        const auto at = value.find('@');
+        REQUIRE_MSG(at != std::string::npos, "capture mode {} is not WxH@fps", value);
+        resolution = value.substr(0, at);
+        rate = value.substr(at + 1);
+    }
+    const auto x = resolution.find('x');
+    REQUIRE(x != std::string::npos);
+    const int width = std::atoi(resolution.c_str()), height = std::atoi(resolution.c_str() + x + 1);
+    const double fps = std::atof(rate.c_str());
+    REQUIRE(width > 0 && height > 0 && fps > 0);
     const auto devices = list_video_devices();
     const auto selected = std::ranges::find_if(devices, [&](const auto& device) {
         return device.path == requested || device.name == requested;
@@ -386,20 +402,22 @@ LTEST_CASE(native_capture_card_records_filtered_1080p60_without_render_lag_when_
     const auto audio_id = video_audio_device(selected->path, error);
     REQUIRE_MSG(!audio_id.empty(), "{}", error);
     auto project = red_project();
-    project.canvases[0].width = 1920; project.canvases[0].height = 1080;
-    project.canvases[0].fps = {60, 1};
+    project.canvases[0].width = width; project.canvases[0].height = height;
+    project.canvases[0].fps = {static_cast<std::int32_t>(std::lround(fps)), 1};
     project.sources[0].type = "source.v4l2";
     project.sources[0].settings = {{"device", selected->path}, {"audioDevice", audio_id},
-        {"resolution", std::string{"1920x1080"}}, {"frameRate", std::string{"60"}},
+        {"resolution", resolution}, {"frameRate", rate},
         {"colourRange", std::string{"Default"}}};
+    if (const auto* backend = std::getenv("MUNKICAST_TEST_CAPTURE_BACKEND"))
+        project.sources[0].settings["useCoreMediaIO"] = std::string_view{backend} == "cmio";
     ldoc::Effect correction;
     correction.id = ldoc::Id::generate();
     correction.type = "filter.color-correction";
     correction.params["saturation"] = 0.2;
     project.sources[0].effects = {correction};
     auto& node = project.scenes[0].roots[0];
-    node.layout.size = {1600, 900};
-    node.transform.position = {160, 90};
+    node.layout.size = {width * 5.0 / 6, height * 5.0 / 6};
+    node.transform.position = {width / 12.0, height / 12.0};
     std::get<ldoc::SourceData>(node.data).audio.bus = project.buses[0].id;
     ldoc::Encode encode;
     encode.id = ldoc::Id::generate();
@@ -434,7 +452,7 @@ LTEST_CASE(native_capture_card_records_filtered_1080p60_without_render_lag_when_
     std::fprintf(stderr, "       soak %ds: %llu frames (%.2f fps), %llu lagged, %.2f ms average render\n",
                  seconds, static_cast<unsigned long long>(frames), double(frames) / seconds,
                  static_cast<unsigned long long>(lag), average_ms);
-    CHECK_MSG(frames >= static_cast<std::uint64_t>(seconds) * 59, "rendered only {} frames", frames);
+    CHECK_MSG(frames >= static_cast<std::uint64_t>(seconds * (std::lround(fps) - 1)), "rendered only {} frames", frames);
     CHECK_MSG(lag * 1000 <= frames, "{} of {} frames lagged", lag, frames);
     AVFormatContext* file = nullptr;
     REQUIRE(avformat_open_input(&file, path.c_str(), nullptr, nullptr) >= 0);
@@ -443,7 +461,107 @@ LTEST_CASE(native_capture_card_records_filtered_1080p60_without_render_lag_when_
     const int video = av_find_best_stream(file, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     REQUIRE(video >= 0);
     CHECK_EQ(file->streams[video]->codecpar->codec_id, AV_CODEC_ID_HEVC);
-    CHECK_EQ(file->streams[video]->codecpar->width, 1920);
+    CHECK_EQ(file->streams[video]->codecpar->width, width);
+}
+
+LTEST_CASE(external_devices_use_coremediaio_by_default_and_apple_cameras_do_not) {
+    using namespace munkicast::capture;
+    for (const auto& device : list_video_devices()) {
+        const bool cmio = cmio_by_default(device.path);
+        std::fprintf(stderr, "       %s: %s\n", device.name.c_str(), cmio ? "CoreMediaIO" : "AVFoundation");
+        if (device.name.find("FaceTime") != std::string::npos ||
+            device.name.find("iPhone") != std::string::npos)
+            CHECK_MSG(!cmio, "{} is an Apple camera", device.name);
+        if (device.name.find("Elgato") != std::string::npos)
+            CHECK_MSG(cmio, "{} is an external capture card", device.name);
+    }
+    CHECK(!cmio_by_default("no-such-device"));
+}
+
+// Opt-in: both backends deliver 1080p60 NV12 IOSurfaces from the named device.
+LTEST_CASE(native_capture_card_delivers_through_coremediaio_and_avfoundation_when_requested) {
+    using namespace munkicast::capture;
+    const auto* requested = std::getenv("MUNKICAST_TEST_VIDEO_DEVICE");
+    if (!requested) return;
+    const auto devices = list_video_devices();
+    const auto selected = std::ranges::find_if(devices, [&](const auto& device) {
+        return device.path == requested || device.name == requested;
+    });
+    REQUIRE_MSG(selected != devices.end(), "Capture device {} was not found", requested);
+    // MUNKICAST_TEST_CAPTURE_MODE=WxH@fps follows the signal on the card; default 1080p60.
+    std::string resolution = "1920x1080", rate = "60";
+    if (const auto* mode = std::getenv("MUNKICAST_TEST_CAPTURE_MODE")) {
+        const std::string value = mode;
+        const auto at = value.find('@');
+        REQUIRE_MSG(at != std::string::npos, "capture mode {} is not WxH@fps", value);
+        resolution = value.substr(0, at);
+        rate = value.substr(at + 1);
+    }
+    const int width = std::atoi(resolution.c_str());
+    const int height = std::atoi(resolution.c_str() + resolution.find('x') + 1);
+    const double fps = std::atof(rate.c_str());
+    REQUIRE(width > 0 && height > 0 && fps > 0);
+    for (const auto backend : {VideoOptions::Backend::Cmio, VideoOptions::Backend::AVFoundation}) {
+        const char* name = backend == VideoOptions::Backend::Cmio ? "CoreMediaIO" : "AVFoundation";
+        VideoOptions options;
+        options.raw_yuv = true;
+        options.backend = backend;
+        std::string error;
+        auto video = VideoCapture::open(selected->path, resolution, rate, "Default", error, options);
+        REQUIRE_MSG(video, "{}: {}", name, error);
+        std::mutex mutex;
+        std::condition_variable ready;
+        int frames = 0, surfaces = 0;
+        std::uint32_t last_sequence = 0;
+        bool ordered = true, tagged = true;
+        std::chrono::steady_clock::time_point first{}, last{};
+        std::shared_ptr<const VideoFrame> held;
+        video->start([&](std::shared_ptr<const VideoFrame> frame) {
+            std::lock_guard lock(mutex);
+            const auto now = std::chrono::steady_clock::now();
+            if (!frames) first = now;
+            last = now;
+            ordered = ordered && frame->sequence > last_sequence;
+            last_sequence = frame->sequence;
+            // The matrix follows the device's tag (the 4K X tags 1440p120 as BT.601); untagged HD
+            // frames default to BT.709.
+            bool bt709 = frame->height >= 720;
+            if (frame->surface)
+                if (CFTypeRef matrix = CVBufferCopyAttachment(frame->surface.get(), kCVImageBufferYCbCrMatrixKey, nullptr)) {
+                    bt709 = CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+                    CFRelease(matrix);
+                }
+            tagged = tagged && frame->layout == VideoLayout::Nv12 && frame->bt709 == bt709 &&
+                     frame->width == width && frame->height == height &&
+                     frame->captured_at != std::chrono::steady_clock::time_point{};
+            if (frame->surface) ++surfaces;
+            if (frames == 10) held = frame;  // Retained frames must stay valid while capture runs.
+            ++frames;
+            ready.notify_one();
+        });
+        {
+            std::unique_lock lock(mutex);
+            ready.wait_for(lock, std::chrono::seconds(10), [&] { return frames >= 180; });
+        }
+        video->stop();
+        std::lock_guard lock(mutex);
+        REQUIRE_MSG(frames >= 180, "{} delivered {} frames: {}", name, frames, video->last_error());
+        const double measured = (frames - 1) / std::chrono::duration<double>(last - first).count();
+        std::fprintf(stderr, "       %s: %d frames at %.2f fps, %d IOSurfaces\n", name, frames, measured, surfaces);
+        CHECK_MSG(measured >= fps * .92, "{} delivered only {:.2f} of {:.2f} fps", name, measured, fps);
+        CHECK_MSG(surfaces == frames, "{}: {} of {} frames were IOSurfaces", name, surfaces, frames);
+        CHECK(ordered);
+        CHECK(tagged);
+        REQUIRE(held && held->surface);
+        CHECK(CVPixelBufferGetWidth(held->surface.get()) == static_cast<std::size_t>(width));
+        CHECK(video->last_error().empty());
+    }
+    // Forcing CoreMediaIO without the GPU compositor is an error, not a silent switch.
+    VideoOptions cpu;
+    cpu.backend = VideoOptions::Backend::Cmio;
+    std::string error;
+    CHECK(!VideoCapture::open(selected->path, resolution, rate, "Default", error, cpu));
+    CHECK(!error.empty());
 }
 
 LTEST_MAIN("macos_media")

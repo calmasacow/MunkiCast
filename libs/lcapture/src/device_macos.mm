@@ -4,11 +4,13 @@
 #include <lcapture/video.hpp>
 #include <lcore/log.hpp>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMediaIO/CMIOHardware.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 
 namespace {
@@ -63,11 +65,16 @@ bool valid_size(std::size_t width, std::size_t height) {
     std::string failure;
     std::chrono::steady_clock::time_point arrival;
 }
+- (void)receive:(CMSampleBufferRef)sample;
 @end
 @implementation MCDeviceReceiver
 - (void)captureOutput:(AVCaptureOutput*)output didOutputSampleBuffer:(CMSampleBufferRef)sample
        fromConnection:(AVCaptureConnection*)connection {
     (void)output; (void)connection;
+    [self receive:sample];
+}
+// Shared by AVFoundation and direct CoreMediaIO capture.
+- (void)receive:(CMSampleBufferRef)sample {
     if (!CMSampleBufferDataIsReady(sample)) return;
     try {
         if (video) {
@@ -218,6 +225,96 @@ struct CaptureSession {
 };
 }
 
+namespace {
+// ---- Direct CoreMediaIO capture -------------------------------------------------------------
+// AVCaptureSession runs a system graph that applies video effects (Vision face/hand detection,
+// Reactions) to every frame, in our process, whatever the Info.plist says. Reading the device
+// stream's buffer queue directly skips that graph: about 4% of a core for 1080p60 instead of 11%.
+template <class T>
+std::vector<T> cmio_list(CMIOObjectID object, CMIOObjectPropertySelector selector,
+                         CMIOObjectPropertyScope scope = kCMIOObjectPropertyScopeGlobal) {
+    CMIOObjectPropertyAddress address{selector, scope, kCMIOObjectPropertyElementMain};
+    UInt32 size = 0, used = 0;
+    if (CMIOObjectGetPropertyDataSize(object, &address, 0, nullptr, &size) || size < sizeof(T)) return {};
+    std::vector<T> out(size / sizeof(T));
+    if (CMIOObjectGetPropertyData(object, &address, 0, nullptr, size, &used, out.data())) return {};
+    out.resize(used / sizeof(T));
+    return out;
+}
+std::string cmio_string(CMIOObjectID object, CMIOObjectPropertySelector selector) {
+    CMIOObjectPropertyAddress address{selector, kCMIOObjectPropertyScopeGlobal, kCMIOObjectPropertyElementMain};
+    CFStringRef value = nullptr;
+    UInt32 used = 0;
+    if (CMIOObjectGetPropertyData(object, &address, 0, nullptr, sizeof(value), &used, &value) || !value) return {};
+    std::string out = text((__bridge NSString*)value);
+    CFRelease(value);
+    return out;
+}
+// Do not set kCMIOHardwarePropertyAllowScreenCaptureDevices: it loads the iOS screen-capture
+// plug-in, which can block the calling thread indefinitely. UVC devices are listed without it.
+CMIODeviceID cmio_device(const std::string& uid) {
+    for (const auto device : cmio_list<CMIODeviceID>(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices))
+        if (cmio_string(device, kCMIODevicePropertyDeviceUID) == uid) return device;
+    return kCMIOObjectUnknown;
+}
+
+struct CmioStream {
+    CMIODeviceID device = kCMIOObjectUnknown;
+    CMIOStreamID stream = kCMIOObjectUnknown;
+    CMSimpleQueueRef queue = nullptr;
+    MCDeviceReceiver* receiver = nil;
+    dispatch_queue_t drain = dispatch_queue_create("com.munkicast.cmio", DISPATCH_QUEUE_SERIAL);
+    std::atomic<bool> running{false};
+    bool started = false;
+
+    static void ready(CMIOStreamID, void*, void* context) {
+        auto* self = static_cast<CmioStream*>(context);
+        // The callback runs on a CMIO thread; hand work to one serial queue like AVFoundation.
+        dispatch_async_f(self->drain, self, [](void* raw) {
+            auto* stream = static_cast<CmioStream*>(raw);
+            while (stream->running) {
+                auto sample = static_cast<CMSampleBufferRef>(const_cast<void*>(CMSimpleQueueDequeue(stream->queue)));
+                if (!sample) break;
+                @autoreleasepool { [stream->receiver receive:sample]; }
+                CFRelease(sample);
+            }
+        });
+    }
+    void start() {
+        if (started) return;
+        { std::lock_guard lock(receiver->mutex); receiver->arrival = std::chrono::steady_clock::now(); }
+        running = true;
+        if (const OSStatus status = CMIOStreamCopyBufferQueue(stream, ready, this, &queue); status) {
+            running = false;
+            std::lock_guard lock(receiver->mutex);
+            receiver->failure = "The capture device stream is unavailable (" + std::to_string(status) + ").";
+            return;
+        }
+        if (const OSStatus status = CMIODeviceStartStream(device, stream); status) {
+            running = false;
+            std::lock_guard lock(receiver->mutex);
+            receiver->failure = "The capture device stream could not start (" + std::to_string(status) + ").";
+            return;
+        }
+        started = true;
+    }
+    void stop() {
+        if (queue) {
+            running = false;
+            if (started) CMIODeviceStopStream(device, stream);
+            // Detach the callback, then let queued drains finish before releasing samples.
+            CMIOStreamCopyBufferQueue(stream, nullptr, nullptr, nullptr);
+            dispatch_sync(drain, ^{});
+            while (auto sample = CMSimpleQueueDequeue(queue)) CFRelease(sample);
+            CFRelease(queue);
+            queue = nullptr;
+        }
+        started = false;
+    }
+    ~CmioStream() { stop(); }
+};
+} // namespace
+
 namespace munkicast::capture {
 std::vector<VideoDevice> list_video_devices() {
     @autoreleasepool {
@@ -240,8 +337,19 @@ std::vector<VideoFormat> list_video_formats(const std::string& id) {
         return result;
     }
 }
+bool cmio_by_default(const std::string& path) {
+    @autoreleasepool {
+        // Apple's built-in and Continuity cameras keep AVFoundation: their supported features
+        // (Center Stage, Desk View, Portrait) need its graph. Everything else is external.
+        // Continuity Camera (an iPhone) reports itself as External with no manufacturer.
+        auto device = find_device(path, AVMediaTypeVideo);
+        return device && device.deviceType == AVCaptureDeviceTypeExternal && !device.continuityCamera &&
+               ![device.manufacturer isEqualToString:@"Apple Inc."];
+    }
+}
 struct VideoCapture::State : CaptureSession {
     AVCaptureDevice* device = nil;
+    std::unique_ptr<CmioStream> cmio;
     bool configuration_locked = false;
     VideoOptions options;
     double fps = 0;
@@ -249,7 +357,8 @@ struct VideoCapture::State : CaptureSession {
         if (configuration_locked) [device unlockForConfiguration];
         configuration_locked = false;
     }
-    ~State() { unlock(); }
+    // The CMIO stream calls into the receiver, which CaptureSession owns; stop it first.
+    ~State() { cmio.reset(); unlock(); }
 };
 VideoCapture::VideoCapture(std::unique_ptr<State> state) : state_(std::move(state)) {}
 VideoCapture::~VideoCapture() = default;
@@ -303,15 +412,48 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& id, const st
             }
             return true;
         };
-        if (matches(device.activeFormat)) selected = device.activeFormat;
+        using Backend = VideoOptions::Backend;
+        // CoreMediaIO delivers the device's own pixels, so it needs a native NV12 mode and the GPU
+        // compositor (raw YUV). AVFoundation converts to BGRA for the CPU path.
+        const auto nv12_format = [](AVCaptureDeviceFormat* format) {
+            const auto code = CMFormatDescriptionGetMediaSubType(format.formatDescription);
+            return code == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                   code == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        };
+        const bool want_cmio = options.raw_yuv && (options.backend == Backend::Cmio ||
+            (options.backend == Backend::Auto && cmio_by_default(id)));
+        if (want_cmio && !explicit_format) {
+            if (matches(device.activeFormat) && nv12_format(device.activeFormat)) selected = device.activeFormat;
+            if (!selected) for (AVCaptureDeviceFormat* format in device.formats)
+                if (matches(format) && nv12_format(format)) { selected = format; break; }
+        }
+        if (!selected && matches(device.activeFormat)) selected = device.activeFormat;
         if (!selected) for (AVCaptureDeviceFormat* format in device.formats)
             if (matches(format)) { selected = format; break; }
         if (!selected) { error = "The device does not support the selected capture mode."; return {}; }
+        const bool use_cmio = want_cmio && nv12_format(selected);
+        if (options.backend == Backend::Cmio && !use_cmio) {
+            error = options.raw_yuv ? "CoreMediaIO capture needs an NV12 (420v/420f) device mode."
+                                    : "CoreMediaIO capture needs the GPU compositor.";
+            return {};
+        }
         if (!permission(AVMediaTypeVideo, error)) return {};
         auto state = std::make_unique<State>();
         state->device = device;
         state->options = options;
-        if (!state->input(device, error)) return {};
+        if (use_cmio) {
+            state->cmio = std::make_unique<CmioStream>();
+            state->cmio->receiver = state->receiver;
+            state->cmio->device = cmio_device(id);
+            const auto streams = state->cmio->device == kCMIOObjectUnknown ? std::vector<CMIOStreamID>{} :
+                cmio_list<CMIOStreamID>(state->cmio->device, kCMIODevicePropertyStreams, kCMIODevicePropertyScopeInput);
+            if (streams.empty()) {
+                if (options.backend == Backend::Cmio) { error = "CoreMediaIO cannot open this device."; return {}; }
+                lc::warn("CoreMediaIO cannot open {}; using AVFoundation", text(device.localizedName));
+                state->cmio.reset();
+            } else state->cmio->stream = streams.front();
+        }
+        if (!state->cmio && !state->input(device, error)) return {};
         NSError* why = nil;
         if (![device lockForConfiguration:&why]) { error = text(why.localizedDescription); return {}; }
         state->configuration_locked = true;
@@ -337,6 +479,10 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& id, const st
             error = "The device did not report a valid frame interval."; return {};
         }
         state->fps = 1 / seconds;
+        if (state->cmio) {
+            lc::info("capture {}: CoreMediaIO", text(device.localizedName));
+            return std::unique_ptr<VideoCapture>(new VideoCapture(std::move(state)));
+        }
         state->video = [AVCaptureVideoDataOutput new];
         // Raw YUV leaves conversion to the GPU compositor: 1.5 bytes a pixel instead of 4 and
         // no CPU colour conversion in AVFoundation.
@@ -350,18 +496,23 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& id, const st
     } @catch (NSException* exception) { error = text(exception.reason); return {}; } }
 }
 void VideoCapture::start(Callback callback) {
-    if (state_->started) return;
+    if (state_->cmio ? state_->cmio->started : state_->started) return;
     state_->receiver->video = std::move(callback);
     // macOS can reset the format/rate during startup unless the device remains locked.
-    state_->start();
+    if (state_->cmio) state_->cmio->start();
+    else state_->start();
     state_->unlock();
 }
-void VideoCapture::stop() { state_->stop(); }
+void VideoCapture::stop() {
+    if (state_->cmio) state_->cmio->stop();
+    else state_->stop();
+}
 double VideoCapture::negotiated_fps() const { return state_->fps; }
 std::string VideoCapture::last_error() const {
     std::lock_guard lock(state_->receiver->mutex);
     if (!state_->receiver->failure.empty()) return state_->receiver->failure;
-    if (state_->started && std::chrono::steady_clock::now() - state_->receiver->arrival >
+    const bool running = state_->cmio ? state_->cmio->started : state_->started;
+    if (running && std::chrono::steady_clock::now() - state_->receiver->arrival >
             std::chrono::duration<double>(std::max(1.0, state_->options.timeout_frames / state_->fps)))
         return "No capture frames arriving. Check the HDMI signal and device connection.";
     return {};

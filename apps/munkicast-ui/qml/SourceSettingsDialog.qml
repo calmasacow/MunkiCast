@@ -109,6 +109,10 @@ Item {
     function setValue(key, value) {
         const next = Object.assign({}, dialog.pending);
         next[key] = value;
+        // A newly picked capture device starts at its own CoreMediaIO default; the toggle can
+        // still override it before OK.
+        if (key === "device" && next.useCoreMediaIO !== undefined)
+            next.useCoreMediaIO = Document.coreMediaIODefault(String(value));
         dialog.pending = next;
     }
 

@@ -614,6 +614,11 @@ class Renderer {
             const auto* frames = std::get_if<std::int64_t>(&it->second);
             options.timeout_frames = frames && *frames >= 2 && *frames <= 120 ? static_cast<int>(*frames) : 0;
         }
+        // Unset keeps Auto: CoreMediaIO for external devices, AVFoundation for Apple cameras.
+        if (const auto it = source.settings.find("useCoreMediaIO"); it != source.settings.end())
+            if (const auto* flag = std::get_if<bool>(&it->second))
+                options.backend = *flag ? munkicast::capture::VideoOptions::Backend::Cmio
+                                        : munkicast::capture::VideoOptions::Backend::AVFoundation;
         return options;
     }
     static bool same_video_mode(const ldoc::Source& a, const ldoc::Source& b) {

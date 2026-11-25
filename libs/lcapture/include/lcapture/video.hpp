@@ -27,8 +27,16 @@ struct VideoOptions {
     int timeout_frames = 5;
     /// Deliver YUYV/I420/NV12 untouched for the GPU to convert, instead of BGRA from swscale.
     bool raw_yuv = false;
+    /// macOS only. Auto reads external devices straight from CoreMediaIO, bypassing the
+    /// AVCaptureSession graph and the system video effects (Vision, Reactions) it runs on every
+    /// frame; Apple's built-in cameras keep AVFoundation. Cmio/AVFoundation force one path.
+    enum class Backend : std::uint8_t { Auto, Cmio, AVFoundation } backend = Backend::Auto;
     friend bool operator==(const VideoOptions&, const VideoOptions&) = default;
 };
+#ifdef __APPLE__
+/// True when Auto would read this device through CoreMediaIO.
+[[nodiscard]] bool cmio_by_default(const std::string& path);
+#endif
 /// Raw camera layouts the GPU compositor converts itself. Bgra is already converted.
 enum class VideoLayout : std::uint8_t { Bgra, Yuyv, I420, Nv12 };
 struct VideoFrame {

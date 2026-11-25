@@ -2116,6 +2116,15 @@ constexpr FieldSpec kCamera[] = {
      "note"},
     {"autoReset", "Autoreset on timeout", "bool", "", false},
     {"timeoutFrames", "Frames until timeout", "int", "", false, 5, "", "frames"},
+#ifdef __APPLE__
+    {"useCoreMediaIO", "Capture with CoreMediaIO", "bool", "", true},
+    {"",
+     "CoreMediaIO reads the device directly and skips the macOS video effects (face and gesture "
+     "detection) that AVFoundation applies to every frame, using less CPU. On by default for "
+     "capture cards and other external devices; off for Apple's built-in cameras, whose Center "
+     "Stage and Portrait features need AVFoundation.",
+     "note"},
+#endif
 };
 
 constexpr FieldSpec kBrowser[] = {
@@ -2364,6 +2373,10 @@ ldoc::ParamMap default_settings(std::string_view type) {
 #ifdef __APPLE__
         out["resolution"] = std::string{"Leave unchanged"};
         out["frameRate"] = std::string{"Leave unchanged"};
+        // CoreMediaIO by default for external devices; Apple cameras keep AVFoundation.
+        if (const auto device = out.find("device"); device != out.end())
+            if (const auto* path = std::get_if<std::string>(&device->second))
+                out["useCoreMediaIO"] = munkicast::capture::cmio_by_default(*path);
 #endif
     }
     return out;
@@ -2371,6 +2384,15 @@ ldoc::ParamMap default_settings(std::string_view type) {
 
 } // namespace
 
+
+bool Document::coreMediaIODefault(const QString& device) const {
+#ifdef __APPLE__
+    return munkicast::capture::cmio_by_default(to_std(device));
+#else
+    (void)device;
+    return false;
+#endif
+}
 
 QVariantList Document::addableKinds() const {
     QVariantList out = sourceTypes();
