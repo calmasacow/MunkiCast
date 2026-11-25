@@ -57,6 +57,7 @@ struct Channel::Impl {
     };
 
     Resource pipe;
+    Resource timer;
     DWORD peer = 0;
     bool dead = false;
     std::mutex mutex;
@@ -71,6 +72,12 @@ struct Channel::Impl {
         if (!::GetNamedPipeServerProcessId(pipe.get(), &peer))
             dead = true;
         read.bytes.resize(max_packet);
+        timer =
+            Resource{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            TIMER_MODIFY_STATE | SYNCHRONIZE)};
+        if (!timer.valid())
+            timer = Resource{
+                CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_MODIFY_STATE | SYNCHRONIZE)};
     }
 
     ~Impl() {
@@ -310,12 +317,27 @@ std::expected<Message, Empty> Channel::receive() {
 }
 
 std::expected<bool, std::string> Channel::wait(int timeout_ms) const {
+    return wait_until(timeout_ms < 0 ? std::chrono::steady_clock::time_point::max()
+                                     : std::chrono::steady_clock::now() +
+                                           std::chrono::milliseconds(timeout_ms));
+}
+
+std::expected<bool, std::string>
+Channel::wait_until(std::chrono::steady_clock::time_point deadline) const {
     if (!impl_)
         return true;
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeout_ms < 0 ? INT_MAX : timeout_ms);
+    const bool finite = deadline != std::chrono::steady_clock::time_point::max();
+    bool timer = finite && deadline > std::chrono::steady_clock::now() && impl_->timer.valid();
+    if (timer) {
+        const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              deadline - std::chrono::steady_clock::now())
+                              .count();
+        LARGE_INTEGER due{};
+        due.QuadPart = -std::max<std::int64_t>(1, left / 100);
+        timer = SetWaitableTimerEx(impl_->timer.get(), &due, 0, nullptr, nullptr, nullptr, 0);
+    }
     for (;;) {
-        HANDLE events[2]{};
+        HANDLE events[3]{};
         DWORD count = 0;
         {
             std::lock_guard lock(impl_->mutex);
@@ -335,16 +357,24 @@ std::expected<bool, std::string> Channel::wait(int timeout_ms) const {
             if (impl_->write.active)
                 events[count++] = impl_->write.event.get();
         }
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              deadline - std::chrono::steady_clock::now())
-                              .count();
-        const DWORD waited = ::WaitForMultipleObjects(
-            count, events, FALSE, static_cast<DWORD>(std::clamp<std::int64_t>(left, 0, 20)));
+        const auto timer_index = count;
+        if (timer)
+            events[count++] = impl_->timer.get();
+        DWORD timeout = INFINITE;
+        if (finite && !timer) {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                                  deadline - std::chrono::steady_clock::now())
+                                  .count();
+            timeout = static_cast<DWORD>(std::clamp<std::int64_t>(left, 0, INT_MAX));
+        } else if (finite && deadline <= std::chrono::steady_clock::now())
+            timeout = 0;
+        const auto waited = WaitForMultipleObjects(count, events, FALSE, timeout);
+        // Pending reads win over an elapsed deadline, including wait(0).
         if (waited == WAIT_OBJECT_0)
             return true;
         if (waited == WAIT_FAILED)
             return std::unexpected("pipe wait failed");
-        if (left <= 0)
+        if ((timer && waited == WAIT_OBJECT_0 + timer_index) || waited == WAIT_TIMEOUT)
             return false;
     }
 }

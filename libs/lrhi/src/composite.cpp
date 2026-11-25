@@ -6,6 +6,9 @@
 #include "shaders/preview_spv.h"
 #include "shaders/yuv_spv.h"
 #include "vk_ctx_internal.hpp"
+#ifdef _WIN32
+#include "lcapture/d3d11.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -252,6 +255,27 @@ struct GpuCompositor::Impl {
     std::map<VkImage, std::unique_ptr<Image>> foreign;
     std::vector<Image*> acquired;
     std::unique_ptr<Buffer> readback, full_readback;
+#ifdef _WIN32
+    struct NativeImage {
+        std::shared_ptr<capture::D3d11Texture> allocation;
+        std::unique_ptr<Image> image;
+    };
+
+    struct NativeAcquire {
+        Image* image;
+        std::uint64_t acquire, release;
+    };
+
+    struct NativeSlot {
+        std::shared_ptr<capture::D3d11Texture> allocation;
+        std::weak_ptr<const capture::D3d11Frame> frame;
+    };
+
+    std::map<const capture::D3d11Texture*, NativeImage> native_images;
+    std::vector<NativeAcquire> native_acquires;
+    std::vector<NativeSlot> native_slots;
+    bool native_output_failed = false;
+#endif
     std::size_t image_at = 0, upload_at = 0;
     // Images the compositor may hold. Half of the device-local heap's budget at startup, which
     // leaves room for the encoder, Qt and other programs; 512 MiB where the driver cannot say.
@@ -362,6 +386,12 @@ struct GpuCompositor::Impl {
     ~Impl() {
         if (!c)
             return;
+        // A failed submission/fence must finish before any imported allocation is destroyed.
+        vkDeviceWaitIdle(c->device);
+#ifdef _WIN32
+        native_images.clear();
+        native_slots.clear();
+#endif
         foreign.clear();
         source_images.clear();
         auxiliaries.clear();
@@ -681,10 +711,136 @@ struct GpuCompositor::Impl {
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
 
+#ifdef _WIN32
+    Image& native_image(const std::shared_ptr<capture::D3d11Texture>& allocation) {
+        if (!c->d3d11 || !c->get_win32_memory_properties || !allocation || !allocation->texture ||
+            !allocation->handle ||
+            std::memcmp(&allocation->adapter, &c->adapter_luid, sizeof(LUID)) != 0)
+            throw std::runtime_error("D3D11 texture is not on the compositor's sharing device");
+        if (const auto found = native_images.find(allocation.get()); found != native_images.end())
+            return *found->second.image;
+        // ponytail: 64 live imported allocations; pools release idle imports when a source
+        // closes. Increase only with a measured multi-source workload and GPU memory budget.
+        if (native_images.size() >= 64)
+            throw std::runtime_error("Too many live shared GPU textures");
+        const auto& desc = allocation->description;
+        if (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+            throw std::runtime_error("Unsupported shared GPU texture format");
+        const bool output = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        auto image = std::make_unique<Image>(*c);
+        image->width = static_cast<int>(desc.Width);
+        image->height = static_cast<int>(desc.Height);
+        image->format = output ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+        VkExternalMemoryImageCreateInfo external{};
+        external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        VkImageCreateInfo create{};
+        create.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        create.pNext = &external;
+        create.imageType = VK_IMAGE_TYPE_2D;
+        create.format = image->format;
+        create.extent = {desc.Width, desc.Height, 1};
+        create.mipLevels = create.arrayLayers = 1;
+        create.samples = VK_SAMPLE_COUNT_1_BIT;
+        create.tiling = VK_IMAGE_TILING_OPTIMAL;
+        create.usage = output ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                              : VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        checked(vkCreateImage(c->device, &create, nullptr, &image->image),
+                "create D3D11 import image");
+        VkMemoryRequirements required{};
+        vkGetImageMemoryRequirements(c->device, image->image, &required);
+        VkMemoryWin32HandlePropertiesKHR properties{};
+        properties.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
+        checked(c->get_win32_memory_properties(c->device,
+                                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
+                                               allocation->handle, &properties),
+                "query D3D11 texture memory");
+        VkMemoryDedicatedAllocateInfo dedicated{};
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated.image = image->image;
+        VkImportMemoryWin32HandleInfoKHR imported{};
+        imported.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+        imported.pNext = &dedicated;
+        imported.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        imported.handle = allocation->handle;
+        VkMemoryAllocateInfo memory{};
+        memory.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        memory.pNext = &imported;
+        memory.allocationSize = required.size;
+        memory.memoryTypeIndex =
+            memory_type(*c, required.memoryTypeBits & properties.memoryTypeBits,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        checked(vkAllocateMemory(c->device, &memory, nullptr, &image->memory),
+                "import D3D11 memory");
+        checked(vkBindImageMemory(c->device, image->image, image->memory, 0), "bind D3D11 memory");
+        view(*image);
+        auto& result = native_images[allocation.get()];
+        result.allocation = allocation;
+        result.image = std::move(image);
+        return *result.image;
+    }
+
+    std::shared_ptr<const capture::D3d11Frame> native_encoder_frame(int width, int height) {
+        if (native_output_failed || !c->d3d11_encode || width % 2 || height % 2)
+            return {};
+        try {
+            std::erase_if(native_slots, [&](const auto& slot) {
+                return slot.frame.expired() &&
+                       (slot.allocation->description.Width != static_cast<unsigned>(width) ||
+                        slot.allocation->description.Height != static_cast<unsigned>(height));
+            });
+            NativeSlot* chosen = nullptr;
+            for (auto& slot : native_slots) {
+                if (!slot.frame.expired())
+                    continue;
+                // Reclaim either an encoded frame (key 0) or a discarded frame (key 1).
+                auto result = slot.allocation->mutex->AcquireSync(0, 0);
+                if (result == WAIT_TIMEOUT)
+                    result = slot.allocation->mutex->AcquireSync(1, 0);
+                if (result != S_OK)
+                    continue;
+                if (FAILED(slot.allocation->mutex->ReleaseSync(0)))
+                    continue;
+                chosen = &slot;
+                break;
+            }
+            if (!chosen) {
+                if (native_slots.size() >= 8)
+                    return {};
+                auto allocation = capture::D3d11Texture::create(
+                    c->d3d11.Get(), static_cast<unsigned>(width), static_cast<unsigned>(height),
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+                if (!allocation)
+                    throw std::runtime_error(allocation.error());
+                native_slots.push_back({*allocation, {}});
+                chosen = &native_slots.back();
+            }
+            (void)native_image(chosen->allocation); // Qualify the import before publishing a lease.
+            auto frame = std::make_shared<capture::D3d11Frame>();
+            frame->allocation = chosen->allocation;
+            chosen->frame = frame;
+            return frame;
+        } catch (const std::exception& error) {
+            native_output_failed = true;
+            std::fprintf(stderr, "Shared GPU output unavailable; retaining host NV12: %s\n",
+                         error.what());
+            return {};
+        }
+    }
+#endif
+
     Image& source(const lcomp::DrawOp& op) {
         if (op.device_image) {
 #ifdef _WIN32
-            throw std::runtime_error("Native GPU capture import is not implemented");
+            const auto& frame = *static_cast<const capture::D3d11Frame*>(op.device_image);
+            auto& image = native_image(frame.allocation);
+            if (std::ranges::none_of(native_acquires,
+                                     [&](const auto& item) { return item.image == &image; })) {
+                native_acquires.push_back({&image, frame.consumed.exchange(true) ? 0u : 1u, 0});
+                barrier(image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, true);
+            }
+            return image;
 #else
             const auto& dmabuf = *static_cast<const capture::DmabufImage*>(op.device_image);
             const auto handle = static_cast<VkImage>(dmabuf.image);
@@ -1127,7 +1283,10 @@ struct GpuCompositor::Impl {
 
     lcomp::Picture render(const lcomp::DrawPlan& plan, std::uint32_t max_edge,
                           lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
-                          bool nv12_output, bool host_nv12_output) {
+                          bool nv12_output, bool host_nv12_output, bool d3d11_output) {
+#ifndef _WIN32
+        (void)d3d11_output;
+#endif
         const auto begin = std::chrono::steady_clock::now();
         lcomp::Picture out;
         out.width = plan.width;
@@ -1179,6 +1338,11 @@ struct GpuCompositor::Impl {
                            static_cast<std::uint64_t>(entry.image->height) * 4;
         allocated = media_bytes + auxiliary_bytes + source_bytes;
         acquired.clear();
+#ifdef _WIN32
+        native_acquires.clear();
+        std::erase_if(native_images,
+                      [](const auto& item) { return item.second.allocation.use_count() == 1; });
+#endif
         recycled = std::move(retired);
         retired.clear();
         runtime_gaps.clear();
@@ -1233,17 +1397,34 @@ struct GpuCompositor::Impl {
             vkCmdCopyImageToBuffer(cmd, reduced.image, VK_IMAGE_LAYOUT_GENERAL, destination->buffer,
                                    1, &copy);
         };
+        bool native_full = false;
         if (full_output) {
             auto pixels = std::move(full_output->pixels);
             *full_output = out;
             full_output->pixels = std::move(pixels);
+#ifdef _WIN32
+            if (d3d11_output)
+                full_output->windows_frame = native_encoder_frame(plan.width, plan.height);
+            native_full = bool(full_output->windows_frame);
+#endif
             // Even sizes only: NV12 has one chroma sample per 2x2 block.
-            auto* slot = nv12_output && plan.width % 2 == 0 && plan.height % 2 == 0
+            auto* slot = !native_full && nv12_output && plan.width % 2 == 0 && plan.height % 2 == 0
                              ? nv12_slot(plan.width, plan.height)
                              : nullptr;
-            const bool host_nv12 =
-                host_nv12_output && !slot && plan.width % 2 == 0 && plan.height % 2 == 0;
-            export_picture(*full_output, 0, full_readback, !slot && !host_nv12);
+            const bool host_nv12 = !native_full && host_nv12_output && !slot &&
+                                   plan.width % 2 == 0 && plan.height % 2 == 0;
+#ifdef _WIN32
+            if (native_full) {
+                auto& target = native_image(full_output->windows_frame->allocation);
+                native_acquires.push_back({&target, 0, 1});
+                barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, true);
+                dispatch(target, canvas, preview, {}, plan.width, plan.height);
+                full_rgba = &target;
+                full_output->stride = 0;
+                full_output->pixels.clear();
+            } else
+#endif
+                export_picture(*full_output, 0, full_readback, !slot && !host_nv12);
             if (slot) {
                 convert_nv12(*full_rgba, slot->buffer, slot->width, slot->height,
                              static_cast<int>(slot->frame->pitch));
@@ -1330,6 +1511,14 @@ struct GpuCompositor::Impl {
             stamp(VK_PIPELINE_STAGE_TRANSFER_BIT, 2);
         for (auto* image : acquired)
             barrier(*image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, false, true);
+#ifdef _WIN32
+        for (const auto& item : native_acquires)
+            barrier(*item.image,
+                    !displays.empty() && item.image == full_rgba
+                        ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                        : VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_GENERAL, false, true);
+#endif
         VkMemoryBarrier host{};
         host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1341,6 +1530,27 @@ struct GpuCompositor::Impl {
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cmd;
+#ifdef _WIN32
+        std::vector<VkDeviceMemory> native_memories;
+        std::vector<std::uint64_t> acquire_keys, release_keys;
+        std::vector<std::uint32_t> acquire_timeouts;
+        for (const auto& item : native_acquires) {
+            native_memories.push_back(item.image->memory);
+            acquire_keys.push_back(item.acquire);
+            release_keys.push_back(item.release);
+            acquire_timeouts.push_back(1000);
+        }
+        VkWin32KeyedMutexAcquireReleaseInfoKHR mutexes{};
+        mutexes.sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR;
+        mutexes.acquireCount = mutexes.releaseCount =
+            static_cast<std::uint32_t>(native_memories.size());
+        mutexes.pAcquireSyncs = mutexes.pReleaseSyncs = native_memories.data();
+        mutexes.pAcquireKeys = acquire_keys.data();
+        mutexes.pReleaseKeys = release_keys.data();
+        mutexes.pAcquireTimeouts = acquire_timeouts.data();
+        if (!native_memories.empty())
+            submit.pNext = &mutexes;
+#endif
         checked(vkQueueSubmit(c->queue, 1, &submit, fence), "submit composite");
         const auto submitted = std::chrono::steady_clock::now();
         checked(vkWaitForFences(c->device, 1, &fence, VK_TRUE, 2'000'000'000ULL),
@@ -1377,7 +1587,7 @@ struct GpuCompositor::Impl {
             std::memcpy(picture.pixels.data(), source.mapped, size);
         };
         copy_picture(out, *readback);
-        if (full_output && !full_output->nv12)
+        if (full_output && !full_output->nv12 && !native_full)
             copy_picture(*full_output, *full_readback);
         std::uint64_t spare_bytes = 0;
         for (std::size_t i = image_at; i < images.size(); ++i)
@@ -1424,13 +1634,13 @@ std::unique_ptr<GpuCompositor> GpuCompositor::create(VkCtx& device, std::string&
     return result;
 }
 
-std::optional<lcomp::Picture> GpuCompositor::render(const lcomp::DrawPlan& plan,
-                                                    std::uint32_t max_edge, std::string& error,
-                                                    lcomp::Picture* full_output,
-                                                    std::span<const PresentationTarget> displays,
-                                                    bool nv12_output, bool host_nv12_output) {
+std::optional<lcomp::Picture>
+GpuCompositor::render(const lcomp::DrawPlan& plan, std::uint32_t max_edge, std::string& error,
+                      lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
+                      bool nv12_output, bool host_nv12_output, bool d3d11_output) {
     try {
-        return impl_->render(plan, max_edge, full_output, displays, nv12_output, host_nv12_output);
+        return impl_->render(plan, max_edge, full_output, displays, nv12_output, host_nv12_output,
+                             d3d11_output);
     } catch (const std::exception& e) {
         error = e.what();
         return std::nullopt;

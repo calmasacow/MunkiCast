@@ -61,6 +61,7 @@ class Content : public QObject {
     ldoc::Source source_;
     QSize size_;
     QImage image_;
+    std::optional<lcomp::Picture> packed_;
     std::unique_ptr<QMediaPlayer> player_;
     std::unique_ptr<AlphaVideo> alpha_;
 #ifdef _WIN32
@@ -150,6 +151,7 @@ class Content : public QObject {
     }
 
     void publish(const QImage& image) {
+        packed_.reset();
         valid_ = !image.isNull();
         if (valid_ && !active_ && flag("restartOnActivate", true)) {
 #ifdef __APPLE__
@@ -433,6 +435,20 @@ class Content : public QObject {
                     this,
                     [this, generation, frame] {
                         if (generation == generation_) {
+                            auto raw = flag("worker.rawYuv", false)
+                                           ? CaptureConversion::packed(frame)
+                                           : std::nullopt;
+                            if (raw) {
+                                packed_ = std::move(raw);
+                                valid_ = true;
+                                if (++received_ == 1)
+                                    received_clock_.start();
+                                camera_arrival_.restart();
+                                error_.clear();
+                                dirty = true;
+                                camera_frame_pending_ = false;
+                                return;
+                            }
                             auto image = capture_conversion_.image(frame);
                             if (image.isNull()) {
                                 error_ = "Capture device delivered an invalid or unsupported frame";
@@ -905,6 +921,8 @@ class Content : public QObject {
     }
 
     lcomp::Picture picture() const {
+        if (packed_)
+            return *packed_;
         lcomp::Picture out;
         out.width = image_.width();
         out.height = image_.height();

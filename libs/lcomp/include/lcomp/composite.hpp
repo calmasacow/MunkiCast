@@ -13,6 +13,11 @@
 #ifdef __APPLE__
 struct __CVBuffer;
 #endif
+#ifdef _WIN32
+namespace munkicast::capture {
+struct D3d11Frame;
+}
+#endif
 
 namespace lcomp {
 
@@ -130,6 +135,12 @@ struct Picture {
     /// Host NV12 encoder output: luma at 0, interleaved chroma at `stride * height`,
     /// both with `stride` bytes per row. Preview pictures remain RGBA.
     bool host_nv12 = false;
+    /// Worker-only packed YUV (1 YUYV, 2 I420, 3 NV12); matrix bits: 1 BT.709, 2 full range.
+    std::uint8_t yuv = 0, yuv_matrix = 0;
+#ifdef _WIN32
+    /// RGBA shared with a native D3D11 video processor/encoder, without host readback.
+    std::shared_ptr<const munkicast::capture::D3d11Frame> windows_frame{};
+#endif
 #ifdef __APPLE__
     /// Metal-written, IOSurface-backed NV12. The lease prevents reuse during hardware encode.
     /// Its dimensions may differ from the canvas when the encoder requests output resizing.

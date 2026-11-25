@@ -475,3 +475,88 @@ and `main-sync-portable-projector.log` (native GPU pixels, resize and Escape). T
 working desktop/playback endpoints, so those hardware paths were requalified here. The prior
 missing-playback error path remains covered by the preceding run. Companion's Node checks were
 not run locally because Node and its module dependencies are not installed.
+
+## Windows GPU capture and encoding optimization
+
+The Windows renderer now shares its Vulkan adapter with a D3D11 video device, selected by
+adapter LUID and runtime external-memory/keyed-mutex capability checks. Windows Graphics Capture
+supplies leased BGRA textures for screen, window and game sources, including cursor capture,
+window identity checks and resize handling. Desktop Duplication and the Qt capture worker remain
+fallbacks. Capture consent and SDR display checks still apply.
+
+The compositor exports shared RGBA textures to D3D11's video processor, which converts them to
+BT.709 limited-range NV12 for an asynchronous hardware H.264 MFT. Full-resolution encoder pixels
+stay on the GPU. Compressed packets still use the shared FFmpeg muxers, AAC audio, independent
+output writers and replay buffer. Tracked MF samples retain NV12 leases until the encoder releases
+them; per-frame keyed mutexes protect capture, conversion and encoding. Surface pools and packet
+queues are bounded. Unsupported codecs, options, adapters and devices retain the host input path.
+Bicubic/Lanczos output resizing retains the existing CPU scaler; qualified bilinear resizing uses
+the video processor.
+
+Direct Vulkan writes to imported shared NV12 failed pixel checks on this NVIDIA driver, so that
+path is not used. Shared RGBA plus the native video processor passed pixel and codec checks.
+Periodic explicit keyframe requests enforce the configured interval because the driver accepted
+GOP settings without reliably emitting periodic IDRs. This also preserves interrupted MP4 recovery
+and replay start points. CBR and VBR use explicit native rate-control settings.
+
+Camera workers retain mapped YUYV/I420/NV12 frames without CPU color conversion. Contiguous mapped
+planes are leased directly through transport; padded planes are packed row by row. The existing
+GPU YUV shader handles BT.601/709 and full/limited range. Unsupported layouts, rotation, mirroring
+and transfer functions retain the CPU conversion path. Preview protocol **15** carries validated
+YUV layout/range metadata on worker links; UI previews remain RGBA. All four applications must be
+updated together. GPU failure recreates workers for RGBA before CPU composition.
+
+One persistent COM-initialized encoder thread replaces per-frame `std::async` thread creation.
+Frame deadlines use a reusable high-resolution waitable timer alongside overlapped pipe I/O,
+with standard timer/timeout fallback. Quiet pipes no longer wake every 20 ms or spin through the
+last fractional millisecond. Deadline tests also check that pending messages win over timeout.
+
+On this machine (Quadro P1000, live Elgato 4K60 Pro MK.2 at 1920x1080/60), short instrumented runs
+measured the following after discarding the first 30 Vulkan samples:
+
+| Stage | Before median / p95 | After median / p95 |
+| --- | --- | --- |
+| Vulkan submission GPU time | 3.862 / 5.837 ms | 2.446 / 3.025 ms |
+| CPU submission preparation | 1.111 / 1.365 ms | 0.803 / 1.275 ms |
+| CPU fence wait | 3.990 / 5.946 ms | 2.641 / 3.379 ms |
+| GPU upload | 0.694 / 0.763 ms | 0.553 / 0.717 ms |
+| GPU output conversion/preview readback | 2.123 / 3.144 ms | 0.932 / 1.157 ms |
+
+Camera CPU preparation fell from 2.283 ms/frame RGBA conversion to 0.013 ms/frame mapped YUV
+preparation. Camera upload/transport shrank from 8.3 MB to 4.1 MB per frame (YUYV). The Vulkan
+submission median improved 36.7%, p95 48.2%. These stage measurements exclude D3D11 video processing
+and hardware encoding; they are not end-to-end latency measurements. Diagnostic camera loops poll
+Qt events and sleep, so their roughly 54 fps is not the real renderer's output-rate qualification.
+The three-second product run encoded 181 frames with zero reported misses and decoded video/audio.
+
+Evidence under `build/windows-x64`: `opt-baseline-conversion.log`, `opt-baseline-render.log`,
+`opt-final-packed.log`, `opt-final-short-product.log`, `opt-final-short-render.log`,
+`opt-qualified-native-product.log`, `opt-qualified-native-render.log`, `opt-final-gpu.log`,
+`opt-timer-test.log` and `opt-ctest.log`. The native encoder product checks cover host uploads,
+CBR/VBR, periodic keyframes, local RTMP sequence headers, decoded red pixels, shared outputs,
+AAC, replay and forced process termination. GPU checks include padded dimensions, all three
+camera layouts/ranges/matrices, retained frame leases, native window pixels and resize.
+
+HDR hardware acceptance remains deferred. Linux/macOS runtime and sanitizer checks require their
+own runners. Performance numbers describe these workloads on this hardware, not every source,
+driver, filter graph or encoder setting.
+
+The 120-second live HDMI soak (`opt-final-soak.log`, `opt-final-soak-render.log`) encoded **7,201
+frames**, delivered 3,636 preview updates and reported **zero missed output slots or encode lag**.
+All video frames decoded at 1920x1080 (22,563,901,440 NV12 bytes); audio decoded to end of stream
+(46,088,192 float PCM bytes, peak 0.238263). The render log confirms native NVIDIA D3D11 encoding.
+
+Final MSVC build and 26/26 Windows CTest results are in `opt-delivery-build.log` and
+`opt-final-ctest.log`. `opt-validation-gpu.log` records five GPU cases with Vulkan validation
+explicitly enabled and no validation messages. SDK-free portable acceptance is recorded in
+`opt-portable-native-product.log` (10 cases, requiring native GPU input),
+`opt-portable-sources.log` (10 cases), `opt-portable-gpu.log` (five cases, including real native
+window capture/resize), `opt-portable-projector.log` (GPU pixels, resize and Escape), and
+`opt-portable-ui.log` (all 15 source types, actual Elgato select/apply/live pixels, save/reopen and
+AAC recording). `opt-portable-ui.png` and its source/capture companion images remain local
+visual evidence. Portable PATH contained only Windows system directories.
+
+The unsigned portable stage is `build/windows-x64/package-optimized`; all four product executables
+are refreshed together in `package`, `package-final` and `package-sources`, with SHA-256 verification.
+The stable launch remains `build/windows-x64/package-final/munkicast-ui.exe`. Main remains included
+through `d7f8786`, confirmed against a fresh fetch before delivery.

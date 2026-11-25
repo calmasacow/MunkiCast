@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "audio_sources.hpp"
 #include "lcapture/desktop_win32.hpp"
+#include "lcapture/graphics_win32.hpp"
 #include "lcomp/countdown.hpp"
 #include "lcomp/preview.hpp"
 #include "projectors_win32.hpp"
@@ -11,6 +12,9 @@
 
 #include <QCoreApplication>
 #include <charconv>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -49,7 +53,8 @@ int main(int argc, char** argv) {
 
         struct Capture {
             std::string output, error;
-            bool cursor = false;
+            bool cursor = false, native_failed = false;
+            std::unique_ptr<munkicast::capture::GraphicsCapture> native;
             std::unique_ptr<munkicast::capture::DesktopCapture> device;
             std::chrono::steady_clock::time_point retry;
         };
@@ -59,6 +64,7 @@ int main(int argc, char** argv) {
 
         struct Worker {
             ldoc::Source source;
+            bool raw = false;
             std::mutex mu;
             std::shared_ptr<const lcomp::PreviewFrame> frame;
             std::unique_ptr<SourceWorker> process;
@@ -67,17 +73,22 @@ int main(int argc, char** argv) {
         std::map<ldoc::Id, std::unique_ptr<Worker>> workers;
         std::set<std::string> touched;
         std::set<ldoc::Id> touched_workers;
+        bool raw_capture = false;
+        ID3D11Device* capture_device = nullptr;
         const auto worker_session = [&](const ldoc::Source& source) -> Worker& {
             auto& worker = workers[source.id];
-            if (worker &&
-                (worker->source.settings != source.settings || worker->source.type != source.type))
+            if (worker && (worker->source.settings != source.settings ||
+                           worker->source.type != source.type || worker->raw != raw_capture))
                 worker.reset();
             if (!worker) {
                 worker = std::make_unique<Worker>();
                 worker->source = source;
+                worker->raw = raw_capture;
+                auto worker_source = source;
+                worker_source.settings["worker.rawYuv"] = raw_capture;
                 auto* state = worker.get();
                 worker->process = std::make_unique<SourceWorker>(
-                    source,
+                    worker_source,
                     [state](auto frame) {
                         std::lock_guard lock(state->mu);
                         state->frame = std::move(frame);
@@ -90,6 +101,61 @@ int main(int argc, char** argv) {
         SceneTransitions transitions;
         const lcomp::FrameSource frames =
             [&](const ldoc::Source& source) -> lcomp::CapturedPicture {
+            if (capture_device &&
+                (source.type == "source.screen" || source.type == "source.window" ||
+                 source.type == "source.game")) {
+                const auto key = source.id.to_string();
+                touched.insert(key);
+                auto& capture = captures[key];
+                const bool window = source.type != "source.screen";
+                const auto identity =
+                    lcomp::timer_text(source.settings, window ? "window" : "output");
+                const auto output = source.type + ":" + identity;
+                const bool cursor = lcomp::timer_flag(source.settings, "showCursor");
+                if (!lcomp::timer_flag(source.settings, "captureConsent")) {
+                    capture.native.reset();
+                    capture.device.reset();
+                    capture.error = "Capture requires consent in source settings";
+                    return {};
+                }
+                if (capture.output != output || capture.cursor != cursor) {
+                    capture.native.reset();
+                    capture.device.reset();
+                    capture.output = output;
+                    capture.cursor = cursor;
+                    capture.native_failed = false;
+                }
+                if (!capture.native && !capture.native_failed) {
+                    auto opened = munkicast::capture::GraphicsCapture::open(
+                        capture_device, identity, window, cursor);
+                    if (opened)
+                        capture.native = std::move(*opened);
+                    else {
+                        capture.native_failed = true;
+                        std::fprintf(stderr,
+                                     "Native GPU capture unavailable: %s; using capture fallback\n",
+                                     opened.error().c_str());
+                    }
+                }
+                if (capture.native) {
+                    auto frame = capture.native->frame(capture.error);
+                    if (frame) {
+                        lcomp::CapturedPicture picture;
+                        picture.width = static_cast<int>(frame->allocation->description.Width);
+                        picture.height = static_cast<int>(frame->allocation->description.Height);
+                        picture.device_image = frame.get();
+                        picture.owner = std::move(frame);
+                        picture.bgra = true;
+                        return picture;
+                    }
+                    if (capture.error.empty())
+                        return {};
+                    std::fprintf(stderr, "Native GPU capture stopped: %s; using capture fallback\n",
+                                 capture.error.c_str());
+                    capture.native.reset();
+                    capture.native_failed = true;
+                }
+            }
             if (source.type != "source.screen") {
                 if (source.type == "source.audio-input" || source.type == "source.audio-output")
                     return {};
@@ -107,6 +173,8 @@ int main(int argc, char** argv) {
                 picture.size = worker->frame->bytes().size();
                 picture.owner = worker->frame;
                 picture.bgra = false;
+                picture.yuv = worker->frame->yuv;
+                picture.yuv_matrix = worker->frame->yuv_matrix;
                 return picture;
             }
             const auto key = source.id.to_string();
@@ -119,9 +187,10 @@ int main(int argc, char** argv) {
                 return {};
             }
             const bool cursor = lcomp::timer_flag(source.settings, "showCursor");
-            if (output != capture.output || cursor != capture.cursor) {
+            const auto capture_key = capture_device ? source.type + ":" + output : output;
+            if (capture_key != capture.output || cursor != capture.cursor) {
                 capture.device.reset();
-                capture.output = output;
+                capture.output = capture_key;
                 capture.cursor = cursor;
                 capture.retry = {};
             }
@@ -167,14 +236,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Windows compositor: %s\n",
                          gpu ? munkicast::rhi::vk_device_name(*device).c_str() : error.c_str());
         }
+        raw_capture = bool(gpu);
+        capture_device = gpu ? munkicast::rhi::vk_d3d11_device(*device) : nullptr;
         WindowsProjectors displays(device.get());
         bool recording_nv12 = false;
+        bool recording_d3d11 = false;
         // Alternate readback ownership with the encode task; no extra full-frame copy.
         std::array<std::shared_ptr<std::vector<std::uint8_t>>, 2> recording_pixels;
         const lcomp::CanvasRenderer render_canvas = [&](const auto& project, const auto& canvas,
                                                         std::uint32_t edge, lcomp::Picture* output,
                                                         bool display_output, auto) {
-            const auto plan = lcomp::plan_canvas(transitions.project(project), canvas, frames);
+            auto plan = lcomp::plan_canvas(transitions.project(project), canvas, frames);
             if (gpu) {
                 std::shared_ptr<std::vector<std::uint8_t>> pixels;
                 if (output) {
@@ -194,8 +266,8 @@ int main(int argc, char** argv) {
                 const auto targets = display_output
                                          ? displays.acquire(canvas)
                                          : std::vector<munkicast::rhi::PresentationTarget>{};
-                auto picture =
-                    gpu->render(plan, edge, error, output, targets, false, recording_nv12);
+                auto picture = gpu->render(plan, edge, error, output, targets, false,
+                                           recording_nv12, recording_d3d11);
                 if (picture) {
                     if (pixels) {
                         output->pixels.swap(*pixels);
@@ -210,6 +282,11 @@ int main(int argc, char** argv) {
                     throw std::runtime_error(error);
                 std::fprintf(stderr, "GPU composition failed; CPU fallback: %s\n", error.c_str());
                 gpu.reset();
+                raw_capture = false;
+                capture_device = nullptr;
+                captures.clear();
+                workers.clear();
+                plan = lcomp::plan_canvas(transitions.project(project), canvas, frames);
             }
             auto picture = lcomp::execute_cpu(plan);
             if (output)
@@ -217,6 +294,28 @@ int main(int argc, char** argv) {
             return lcomp::preview_size(std::move(picture), edge);
         };
         Recorder recorder(audio);
+        recorder.d3d11_device = [&] {
+            return gpu ? munkicast::rhi::vk_d3d11_device(*device, true) : nullptr;
+        };
+        std::mutex encode_mutex;
+        std::condition_variable_any encode_ready;
+        std::packaged_task<std::optional<lcomp::RecordState>()> encode_job;
+        std::jthread encode_thread([&](std::stop_token stop) {
+            const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            for (;;) {
+                std::packaged_task<std::optional<lcomp::RecordState>()> job;
+                {
+                    std::unique_lock lock(encode_mutex);
+                    encode_ready.wait(lock, stop, [&] { return encode_job.valid(); });
+                    if (!encode_job.valid())
+                        break;
+                    job = std::move(encode_job);
+                }
+                job();
+            }
+            if (SUCCEEDED(initialized))
+                CoUninitialize();
+        });
         // One in-flight encode overlaps the next Vulkan composition. Only the encode task
         // touches Recorder until joined; controls always drain it before changing outputs.
         std::future<std::optional<lcomp::RecordState>> encoding;
@@ -233,9 +332,12 @@ int main(int argc, char** argv) {
             }
             recording_canvas = recorder.running() ? recorder.canvas() : ldoc::Id::nil();
             recording_nv12 = recorder.takes_host_nv12();
+            recording_d3d11 = recorder.takes_device_frames();
             if (r.start && state.running)
                 std::fprintf(stderr, "Windows recording input: %s\n",
-                             gpu && recording_nv12 ? "GPU-converted NV12" : "RGBA");
+                             gpu && recording_d3d11  ? "native D3D11 GPU surface"
+                             : gpu && recording_nv12 ? "GPU-converted NV12"
+                                                     : "RGBA");
             return state;
         };
         recording.wants = [&](const auto& id) { return recording_canvas == id; };
@@ -246,11 +348,13 @@ int main(int argc, char** argv) {
                 recording_canvas = ldoc::Id::nil();
                 return state;
             }
-            // ponytail: one owned frame and one task at a time; use a persistent thread only
-            // if thread creation shows up in measured throughput.
-            encoding = std::async(std::launch::async, [&, id, picture = p, time] {
-                return recorder.frame(id, picture, time);
-            });
+            {
+                std::lock_guard lock(encode_mutex);
+                encode_job = std::packaged_task<std::optional<lcomp::RecordState>()>(
+                    [&, id, picture = p, time] { return recorder.frame(id, picture, time); });
+                encoding = encode_job.get_future();
+            }
+            encode_ready.notify_one();
             return state;
         };
         lcomp::ProjectorHooks projectors;

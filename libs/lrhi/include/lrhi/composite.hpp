@@ -28,7 +28,7 @@ class GpuCompositor {
     [[nodiscard]] std::optional<lcomp::Picture>
     render(const lcomp::DrawPlan& plan, std::uint32_t max_edge, std::string& error,
            lcomp::Picture* full_output = nullptr, std::span<const PresentationTarget> displays = {},
-           bool nv12_output = false, bool host_nv12_output = false);
+           bool nv12_output = false, bool host_nv12_output = false, bool d3d11_output = false);
 
   private:
     GpuCompositor();

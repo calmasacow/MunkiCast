@@ -31,7 +31,9 @@
 #include <mutex>
 #include <sys/stat.h>
 #include <thread>
+#include <utility>
 #ifdef _WIN32
+#include "mf_d3d11.hpp"
 #include <filesystem>
 #include <io.h>
 #include <share.h>
@@ -106,6 +108,9 @@ struct Encoder {
     std::chrono::steady_clock::time_point deadline;
 
     AVCodecContext* vctx = nullptr;
+#ifdef _WIN32
+    std::unique_ptr<MfD3d11Encoder> native;
+#endif
     AVStream* vst = nullptr;
     AVFrame* vframe = nullptr;
     SwsContext* sws = nullptr;
@@ -468,32 +473,24 @@ void buffer_packet(Encoder& enc, AVCodecContext* ctx) {
          ctx->time_base, time, video});
 }
 
-/// Drains packets from an encoder into the muxer.
-bool drain(Encoder& enc, AVCodecContext* ctx, AVStream*, std::uint64_t& bytes, std::string& error) {
-    for (;;) {
-        const int r = avcodec_receive_packet(ctx, enc.pkt);
-        if (r == AVERROR(EAGAIN) || r == AVERROR_EOF)
-            return true;
-        if (r < 0) {
-            error = std::format("avcodec_receive_packet: {}", av_err(r));
+bool publish_packet(Encoder& enc, AVCodecContext* ctx, std::uint64_t& bytes, std::string& error) {
+    // Media Foundation can supply H.264 headers during its first stream-format change.
+    // Publish them before the first packet reaches a writer or a replay snapshot.
+    if (ctx == enc.vctx && !enc.video_header_sent && ctx->extradata_size > 0) {
+        auto* header =
+            av_packet_new_side_data(enc.pkt, AV_PKT_DATA_NEW_EXTRADATA, ctx->extradata_size);
+        if (!header) {
+            error = "Cannot copy the encoder's sequence header";
             return false;
         }
-        // Media Foundation can supply H.264 headers during its first stream-format change.
-        // Publish them before the first packet reaches a writer or a replay snapshot.
-        if (ctx == enc.vctx && !enc.video_header_sent && ctx->extradata_size > 0) {
-            auto* header =
-                av_packet_new_side_data(enc.pkt, AV_PKT_DATA_NEW_EXTRADATA, ctx->extradata_size);
-            if (!header) {
-                error = "Cannot copy the encoder's sequence header";
-                return false;
-            }
-            std::memcpy(header, ctx->extradata, ctx->extradata_size);
-            enc.video_header_sent = true;
-        }
-        bytes += static_cast<std::uint64_t>(enc.pkt->size);
-        buffer_packet(enc, ctx);
-        const bool video = ctx == enc.vctx;
-        const auto write = [&](Encoder& output) {
+        std::memcpy(header, ctx->extradata, ctx->extradata_size);
+        enc.video_header_sent = true;
+    }
+    bytes += static_cast<std::uint64_t>(enc.pkt->size);
+    buffer_packet(enc, ctx);
+    const bool video = ctx == enc.vctx;
+    const auto write =
+        [&](Encoder& output) {
             if (!encoder_output_active(output, 0))
                 return;
             if (output.output_origin_ns == AV_NOPTS_VALUE) {
@@ -516,20 +513,80 @@ bool drain(Encoder& enc, AVCodecContext* ctx, AVStream*, std::uint64_t& bytes, s
             }
             enqueue_output(output, packet);
         };
-        write(enc);
-        for (auto& output : enc.outputs)
-            if (output)
-                write(*output);
+    write(enc);
+    for (auto& output : enc.outputs)
+        if (output)
+            write(*output);
+    av_packet_unref(enc.pkt);
+    if (!enc.replay_seconds && !encoder_output_active(enc, 0) &&
+        std::ranges::none_of(enc.outputs, [](const auto& output) {
+            return output && encoder_output_active(*output, 0);
+        })) {
+        error = encoder_output_error(enc, 0);
+        if (error.empty())
+            error = "No output destinations remain";
+        return false;
+    }
+    return true;
+}
+
+#ifdef _WIN32
+MfD3d11Encoder::Output native_output(Encoder& enc) {
+    return [&enc](std::span<const std::uint8_t> data, std::int64_t pts, std::int64_t duration,
+                  bool key, std::span<const std::uint8_t> header, std::string& error) {
+        auto* ctx = enc.vctx;
+        if (!header.empty() && !ctx->extradata_size) {
+            ctx->extradata = static_cast<std::uint8_t*>(
+                av_mallocz(header.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+            if (!ctx->extradata) {
+                error = "Cannot allocate H.264 header";
+                return false;
+            }
+            std::memcpy(ctx->extradata, header.data(), header.size());
+            ctx->extradata_size = static_cast<int>(header.size());
+        }
         av_packet_unref(enc.pkt);
-        if (!enc.replay_seconds && !encoder_output_active(enc, 0) &&
-            std::ranges::none_of(enc.outputs, [](const auto& output) {
-                return output && encoder_output_active(*output, 0);
-            })) {
-            error = encoder_output_error(enc, 0);
-            if (error.empty())
-                error = "No output destinations remain";
+        if (av_new_packet(enc.pkt, static_cast<int>(data.size())) < 0) {
+            error = "Cannot allocate H.264 packet";
             return false;
         }
+        std::memcpy(enc.pkt->data, data.data(), data.size());
+        enc.pkt->pts = enc.pkt->dts = av_rescale_q(pts, {1, 1000000000}, ctx->time_base);
+        enc.pkt->duration = av_rescale_q(duration, {1, 1000000000}, ctx->time_base);
+        if (key)
+            enc.pkt->flags |= AV_PKT_FLAG_KEY;
+        return publish_packet(enc, ctx, enc.stats.video_bytes, error);
+    };
+}
+
+bool native_host(Encoder& enc, const std::uint8_t* y, int ys, const std::uint8_t* uv, int uvs,
+                 std::int64_t pts_ns, std::string& error) {
+    if (enc.t0_ns == AV_NOPTS_VALUE)
+        enc.t0_ns = pts_ns;
+    const auto start = std::chrono::steady_clock::now();
+    const bool key = std::exchange(enc.force_keyframe, false);
+    if (!enc.native->host_frame(y, ys, uv, uvs, pts_ns - enc.t0_ns, key, native_output(enc), error))
+        return false;
+    enc.stats.video_encode_ms.push_back(
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+            .count());
+    ++enc.stats.video_frames;
+    return true;
+}
+#endif
+
+/// Drains packets from an encoder into the muxer.
+bool drain(Encoder& enc, AVCodecContext* ctx, AVStream*, std::uint64_t& bytes, std::string& error) {
+    for (;;) {
+        const int r = avcodec_receive_packet(ctx, enc.pkt);
+        if (r == AVERROR(EAGAIN) || r == AVERROR_EOF)
+            return true;
+        if (r < 0) {
+            error = std::format("avcodec_receive_packet: {}", av_err(r));
+            return false;
+        }
+        if (!publish_packet(enc, ctx, bytes, error))
+            return false;
     }
 }
 
@@ -800,7 +857,45 @@ EncoderPtr encoder_open(const RuntimeConfig& cfg, std::string& error) {
     for (const Rung& rung : ladder) {
         std::string why;
 #ifdef _WIN32
-        if (std::strcmp(rung.name, "h264_mf") == 0 && !cfg.video_options.contains("hw_encoding")) {
+        if (std::strcmp(rung.name, "h264_mf") == 0 && cfg.d3d11_device) {
+            enc->native = MfD3d11Encoder::open(enc->cfg, why);
+            if (enc->native) {
+                enc->vctx = avcodec_alloc_context3(nullptr);
+                if (!enc->vctx) {
+                    error = "Cannot allocate H.264 metadata";
+                    return nullptr;
+                }
+                auto* c = enc->vctx;
+                c->codec_type = AVMEDIA_TYPE_VIDEO;
+                c->codec_id = AV_CODEC_ID_H264;
+                c->width = cfg.width;
+                c->height = cfg.height;
+                c->pix_fmt = AV_PIX_FMT_NV12;
+                c->time_base = {cfg.fps_den, cfg.fps_num};
+                c->framerate = {cfg.fps_num, cfg.fps_den};
+                c->bit_rate = cfg.bitrate;
+                c->colorspace = AVCOL_SPC_BT709;
+                c->color_range = AVCOL_RANGE_MPEG;
+                c->color_primaries = AVCOL_PRI_BT709;
+                c->color_trc = AVCOL_TRC_BT709;
+                const auto header = enc->native->header();
+                if (!header.empty()) {
+                    c->extradata = static_cast<std::uint8_t*>(
+                        av_mallocz(header.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+                    if (!c->extradata) {
+                        error = "Cannot allocate H.264 header";
+                        return nullptr;
+                    }
+                    std::memcpy(c->extradata, header.data(), header.size());
+                    c->extradata_size = static_cast<int>(header.size());
+                }
+                enc->stats.hardware = true;
+                lc::info("Native D3D11 encoder: {}", enc->native->name());
+            } else
+                lc::info("Native D3D11 encoding unavailable: {}; using host input", why);
+        }
+        if (!enc->vctx && std::strcmp(rung.name, "h264_mf") == 0 &&
+            !cfg.video_options.contains("hw_encoding")) {
             auto hardware = cfg;
             hardware.video_options["hw_encoding"] = "1";
             enc->vctx = try_video(rung.name, hardware, enc->fmt, why);
@@ -1192,6 +1287,11 @@ bool encoder_video(Encoder& enc, const std::uint8_t* bgra, std::size_t stride, s
     enc.vframe->pts =
         av_rescale_q(pts_ns - enc.t0_ns, AVRational{1, 1'000'000'000}, enc.vctx->time_base);
 
+#ifdef _WIN32
+    if (enc.native)
+        return native_host(enc, enc.vframe->data[0], enc.vframe->linesize[0], enc.vframe->data[1],
+                           enc.vframe->linesize[1], pts_ns, error);
+#endif
     const auto t_begin = std::chrono::steady_clock::now();
     enc.vframe->pict_type = enc.force_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     enc.force_keyframe = false;
@@ -1277,7 +1377,13 @@ bool encoder_audio(Encoder& enc, const float* interleaved, std::uint32_t frames,
 }
 
 bool encoder_finish(Encoder& enc, std::string& error) {
-    if (enc.vctx != nullptr) {
+#ifdef _WIN32
+    if (enc.native) {
+        if (!enc.native->finish(native_output(enc), error))
+            return false;
+    } else
+#endif
+        if (enc.vctx != nullptr) {
         avcodec_send_frame(enc.vctx, nullptr);
         if (!drain(enc, enc.vctx, enc.vst, enc.stats.video_bytes, error))
             return false;
@@ -1313,6 +1419,10 @@ bool encoder_video_nv12(Encoder& enc, const std::uint8_t* y, int y_stride, const
     if (enc.t0_ns == AV_NOPTS_VALUE)
         enc.t0_ns = pts_ns;
 
+#ifdef _WIN32
+    if (enc.native)
+        return native_host(enc, y, y_stride, uv, uv_stride, pts_ns, error);
+#endif
     if (av_frame_make_writable(enc.vframe) < 0) {
         error = "av_frame_make_writable (video) failed";
         return false;
@@ -1356,6 +1466,11 @@ bool encoder_is_nv12(Encoder& enc) {
 
 bool encoder_takes_device_frames(const Encoder& enc) {
     if (!enc.vctx) return false;
+#ifdef _WIN32
+    if (enc.native)
+        return (enc.cfg.width == enc.cfg.source_width && enc.cfg.height == enc.cfg.source_height) ||
+               enc.cfg.rescale_filter == "bilinear";
+#endif
 #ifdef __APPLE__
     // ponytail: bicubic/Lanczos resizing stays on CPU until matching Metal kernels are validated.
     if (enc.vctx->pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX)
@@ -1364,6 +1479,29 @@ bool encoder_takes_device_frames(const Encoder& enc) {
 #endif
     return enc.vctx->pix_fmt == AV_PIX_FMT_CUDA;
 }
+
+#ifdef _WIN32
+bool encoder_video_d3d11(Encoder& enc, std::shared_ptr<const capture::D3d11Frame> frame,
+                         std::int64_t pts_ns, std::string& error) {
+    if (!enc.native || !encoder_takes_device_frames(enc)) {
+        error = "Encoder does not accept native D3D11 frames";
+        return false;
+    }
+    if (enc.t0_ns == AV_NOPTS_VALUE)
+        enc.t0_ns = pts_ns;
+    const auto start = std::chrono::steady_clock::now();
+    const bool key = std::exchange(enc.force_keyframe, false);
+    if (!enc.native->frame(std::move(frame), pts_ns - enc.t0_ns, key, native_output(enc), error))
+        return false;
+    enc.stats.convert_ms.push_back(0);
+    enc.stats.copy_ms.push_back(0);
+    enc.stats.video_encode_ms.push_back(
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+            .count());
+    ++enc.stats.video_frames;
+    return true;
+}
+#endif
 
 #ifdef __APPLE__
 bool encoder_video_apple(Encoder& enc, CVPixelBufferRef pixels, std::shared_ptr<const void> owner,
@@ -1536,6 +1674,9 @@ void encoder_close(Encoder* enc) {
     // A secondary writer owns only its muxer and packet references, but join it
     // before releasing this encoder's streams and the rest of its resources.
     enc->outputs.clear();
+#ifdef _WIN32
+    enc->native.reset();
+#endif
     if (enc->pkt != nullptr)
         av_packet_free(&enc->pkt);
     if (enc->sws != nullptr)

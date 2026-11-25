@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <lcomp/composite.hpp>
 #include <QImage>
+#include <cstring>
 #include <QVideoFrame>
 #include <algorithm>
 #include <thread>
@@ -25,6 +27,81 @@ class CaptureConversion {
     CaptureConversion& operator=(const CaptureConversion&) = delete;
 
     ~CaptureConversion() { sws_freeContext(context_); }
+
+    static std::optional<lcomp::Picture> packed(QVideoFrame frame) {
+        const auto format = frame.surfaceFormat();
+        const int w = frame.width(), h = frame.height();
+        if (w < 2 || h < 2 || w > 8192 || h > 8192 || w % 2 || h % 2 ||
+            std::int64_t(w) * h * 4 > 128 * 1024 * 1024 ||
+            frame.rotation() != QtVideo::Rotation::None || frame.mirrored() ||
+            format.scanLineDirection() != QVideoFrameFormat::TopToBottom ||
+            format.colorSpace() == QVideoFrameFormat::ColorSpace_BT2020 ||
+            format.colorTransfer() == QVideoFrameFormat::ColorTransfer_ST2084 ||
+            format.colorTransfer() == QVideoFrameFormat::ColorTransfer_STD_B67)
+            return std::nullopt;
+        const int layout = format.pixelFormat() == QVideoFrameFormat::Format_YUYV      ? 1
+                           : format.pixelFormat() == QVideoFrameFormat::Format_YUV420P ? 2
+                           : format.pixelFormat() == QVideoFrameFormat::Format_NV12    ? 3
+                                                                                       : 0;
+        if (!layout || !frame.map(QVideoFrame::ReadOnly))
+            return std::nullopt;
+        auto owner =
+            std::shared_ptr<QVideoFrame>(new QVideoFrame(std::move(frame)), [](QVideoFrame* value) {
+                value->unmap();
+                delete value;
+            });
+        auto& mapped = *owner;
+        const int planes = layout == 1 ? 1 : layout == 2 ? 3 : 2;
+        if (mapped.planeCount() != planes)
+            return std::nullopt;
+        for (int i = 0; i < planes; ++i) {
+            const int pitch = layout == 1 ? w * 2 : layout == 2 && i ? w / 2 : w;
+            const int rows = i ? h / 2 : h;
+            if (!mapped.bits(i) || mapped.bytesPerLine(i) < pitch ||
+                std::int64_t(mapped.bytesPerLine(i)) * (rows - 1) + pitch > mapped.mappedBytes(i))
+                return std::nullopt;
+        }
+        lcomp::Picture out;
+        out.width = w;
+        out.height = h;
+        out.stride = layout == 1 ? w * 2 : w;
+        out.yuv = static_cast<std::uint8_t>(layout);
+        out.yuv_matrix = static_cast<std::uint8_t>(
+            (format.colorSpace() == QVideoFrameFormat::ColorSpace_BT601 ? 0 : 1) |
+            (format.colorRange() == QVideoFrameFormat::ColorRange_Full ? 2 : 0));
+        bool contiguous = true;
+        const auto expected = reinterpret_cast<std::uintptr_t>(mapped.bits(0));
+        std::size_t offset = 0;
+        for (int i = 0; i < planes; ++i) {
+            const int pitch = layout == 1 ? w * 2 : layout == 2 && i ? w / 2 : w;
+            const int rows = i ? h / 2 : h;
+            contiguous = contiguous && mapped.bytesPerLine(i) == pitch &&
+                         reinterpret_cast<std::uintptr_t>(mapped.bits(i)) == expected + offset;
+            offset += std::size_t(pitch) * rows;
+        }
+        if (contiguous) {
+            out.borrowed = mapped.bits(0);
+            out.owner = std::move(owner);
+            out.status = lcomp::PictureStatus::Complete;
+            return out;
+        }
+        auto bytes = std::make_shared<std::vector<std::uint8_t>>(std::size_t(w) * h *
+                                                                 (layout == 1 ? 4 : 3) / 2);
+        auto* target = bytes->data();
+        for (int i = 0; i < planes; ++i) {
+            const int pitch = layout == 1 ? w * 2 : layout == 2 && i ? w / 2 : w;
+            const int rows = i ? h / 2 : h;
+            for (int row = 0; row < rows; ++row) {
+                std::memcpy(target, mapped.bits(i) + std::size_t(row) * mapped.bytesPerLine(i),
+                            pitch);
+                target += pitch;
+            }
+        }
+        out.borrowed = bytes->data();
+        out.owner = std::move(bytes);
+        out.status = lcomp::PictureStatus::Complete;
+        return out;
+    }
 
     QImage image(QVideoFrame frame) {
         const auto format = frame.surfaceFormat();

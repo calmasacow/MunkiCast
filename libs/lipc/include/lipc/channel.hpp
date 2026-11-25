@@ -5,6 +5,7 @@
 #include "lipc/resource.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -95,6 +96,11 @@ public:
   /// Wait until a message is readable or `timeout_ms` passes. A negative timeout waits
   /// forever. Returns true if `receive()` is now worth calling.
   [[nodiscard]] std::expected<bool, std::string> wait(int timeout_ms) const;
+#ifdef _WIN32
+  /// Wait on overlapped pipe I/O and a reusable high-resolution frame deadline timer.
+  [[nodiscard]] std::expected<bool, std::string>
+  wait_until(std::chrono::steady_clock::time_point deadline) const;
+#endif
 
 #ifndef _WIN32
     /// Close this end. The peer's next receive reports `PeerGone`.

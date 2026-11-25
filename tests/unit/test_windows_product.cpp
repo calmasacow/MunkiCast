@@ -7,6 +7,7 @@
 #include "lcomp/preview.hpp"
 #include "ldoc/project_io.hpp"
 #include "lencode/encoder.hpp"
+#include "lrhi/vulkan.hpp"
 #include "lencode/native_recorder.hpp"
 #include "ltest.hpp"
 
@@ -30,6 +31,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 std::filesystem::path renderer;
 unsigned capture_seconds = 3;
+munkicast::rhi::VkCtxPtr native_device;
 
 lcomp::PreviewEvent until(lcomp::PreviewLink& link, lcomp::PreviewEvent::Kind kind) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -103,6 +105,8 @@ LTEST_CASE(windows_hardware_encoder_is_negotiated_or_reports_software_fallback) 
     QTemporaryDir directory;
     REQUIRE(directory.isValid());
     RuntimeConfig config;
+    if (native_device)
+        config.d3d11_device = munkicast::rhi::vk_d3d11_device(*native_device, true);
     config.path = (directory.path() + "/Hardware.mp4").toUtf8().toStdString();
     config.width = 1920;
     config.height = 1080;
@@ -111,6 +115,8 @@ LTEST_CASE(windows_hardware_encoder_is_negotiated_or_reports_software_fallback) 
     std::string error;
     auto encoder = encoder_open(config, error);
     REQUIRE_MSG(encoder, "{}", error);
+    if (native_device)
+        REQUIRE(encoder_takes_device_frames(*encoder));
     std::fprintf(stderr, "Media Foundation 1080p: %s\n",
                  encoder_stats(*encoder).hardware ? "hardware" : "software fallback");
     std::vector<std::uint8_t> pixels(1920 * 1080 * 4, 255);
@@ -135,7 +141,7 @@ LTEST_CASE(windows_hardware_encoder_is_negotiated_or_reports_software_fallback) 
     REQUIRE_MSG(encoder_finish(*encoder, error), "{}", error);
     CHECK(encoder_stats(*encoder).video_frames == 30);
     CHECK(encoder_stats(*encoder).convert_ms.size() == 15);
-    CHECK(encoder_stats(*encoder).copy_ms.size() == 15);
+    CHECK(encoder_stats(*encoder).copy_ms.size() == (native_device ? 0 : 15));
 }
 
 LTEST_CASE(windows_encoder_publishes_h264_to_local_rtmp_receiver) {
@@ -185,6 +191,8 @@ LTEST_CASE(windows_encoder_publishes_h264_to_local_rtmp_receiver) {
     });
     ::Sleep(250);
     RuntimeConfig config;
+    if (native_device)
+        config.d3d11_device = munkicast::rhi::vk_d3d11_device(*native_device, true);
     config.path = url;
     config.width = config.height = 64;
     config.fps_num = 30;
@@ -193,6 +201,8 @@ LTEST_CASE(windows_encoder_publishes_h264_to_local_rtmp_receiver) {
     std::string error;
     auto encoder = encoder_open(config, error);
     REQUIRE_MSG(encoder, "{}", error);
+    if (native_device)
+        REQUIRE(encoder_takes_device_frames(*encoder));
     std::vector<std::uint8_t> pixels(64 * 64 * 4, 255);
     for (int i = 0; i < 60; ++i)
         REQUIRE_MSG(encoder_video(*encoder, pixels.data(), 256, 1000000000ll * i / 30, error), "{}",
@@ -762,6 +772,8 @@ LTEST_CASE(shared_windows_encoder_writes_recoverable_mp4_and_replay) {
     const auto path =
         temporary.path() + QStringLiteral("/Shared-ユニコード.mp4");
     RuntimeConfig config;
+    if (native_device)
+        config.d3d11_device = munkicast::rhi::vk_d3d11_device(*native_device, true);
     config.path = path.toUtf8().toStdString();
     config.width = config.height = 64;
     config.source_rgba = true;
@@ -769,9 +781,12 @@ LTEST_CASE(shared_windows_encoder_writes_recoverable_mp4_and_replay) {
     config.audio_channels = 0;
     config.force_tier = "h264_mf";
     config.keyframe_interval_ms = 500;
+    if (native_device) config.video_options["rate_control"] = "pc_vbr";
     std::string error;
     auto encoder = encoder_open(config, error);
     REQUIRE_MSG(encoder, "{}", error);
+    if (native_device)
+        REQUIRE(encoder_takes_device_frames(*encoder));
     REQUIRE_MSG(encoder_set_replay(*encoder, 2, 4 * 1024 * 1024, error), "{}", error);
     std::vector<std::uint8_t> pixels(64 * 64 * 4, 255);
     for (std::size_t i = 0; i < pixels.size(); i += 4)
@@ -806,7 +821,28 @@ LTEST_CASE(shared_windows_encoder_writes_recoverable_mp4_and_replay) {
                 break;
             frames += sample ? 1 : 0;
         }
-        CHECK(frames >= 15);
+        if (frames < 15) temporary.setAutoRemove(false);
+        CHECK_MSG(frames >= 15, "Recovered {} frames from {}", frames, file.toStdString());
+    }
+    if (native_device) {
+        for (const auto& file : {path, clip}) {
+            AVFormatContext* recording = nullptr;
+            const auto name = file.toUtf8().toStdString();
+            REQUIRE(avformat_open_input(&recording, name.c_str(), nullptr, nullptr) >= 0);
+            REQUIRE(avformat_find_stream_info(recording, nullptr) >= 0);
+            const int video = av_find_best_stream(recording, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+            REQUIRE(video >= 0);
+            AVPacket* packet = av_packet_alloc();
+            REQUIRE(packet);
+            unsigned keys = 0;
+            while (av_read_frame(recording, packet) >= 0) {
+                keys += packet->stream_index == video && (packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
+                av_packet_unref(packet);
+            }
+            av_packet_free(&packet);
+            avformat_close_input(&recording);
+            CHECK_MSG(keys >= 3, "Native encoder must emit periodic keyframes; got {} in {}", keys, name);
+        }
     }
     // Existing takes remain untouched even through the shared Windows file writer.
     CHECK(!encoder_open(config, error));
@@ -894,7 +930,8 @@ LTEST_CASE(renderer_replay_and_recording_survive_forced_process_termination) {
                 break;
             frames += sample ? 1 : 0;
         }
-        CHECK(frames >= 15);
+        if (frames < 15) temporary.setAutoRemove(false);
+        CHECK_MSG(frames >= 15, "Recovered {} frames from {}", frames, file.toStdString());
     }
 }
 
@@ -1022,7 +1059,14 @@ int main(int argc, char** argv) {
             {"native_projector",
              native_projector_presents_gpu_pixels_and_handles_resize_and_close});
     }
+    if (argc == 3 && std::string_view(argv[2]) == "--native") {
+        std::string error;
+        native_device = munkicast::rhi::vk_init("", error);
+        if (!native_device || !munkicast::rhi::vk_d3d11_device(*native_device, true))
+            return 2;
+    }
     const auto result = ltest::run_all("windows_product");
+    native_device.reset();
     MFShutdown();
     CoUninitialize();
     return result;

@@ -9,6 +9,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+struct ID3D11Device;
+#endif
 
 namespace munkicast::rhi {
 
@@ -38,6 +41,12 @@ std::vector<std::uint64_t> vk_supported_modifiers(VkCtx& ctx, std::uint32_t drm_
 std::string vk_device_name(VkCtx& ctx);
 /// Matches CUDA's cuDeviceGetUuid, so an encoder can open the same physical GPU.
 std::array<std::uint8_t, 16> vk_device_uuid(VkCtx& ctx);
+#ifdef _WIN32
+/// Borrowed, multithread-protected D3D11 device on the compositor's adapter, or null when
+/// external-memory/keyed-mutex interop could not be negotiated. Encoder sharing additionally
+/// qualifies RGBA storage images; callers retain the COM device if they outlive this context.
+ID3D11Device* vk_d3d11_device(VkCtx& ctx, bool encoder = false);
+#endif
 bool vk_matches_drm_device(VkCtx& ctx, std::uint64_t device);
 
 /// Imports one dmabuf frame as a VkImage and copies it back to host memory, proving the import

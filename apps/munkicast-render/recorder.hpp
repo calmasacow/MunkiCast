@@ -35,6 +35,9 @@ class Recorder {
     /// The compositor's Vulkan device UUID, so NVENC opens on the same GPU and reads its frames
     /// in place. Zero (or unset) keeps system-memory frames.
     std::function<std::array<std::uint8_t, 16>()> gpu_uuid;
+#ifdef _WIN32
+    std::function<ID3D11Device*()> d3d11_device;
+#endif
 
     /// Whether the running encoder takes GPU-resident NV12 frames instead of RGBA pixels.
     [[nodiscard]] bool takes_device_frames() const {
@@ -150,6 +153,10 @@ class Recorder {
                                                     request.path);
         if (gpu_uuid)
             cfg.gpu_uuid = gpu_uuid();
+#ifdef _WIN32
+        if (d3d11_device)
+            cfg.d3d11_device = d3d11_device();
+#endif
         if (!audio) {
             cfg.audio_channels = 0; // no audio stream at all, rather than a silent one
             cfg.audio_bitrate = 0;
@@ -224,8 +231,11 @@ class Recorder {
             return std::nullopt;
         std::string error;
         const bool device_frame = bool(picture.nv12)
+#ifdef _WIN32
+                                  || bool(picture.windows_frame)
+#endif
 #ifdef __APPLE__
-            || bool(picture.apple_nv12)
+                                  || bool(picture.apple_nv12)
 #endif
             ;
         if (picture.width != static_cast<std::int32_t>(width_) ||
@@ -247,8 +257,14 @@ class Recorder {
                 const auto encode_started = std::chrono::steady_clock::now();
                 const auto& gpu = picture.nv12;
                 bool encoded = false;
+#ifdef _WIN32
+                if (picture.windows_frame)
+                    encoded = munkicast::encode::encoder_video_d3d11(
+                        *encoder_, picture.windows_frame, pts, error);
+                else
+#endif
 #ifdef __APPLE__
-                if (picture.apple_nv12)
+                    if (picture.apple_nv12)
                     encoded = munkicast::encode::encoder_video_apple(
                         *encoder_, picture.apple_nv12.get(), picture.apple_nv12, pts, error);
                 else

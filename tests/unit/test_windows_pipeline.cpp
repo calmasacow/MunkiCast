@@ -127,6 +127,26 @@ LTEST_CASE(a_supervised_native_renderer_returns_real_scene_pixels) {
     link.close();
 }
 
+LTEST_CASE(native_frame_deadlines_wait_without_losing_pipe_messages) {
+    auto pair = lipc::Channel::pair();
+    REQUIRE(pair);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+    const auto quiet = pair->first.wait_until(deadline);
+    REQUIRE(quiet);
+    CHECK(!*quiet);
+    CHECK(std::chrono::steady_clock::now() >= deadline - std::chrono::microseconds(100));
+    std::jthread writer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const std::byte byte{42};
+        CHECK(pair->second.send({&byte, 1}));
+    });
+    REQUIRE(pair->first.wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(2))
+                .value_or(false));
+    auto message = pair->first.receive();
+    REQUIRE(message);
+    CHECK(message->payload == std::vector<std::byte>{std::byte{42}});
+}
+
 LTEST_CASE(native_preview_reallocates_when_pixel_format_or_stride_changes) {
     auto pair = lipc::Channel::pair();
     REQUIRE(pair);
@@ -139,16 +159,22 @@ LTEST_CASE(native_preview_reallocates_when_pixel_format_or_stride_changes) {
                 lcomp::Picture picture;
                 picture.width = picture.height = 2;
                 picture.status = lcomp::PictureStatus::Complete;
-                picture.format = mode ? lcomp::PixelFormat::Rgba16 : lcomp::PixelFormat::Rgba8;
-                picture.stride = mode == 2 ? 20 : 2 * lcomp::bytes_per_pixel(picture.format);
-                picture.pixels.assign(picture.stride * 2, static_cast<std::uint8_t>(20 + mode));
+                picture.format =
+                    mode && mode < 3 ? lcomp::PixelFormat::Rgba16 : lcomp::PixelFormat::Rgba8;
+                picture.yuv = mode >= 3 ? static_cast<std::uint8_t>(mode - 2) : 0;
+                picture.yuv_matrix = picture.yuv ? 3 : 0;
+                picture.stride = mode >= 3   ? (mode == 3 ? 4 : 2)
+                                 : mode == 2 ? 20
+                                             : 2 * lcomp::bytes_per_pixel(picture.format);
+                picture.pixels.assign(picture.stride * (picture.yuv >= 2 ? 3 : 2),
+                                      static_cast<std::uint8_t>(20 + mode));
                 return picture;
             });
     });
-    lcomp::PreviewLink link{std::move(pair->first)};
+    lcomp::PreviewLink link{std::move(pair->first), true};
     REQUIRE(link.take_hello(5000));
     auto project = ldoc::make_default_project("Pixel formats");
-    for (const std::int64_t mode : {0, 1, 2, 0}) {
+    for (const std::int64_t mode : {0, 1, 2, 3, 4, 5, 0}) {
         project.settings.extra["testFormat"] = mode;
         REQUIRE(link.send_project(project));
         bool frame = false, ack = false;
@@ -160,10 +186,15 @@ LTEST_CASE(native_preview_reallocates_when_pixel_format_or_stride_changes) {
                 continue;
             if ((**event).kind == lcomp::PreviewEvent::Kind::Frame) {
                 const auto& pixels = (**event).frame;
-                const auto expected = mode ? lcomp::PixelFormat::Rgba16 : lcomp::PixelFormat::Rgba8;
+                const auto expected =
+                    mode && mode < 3 ? lcomp::PixelFormat::Rgba16 : lcomp::PixelFormat::Rgba8;
                 CHECK(pixels.format == expected);
-                CHECK(pixels.stride == (mode == 2 ? 20 : 2 * lcomp::bytes_per_pixel(expected)));
-                REQUIRE(pixels.bytes().size() == pixels.stride * 2);
+                CHECK(pixels.yuv == (mode >= 3 ? mode - 2 : 0));
+                CHECK(pixels.yuv_matrix == (mode >= 3 ? 3 : 0));
+                CHECK(pixels.stride == (mode >= 3   ? (mode == 3 ? 4u : 2u)
+                                        : mode == 2 ? 20
+                                                    : 2 * lcomp::bytes_per_pixel(expected)));
+                REQUIRE(pixels.bytes().size() == pixels.stride * (pixels.yuv >= 2 ? 3 : 2));
                 CHECK(std::ranges::all_of(pixels.bytes(),
                                           [mode](auto byte) { return byte == 20 + mode; }));
                 frame = true;

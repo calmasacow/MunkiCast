@@ -14,6 +14,13 @@
 #ifdef __APPLE__
 struct __CVBuffer;
 #endif
+#ifdef _WIN32
+struct ID3D11Device;
+
+namespace munkicast::capture {
+struct D3d11Frame;
+}
+#endif
 
 namespace munkicast::encode {
 
@@ -53,6 +60,11 @@ struct RuntimeConfig {
     /// Non-zero: open NVENC on this CUDA device (Vulkan deviceUUID) for encoder_video_device.
     /// Ignored, with CPU input kept, when the tier is not NVENC or no CUDA device matches.
     std::array<std::uint8_t, 16> gpu_uuid{};
+#ifdef _WIN32
+    /// Optional sharing device, qualified by the compositor at runtime. The encoder retains
+    /// its own COM reference; no graphics driver or vendor is assumed.
+    ID3D11Device* d3d11_device = nullptr;
+#endif
 
     /// Audio. Zero channels disables the audio stream entirely, which is useful for isolating a
     /// video problem but is NOT the Phase-0 gate - the gate requires synced audio.
@@ -141,6 +153,10 @@ bool encoder_is_nv12(Encoder& enc);
 
 /// Whether the encoder accepts native compositor frames (CUDA/NVENC or Metal/VideoToolbox).
 bool encoder_takes_device_frames(const Encoder& enc);
+#ifdef _WIN32
+bool encoder_video_d3d11(Encoder&, std::shared_ptr<const capture::D3d11Frame>, std::int64_t pts_ns,
+                         std::string& error);
+#endif
 #ifdef __APPLE__
 /// Submit limited-range NV12 without copying pixels. Holds owner until VideoToolbox is done.
 bool encoder_video_apple(Encoder& enc, __CVBuffer* pixels, std::shared_ptr<const void> owner,

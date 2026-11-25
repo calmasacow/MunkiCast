@@ -46,6 +46,7 @@ target_link_libraries(lrhi
 
 if(WIN32)
     target_compile_definitions(lrhi PRIVATE VK_USE_PLATFORM_WIN32_KHR)
+    target_link_libraries(lrhi PRIVATE d3d11 dxgi)
     target_link_options(lrhi INTERFACE /DELAYLOAD:vulkan-1.dll)
     target_link_libraries(lrhi INTERFACE delayimp)
 endif()

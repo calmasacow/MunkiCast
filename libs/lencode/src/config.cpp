@@ -78,6 +78,8 @@ RuntimeConfig runtime_config(const ldoc::Encode& encode, const ldoc::AudioEncode
         options["bf"] = extra("nvenc.bframes", "2");
         options["gpu"] = extra("gpu", "-1");
         cfg.custom_options = extra("nvenc.options", "");
+    } else if (encoder.implementation == "mediafoundation") {
+        options["rate_control"] = encoder.rate_control == "vbr" ? "pc_vbr" : encoder.rate_control;
     } else if (encoder.implementation == "videotoolbox") {
         // Other strings deliberately fail FFmpeg's boolean validation on imported projects.
         options["constant_bit_rate"] = encoder.rate_control == "cbr" ? "1" :

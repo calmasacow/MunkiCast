@@ -165,6 +165,7 @@ struct Slot {
     std::int32_t width = 0;
     std::int32_t height = 0;
     std::uint32_t stride = 0;
+    std::uint8_t yuv = 0;
     bool immutable = false;
 };
 
@@ -175,8 +176,9 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
     if (id.size() != lc::kUlidLength)
         return std::unexpected(std::string{"a canvas id was not 26 characters"});
 
-    const auto size = static_cast<std::size_t>(picture.stride) *
-                      static_cast<std::size_t>(std::max(0, picture.height));
+    const auto rows = static_cast<std::size_t>(std::max(0, picture.height));
+    const auto size =
+        static_cast<std::size_t>(picture.stride) * rows * (picture.yuv >= 2 ? 3 : 2) / 2;
     const bool immutable = picture.borrowed && picture.owner;
     const bool have_pixels =
         picture.stride > 0 && picture.read_from() && (immutable || picture.pixels.size() == size);
@@ -193,7 +195,7 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
         }
         if (immutable || slot == nullptr || slot->immutable || !slot->view ||
             slot->width != picture.width || slot->height != picture.height ||
-            slot->stride != picture.stride) {
+            slot->stride != picture.stride || slot->yuv != picture.yuv) {
             const std::string name = "preview-" + id;
             auto created = lipc::make_shared_memory(name.c_str(), pixels.size());
             if (!created)
@@ -213,6 +215,7 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
             slot->width = picture.width;
             slot->height = picture.height;
             slot->stride = picture.stride;
+            slot->yuv = picture.yuv;
             slot->immutable = immutable;
             fresh = true;
         }
@@ -244,6 +247,8 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
     // know the value refuses the frame, which is the whole reason it is sent rather than inferred
     // -- 16-bit pixels read as 8-bit ones would be a plausible-looking wrong picture.
     payload.push_back(static_cast<std::byte>(picture.format));
+    payload.push_back(static_cast<std::byte>(picture.yuv));
+    payload.push_back(static_cast<std::byte>(picture.yuv_matrix));
     append_u32(payload, static_cast<std::uint32_t>(picture.gaps.size()));
     append_u64(payload, picture.render_ns);
     append_u64(payload, picture.rendered_frames);
@@ -575,6 +580,14 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
         return std::unexpected(
             std::string{"a frame arrived in a pixel format this build does not know"});
     const auto format = static_cast<PixelFormat>(format_byte);
+    if (at + 2 > payload.size())
+        return std::unexpected(std::string{"a frame arrived without YUV metadata"});
+    const auto yuv = std::to_integer<unsigned>(payload[at++]);
+    const auto matrix = std::to_integer<unsigned>(payload[at++]);
+    if ((yuv && !borrow_immutable_) || yuv > 3 || matrix > 3 ||
+        (yuv && (format != PixelFormat::Rgba8 || width % 2 || height % 2 ||
+                 stride != width * (yuv == 1 ? 2u : 1u))))
+        return std::unexpected(std::string{"invalid packed YUV frame metadata"});
     std::uint32_t gaps = 0;
     if (!take_u32(payload, at, gaps))
         return std::unexpected(std::string{"a frame's gap count was cut short"});
@@ -596,6 +609,8 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
     event.frame.height = static_cast<std::int32_t>(height);
     event.frame.stride = stride;
     event.frame.format = format;
+    event.frame.yuv = static_cast<std::uint8_t>(yuv);
+    event.frame.yuv_matrix = static_cast<std::uint8_t>(matrix);
     event.frame.status = static_cast<PictureStatus>(status_byte);
     event.frame.gaps = gaps;
     event.frame.render_ns = render_ns;
@@ -612,10 +627,10 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
         return std::unexpected(std::string{"a frame is larger than this preview will map"});
     // The stride rule is per-format now, not a constant 4 bytes: a 16-bit frame needs twice the
     // row, and checking it against 4 would accept a row half the size it must be.
-    if (stride < width * bytes_per_pixel(format) ||
+    if ((!yuv && stride < width * bytes_per_pixel(format)) ||
         height > (std::numeric_limits<std::size_t>::max() / stride))
         return std::unexpected(std::string{"a frame's stride does not fit its width"});
-    const std::size_t need = static_cast<std::size_t>(stride) * static_cast<std::size_t>(height);
+    const std::size_t need = static_cast<std::size_t>(stride) * height * (yuv >= 2 ? 3 : 2) / 2;
     if (borrow_immutable_ && need > 128ull * 1024 * 1024)
         return std::unexpected(std::string{"worker frame exceeds image budget"});
 
@@ -980,12 +995,18 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
         }
 
         // Only requested previews/status cross the UI socket. A paused UI cannot stop HDMI.
+#ifndef _WIN32
         int timeout = -1;
+#endif
         std::optional<std::chrono::steady_clock::time_point> wake;
         if (output_period)
             wake = next_output;
         if (display_period && (!wake || next_display < *wake))
             wake = next_display;
+#ifdef _WIN32
+        auto ready =
+            channel.wait_until(wake.value_or(std::chrono::steady_clock::time_point::max()));
+#else
         if (wake) {
             const auto delay = std::chrono::ceil<std::chrono::milliseconds>(
                                    *wake - std::chrono::steady_clock::now())
@@ -994,6 +1015,7 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                 std::clamp<std::int64_t>(delay, 0, std::numeric_limits<int>::max()));
         }
         auto ready = channel.wait(timeout);
+#endif
         if (!ready)
             return std::unexpected(ready.error());
         if (!*ready)

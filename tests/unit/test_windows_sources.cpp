@@ -209,6 +209,14 @@ LTEST_CASE(windows_native_yuv_conversion_obeys_range_and_stride) {
         for (int y = 0; y < 17; ++y)
             std::memset(frame.bits(1) + y * frame.bytesPerLine(1), 128, 66);
         frame.unmap();
+        const auto packed = CaptureConversion::packed(frame);
+        REQUIRE(packed);
+        CHECK(packed->width == 66 && packed->height == 34 && packed->stride == 66);
+        CHECK(packed->yuv == 3);
+        CHECK(packed->yuv_matrix == (range == QVideoFrameFormat::ColorRange_Full ? 3 : 1));
+        CHECK(packed->read_from()[33 * 66] ==
+              (range == QVideoFrameFormat::ColorRange_Full ? 0 : 16));
+        CHECK(packed->read_from()[66 * 34] == 128);
         const auto image = conversion.image(frame);
         REQUIRE(image.size() == QSize(66, 34));
         CHECK(image.pixelColor(1, 33).red() <= 2);
@@ -484,8 +492,10 @@ int main(int argc, char** argv) {
         return changed >= 10 ? 0 : 1;
     }
     if (argc == 2 && (std::string_view(argv[1]) == "--conversion-benchmark" ||
-                      std::string_view(argv[1]) == "--camera-benchmark")) {
+                      std::string_view(argv[1]) == "--camera-benchmark" ||
+                      std::string_view(argv[1]) == "--packed-benchmark")) {
         const bool convert = std::string_view(argv[1]) == "--conversion-benchmark";
+        const bool packed = std::string_view(argv[1]) == "--packed-benchmark";
         for (const auto& device : QMediaDevices::videoInputs()) {
             if (!device.description().contains("4K60", Qt::CaseInsensitive))
                 continue;
@@ -513,6 +523,8 @@ int main(int argc, char** argv) {
                                  const auto before = std::chrono::steady_clock::now();
                                  if (!frames)
                                      first = before;
+                                 if (packed && !CaptureConversion::packed(frame))
+                                     return;
                                  if (convert && conversion.image(frame).isNull())
                                      return;
                                  total_ms += std::chrono::duration<double, std::milli>(
@@ -529,8 +541,11 @@ int main(int argc, char** argv) {
             camera.stop();
             const auto elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - first).count();
-            std::printf("Native camera convert=%d: frames=%d fps=%.3f conversion_ms=%.3f\n",
-                        convert, frames, frames / elapsed, total_ms / std::max(1, frames));
+            std::printf("Native camera mode=%d: frames=%d fps=%.3f conversion_ms=%.3f\n",
+                        packed    ? 2
+                        : convert ? 1
+                                  : 0,
+                        frames, frames / elapsed, total_ms / std::max(1, frames));
             return frames >= 120 ? 0 : 1;
         }
         return 1;
