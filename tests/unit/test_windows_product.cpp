@@ -624,7 +624,8 @@ static void elgato_product_capture() {
     lcomp::PreviewLink link{std::move(pair->first)};
     REQUIRE(link.take_hello(5000));
     REQUIRE(link.send_project(project, 960));
-    bool frame = false, signal = false;
+    bool frame = false, signal = false, audio_available = false;
+    float input_peak = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (std::chrono::steady_clock::now() < deadline && (!frame || !signal)) {
         const auto event = link.receive(100);
@@ -636,14 +637,22 @@ static void elgato_product_capture() {
         if ((**event).kind == lcomp::PreviewEvent::Kind::Frame)
             frame |= (**event).frame.status == lcomp::PictureStatus::Complete;
         if ((**event).kind == lcomp::PreviewEvent::Kind::Audio)
-            for (const auto& level : (**event).audio)
+            for (const auto& level : (**event).audio) {
+                if (level.node != node.id)
+                    continue;
+                audio_available |= level.available;
+                input_peak = std::max({input_peak, level.left, level.right});
                 signal |= level.available && (level.left > 0.00001f || level.right > 0.00001f);
+            }
         if ((**event).kind == lcomp::PreviewEvent::Kind::Ack) {
             ::Sleep(20);
             REQUIRE(link.refresh(960));
         }
     }
-    REQUIRE_MSG(frame && signal, "Elgato renderer video={} audio={}", frame, signal);
+    std::printf("Elgato input: video=%d audio_buffers=%d audio_peak=%.8f\n", frame, audio_available,
+                double(input_peak));
+    REQUIRE_MSG(frame && signal, "Elgato renderer video={} audio_buffers={} audio_peak={}", frame,
+                audio_available, input_peak);
     until(link, lcomp::PreviewEvent::Kind::Ack);
     auto path = std::filesystem::absolute("build/windows-x64") /
                 ("elgato-" + ldoc::Id::generate().to_string() + ".mp4");

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <windows.h>
@@ -314,6 +315,46 @@ LTEST_CASE(windows_media_audio_reaches_source_transport) {
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
+    if (argc == 2 && std::string_view(argv[1]) == "--capture-audio") {
+        std::string error;
+        std::string video;
+        for (const auto& camera : QMediaDevices::videoInputs())
+            if (camera.description().contains("4K60", Qt::CaseInsensitive))
+                video = camera.id().toStdString();
+        const auto paired = munkicast::capture::video_audio_device(video, error);
+        std::printf("Capture-card audio endpoint=%s error=%s\n", paired.c_str(), error.c_str());
+        if (paired.empty())
+            return 1;
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::size_t samples = 0, nonzero = 0, blocks = 0;
+        float peak = 0;
+        double squares = 0;
+        auto capture = munkicast::capture::AudioCapture::open(
+            paired, false,
+            [&](auto pcm) {
+                std::lock_guard lock(mutex);
+                ++blocks;
+                samples += pcm.size();
+                for (const auto value : pcm) {
+                    nonzero += value != 0;
+                    peak = std::max(peak, std::abs(value));
+                    squares += double(value) * value;
+                }
+                ready.notify_one();
+            },
+            error, true);
+        if (!capture) {
+            std::printf("Capture-card audio failed: %s\n", error.c_str());
+            return 1;
+        }
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, std::chrono::seconds(10), [&] { return samples >= 48000 * 2 * 8; });
+        std::printf("Capture-card audio blocks=%zu samples=%zu nonzero=%zu peak=%.8f rms=%.8f\n",
+                    blocks, samples, nonzero, double(peak),
+                    std::sqrt(squares / std::max<std::size_t>(1, samples)));
+        return samples >= 48000 * 2 * 8 && peak > 0.00001f ? 0 : 1;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--audio-loopback") {
         std::mutex mutex;
         std::condition_variable ready;
@@ -577,7 +618,7 @@ int main(int argc, char** argv) {
                          source.settings["device"] = camera.id().toStdString();
                  REQUIRE(source.settings.contains("device"));
                  source.settings["resolution"] = std::string("1920x1080");
-                 source.settings["frameRate"] = std::string("60");
+                 source.settings["frameRate"] = std::string("Auto");
                  check_worker_recovery(source, 1920, 1080);
              }});
         return ltest::run_all("windows_capture_reconnect");
@@ -589,7 +630,7 @@ int main(int argc, char** argv) {
             auto source = make_source("source.v4l2");
             source.settings["device"] = camera.id().toStdString();
             source.settings["resolution"] = std::string("1920x1080");
-            source.settings["frameRate"] = std::string("60");
+            source.settings["frameRate"] = std::string("Auto");
             std::string error;
             const auto paired =
                 munkicast::capture::video_audio_device(camera.id().toStdString(), error);
@@ -620,7 +661,7 @@ int main(int argc, char** argv) {
                         result.status.negotiated / 1000.0, result.status.received / 1000.0,
                         result.status.error.c_str());
             if (result.frames.empty() || result.delivered < 180 || result.width != 1920 ||
-                result.height != 1080 || result.status.negotiated < 59990 ||
+                result.height != 1080 || result.status.negotiated < 59000 ||
                 !result.status.error.empty())
                 return 1;
             const auto& pixels = result.frames.front();

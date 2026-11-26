@@ -675,3 +675,29 @@ Final delivery validation is `projector-final-delivery-build.log` and `projector
 (26/26). The unsigned stage is `package-projector-isolated`; stable launch folders receive all
 four executables together, verified in `projector-package-hashes.log`. Main remains included
 through `d7f8786`, confirmed against a fresh fetch.
+
+## Capture-card audio qualification diagnostics
+
+`test_windows_sources --capture-audio` opens the card's paired DirectShow audio endpoint directly,
+measures eight seconds of samples, and reports block count, sample count, nonzero samples, peak
+and RMS. It fails for missing data or silence. The product capture/soak gate now checks the
+actual source node's meter, and distinguishes missing audio buffers from available silent audio.
+Neither non-silent-audio acceptance threshold was relaxed. The capture-card/reconnect diagnostics
+use detected input timing; 1080p59.94 is accepted for a nominal 60 Hz capture test.
+
+On the current input, `audio-card-probe.log` records 800 blocks / 768,000 samples, every sample
+zero (peak/RMS 0). `audio-with-live-video.log` confirms simultaneous 1920x1080 capture at 59.940
+negotiated / 59.866 received fps and 344,640 audio samples with peak 0. The card endpoint is paired
+by physical identity and opened without falling back to another input. Read-only driver probing
+(`audio-driver-controls.log`) found no exposed DirectShow mute/mix control or crossbar selector.
+A known 440 Hz Windows monitor/loopback signal passed (`audio-known-tone-loopback.log`): 44,092
+samples, peak 0.02000.
+
+`audio-qualification-soak.log` still fails before recording with `video=true audio_buffers=true
+audio_peak=0`; it is not a qualified 120-second audio soak. Upstream HDMI must carry non-silent
+audio before that acceptance gate can pass. A source-side HDMI audio check is pending with the
+operator. No machine volume, input routing or external-source setting was changed.
+
+Build and regression results are `audio-checks-build.log` and `audio-checks-ctest.log` (26/26).
+These diagnostics distinguish input silence from capture/encoding failure; the prior simultaneous
+RTMP/MP4 projector-stress qualification remains valid as recorded above.
