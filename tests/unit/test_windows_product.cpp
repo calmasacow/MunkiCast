@@ -220,6 +220,14 @@ LTEST_CASE(windows_hardware_encoder_is_negotiated_or_reports_software_fallback) 
     CHECK(encoder_stats(*encoder).video_frames == 30);
     CHECK(encoder_stats(*encoder).convert_ms.size() == 15);
     CHECK(encoder_stats(*encoder).copy_ms.size() == (native_device ? 0 : 15));
+    encoder.reset();
+    // Failed hardware probing must preserve MF for later recordings and decoders.
+    ComPtr<IMFByteStream> stream;
+    const auto check_path = (directory.path() + "/After-encoder.tmp").toStdWString();
+    const auto media = MFCreateFile(MF_ACCESSMODE_WRITE, MF_OPENMODE_FAIL_IF_EXIST,
+                                    MF_FILEFLAGS_NONE, check_path.c_str(), &stream);
+    REQUIRE_MSG(SUCCEEDED(media), "Media Foundation after encoder cleanup: HRESULT {:08x}",
+                static_cast<unsigned long>(media));
 }
 
 LTEST_CASE(windows_encoder_publishes_h264_to_local_rtmp_receiver) {

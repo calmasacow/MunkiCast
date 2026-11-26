@@ -22,6 +22,28 @@
 using Microsoft::WRL::ComPtr;
 
 namespace munkicast::encode {
+bool mf_hardware_h264_available() {
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com))
+        return false;
+    bool available = false;
+    if (SUCCEEDED(MFStartup(MF_VERSION))) {
+        IMFActivate** encoders = nullptr;
+        UINT32 count = 0;
+        MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
+        const auto result = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                                      MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, nullptr,
+                                      &output, &encoders, &count);
+        available = SUCCEEDED(result) && count > 0;
+        for (UINT32 i = 0; encoders && i < count; ++i)
+            encoders[i]->Release();
+        CoTaskMemFree(encoders);
+        MFShutdown();
+    }
+    CoUninitialize();
+    return available;
+}
+
 namespace {
 void checked(HRESULT result, const char* action) {
     if (FAILED(result))

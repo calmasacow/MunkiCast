@@ -595,6 +595,15 @@ bool drain(Encoder& enc, AVCodecContext* ctx, AVStream*, std::uint64_t& bytes, s
 /// both fall through to the next rung rather than abort the run.
 AVCodecContext* try_video(const char* name, const RuntimeConfig& cfg, AVFormatContext* fmt,
                           std::string& why, AVBufferRef* hw_frames = nullptr) {
+#ifdef _WIN32
+    // ponytail: FFmpeg 7.1 shuts MF down twice when hardware enumeration is empty;
+    // remove this preflight when the bundled FFmpeg balances failed initialization.
+    if (std::strcmp(name, "h264_mf") == 0 && cfg.video_options.contains("hw_encoding") &&
+        cfg.video_options.at("hw_encoding") == "1" && !mf_hardware_h264_available()) {
+        why = "No Media Foundation H.264 hardware encoder is available";
+        return nullptr;
+    }
+#endif
     const AVCodec* codec = avcodec_find_encoder_by_name(name);
     if (codec == nullptr) {
         why = "not built into this libavcodec";

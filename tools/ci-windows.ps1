@@ -79,7 +79,7 @@ cmake --preset windows-x64
 if ($LASTEXITCODE) { throw "Configure failed: $LASTEXITCODE" }
 cmake --build --preset windows-x64 --parallel 4
 if ($LASTEXITCODE) { throw "Build failed: $LASTEXITCODE" }
-ctest --preset windows-x64 --output-junit build/windows-x64/ctest.xml
+ctest --preset windows-x64 --output-junit "$repoDirectory/build/windows-x64/ctest.xml"
 if ($LASTEXITCODE) { throw "Tests failed: $LASTEXITCODE" }
 # Hardware-only capture/projector/soak checks remain separate from this service-session job.
 $stagePath = "$repoDirectory/build/windows-x64/package-ci-$env:CI_JOB_ID"

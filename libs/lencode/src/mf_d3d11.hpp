@@ -9,6 +9,8 @@
 
 namespace munkicast::encode {
 
+bool mf_hardware_h264_available();
+
 /// Native GPU input, compressed packets out. Muxing, audio and replay remain in Encoder.
 class MfD3d11Encoder {
   public:
