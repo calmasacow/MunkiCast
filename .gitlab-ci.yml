@@ -5,8 +5,10 @@ windows-x64:
   stage: test
   tags: [windows]
   timeout: 2h
+  variables:
+    GIT_CLEAN_FLAGS: -ffdx -e build/windows-x64/toolchain/
   script:
-    - powershell -NoProfile -ExecutionPolicy Bypass -File tools/ci-windows.ps1
+    - powershell -NoProfile -ExecutionPolicy Bypass -File tools/ci-windows.ps1 -Bootstrap
   artifacts:
     when: always
     expire_in: 14 days
