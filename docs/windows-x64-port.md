@@ -685,7 +685,7 @@ actual source node's meter, and distinguishes missing audio buffers from availab
 Neither non-silent-audio acceptance threshold was relaxed. The capture-card/reconnect diagnostics
 use detected input timing; 1080p59.94 is accepted for a nominal 60 Hz capture test.
 
-On the current input, `audio-card-probe.log` records 800 blocks / 768,000 samples, every sample
+On the previously silent input, `audio-card-probe.log` records 800 blocks / 768,000 samples, every sample
 zero (peak/RMS 0). `audio-with-live-video.log` confirms simultaneous 1920x1080 capture at 59.940
 negotiated / 59.866 received fps and 344,640 audio samples with peak 0. The card endpoint is paired
 by physical identity and opened without falling back to another input. Read-only driver probing
@@ -693,11 +693,36 @@ by physical identity and opened without falling back to another input. Read-only
 A known 440 Hz Windows monitor/loopback signal passed (`audio-known-tone-loopback.log`): 44,092
 samples, peak 0.02000.
 
-`audio-qualification-soak.log` still fails before recording with `video=true audio_buffers=true
-audio_peak=0`; it is not a qualified 120-second audio soak. Upstream HDMI must carry non-silent
-audio before that acceptance gate can pass. A source-side HDMI audio check is pending with the
-operator. No machine volume, input routing or external-source setting was changed.
+`audio-qualification-soak.log` failed before recording with `video=true audio_buffers=true
+audio_peak=0`; it was not a qualified 120-second audio soak. The operator subsequently supplied
+an audio/video loop over HDMI; the successful qualification below supersedes that input-silence
+limitation. No machine volume, input routing or external-source setting was changed by the agent.
 
 Build and regression results are `audio-checks-build.log` and `audio-checks-ctest.log` (26/26).
 These diagnostics distinguish input silence from capture/encoding failure; the prior simultaneous
 RTMP/MP4 projector-stress qualification remains valid as recorded above.
+
+## Live HDMI audio/video loop qualification
+
+With the operator's audio/video loop playing, the paired capture-card audio probe passed:
+`live-loop-audio-probe.log` records 800 blocks / 768,000 samples over eight seconds, 755,618
+nonzero samples, peak 0.50247192 and RMS 0.10989385. The source node meter confirmed live audio
+inside the renderer before recording (peak 0.151885).
+
+The SDK-free stable launch then passed the full 120-second 1920x1080/60 recording soak:
+
+- **7,201 encoded frames**, **zero missed output slots**, **zero encode lag**.
+- 3,636 live preview updates; main-thread rendering averaged **1.866 ms**.
+- Renderer kernel/user CPU time averaged 2.756 / 3.192 ms per encoded frame across all threads.
+- Every video frame decoded at 1920x1080 to end of stream (22,563,901,440 NV12 bytes).
+- Audio decoded to end of stream (46,088,192 float PCM bytes), peak **0.926535**.
+
+Evidence: `live-loop-soak.log` and `live-loop-soak-render.log` under `build/windows-x64`.
+Recording: `elgato-01M8ANT08RR2Y1B6CMW0B54CDX.mp4`. The render log confirms runtime-selected
+NVIDIA D3D11 hardware encoding on the Quadro P1000. Input timing follows the detected card mode;
+the canvas/output remains exactly 1080p60. All four stable launch executable SHA-256 hashes
+match the build. No code or audio acceptance threshold changed for this successful run.
+This qualifies the previously pending non-silent live-card soak; the concurrent RTMP/MP4 projector
+stress results above cover projector creation, twelve resizes and close without missed frames.
+These results describe the tested workloads and hardware, not a guarantee against future overload
+or hardware/driver failure. HDR and other-platform runtime acceptance remain deferred.
