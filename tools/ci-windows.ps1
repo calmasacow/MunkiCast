@@ -14,8 +14,19 @@ if ($Bootstrap) {
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     if (!(Test-Path -LiteralPath "$toolchain/python/Scripts/python.exe")) {
-        python -m venv "$toolchain/python"
-        if ($LASTEXITCODE) { throw 'Install Python 3.9+ on the Windows runner' }
+        $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
+        if ($pythonCommand) { $pythonBase = $pythonCommand.Source }
+        else {
+            [void](New-Item -ItemType Directory -Force -Path $toolchain)
+            $pythonInstaller = "$toolchain/python-installer.exe"
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' -OutFile $pythonInstaller
+            if ((Get-FileHash -LiteralPath $pythonInstaller -Algorithm SHA256).Hash -ne '67B5635E80EA51072B87941312D00EC8927C4DB9BA18938F7AD2D27B328B95FB') { throw 'Python checksum mismatch' }
+            $install = Start-Process -FilePath $pythonInstaller -ArgumentList @('/quiet', 'InstallAllUsers=0', "TargetDir=`"$toolchain/python-base`"", 'Include_launcher=0', 'Include_test=0', 'PrependPath=0') -WindowStyle Hidden -Wait -PassThru
+            if ($install.ExitCode) { throw "Python installation failed: $($install.ExitCode)" }
+            $pythonBase = "$toolchain/python-base/python.exe"
+        }
+        & $pythonBase -m venv "$toolchain/python"
+        if ($LASTEXITCODE) { throw 'Cannot create CI Python environment' }
     }
     $python = "$toolchain/python/Scripts/python.exe"
     & $python -m pip --disable-pip-version-check install cmake==3.31.6 ninja==1.11.1.4 aqtinstall==3.3.0
