@@ -16,6 +16,6 @@ windows-x64:
     paths:
       - build/windows-x64/Testing/
       - build/windows-x64/*.log
-      - build/windows-x64/installer/*.exe
+      - build/windows-x64/installer/*.sha256
     reports:
       junit: build/windows-x64/ctest.xml

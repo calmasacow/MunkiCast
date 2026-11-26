@@ -84,6 +84,14 @@ if ($LASTEXITCODE) { throw "Tests failed: $LASTEXITCODE" }
 # Hardware-only capture/projector/soak checks remain separate from this service-session job.
 $stagePath = "$repoDirectory/build/windows-x64/package-ci-$env:CI_JOB_ID"
 & "$PSScriptRoot/package-windows.ps1" -QtDirectory $env:QT_ROOT -Destination $stagePath -Installer
+$installer = Get-ChildItem -LiteralPath "$repoDirectory/build/windows-x64/installer" -Filter '*.exe'
+foreach ($file in $installer) {
+    $checksum = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$checksum  $($file.Name)" | Set-Content -Encoding ascii "$($file.FullName).sha256"
+}
 $env:PATH = "$env:WINDIR/System32;$env:WINDIR;$env:WINDIR/System32/Wbem"
-& "$stagePath/munkicast-ui.exe" --check *> build/windows-x64/portable-ui.log
-if ($LASTEXITCODE) { throw "SDK-free portable UI check failed: $LASTEXITCODE" }
+$check = Start-Process -FilePath "$stagePath/munkicast-ui.exe" -ArgumentList '--check' `
+    -RedirectStandardOutput "$repoDirectory/build/windows-x64/portable-ui.log" `
+    -RedirectStandardError "$repoDirectory/build/windows-x64/portable-ui.stderr.log" `
+    -WindowStyle Hidden -Wait -PassThru
+if ($check.ExitCode) { throw "SDK-free portable UI check failed: $($check.ExitCode)" }
