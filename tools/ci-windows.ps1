@@ -42,9 +42,12 @@ if (!$env:QT_ROOT -or !(Test-Path -LiteralPath "$env:QT_ROOT/bin/windeployqt.exe
     if (!$Bootstrap) { throw 'Set QT_ROOT to Qt 6.8.3 msvc2022_64 or use -Bootstrap' }
     $env:QT_ROOT = "$toolchain/Qt/6.8.3/msvc2022_64"
     if (!(Test-Path -LiteralPath "$env:QT_ROOT/plugins/imageformats/qwebp.dll")) {
-        & $python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 --outputdir "$toolchain/Qt" `
-            --modules qtmultimedia qtwebengine qtpositioning qtwebchannel qtwebsockets qtshadertools qtquick3d qtquicktimeline qtimageformats
-        if ($LASTEXITCODE) { throw 'Qt SDK installation failed' }
+        Push-Location -LiteralPath $toolchain
+        try {
+            & $python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 --outputdir "$toolchain/Qt" `
+                --modules qtmultimedia qtwebengine qtpositioning qtwebchannel qtwebsockets qtshadertools qtquick3d qtquicktimeline qtimageformats
+            if ($LASTEXITCODE) { throw 'Qt SDK installation failed' }
+        } finally { Pop-Location }
     }
 }
 if (!$env:VULKAN_SDK) {
