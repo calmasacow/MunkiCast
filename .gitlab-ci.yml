@@ -6,7 +6,8 @@ windows-x64:
   tags: [windows]
   timeout: 2h
   variables:
-    GIT_CLEAN_FLAGS: -ffdx -e build/windows-x64/toolchain/
+    # CMake/Ninja tracks changed inputs; retain this project's incremental shell-runner build.
+    GIT_CLEAN_FLAGS: -ffdx -e build/windows-x64/
   script:
     - powershell -NoProfile -ExecutionPolicy Bypass -File tools/ci-windows.ps1 -Bootstrap
   artifacts:
