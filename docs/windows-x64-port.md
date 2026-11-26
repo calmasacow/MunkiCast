@@ -736,11 +736,15 @@ Tests and logs are retained for 14 days, together with the installer when compil
 Live capture, projector and long soak checks require an interactive hardware session and remain
 explicit diagnostic modes rather than service-session CI requirements.
 
-Runner prerequisites: Visual Studio 2022 C++ Build Tools/Windows SDK, CMake >=3.28, Ninja,
-Qt 6.8.3 `msvc2022_64` (Multimedia, WebEngine, Positioning, WebChannel, WebSockets and their Qt
-dependencies), Vulkan SDK with `glslc` (validated 1.4.363.0), and Inno Setup 6. Set `QT_ROOT` and
-`VULKAN_SDK` when they are outside the script's standard installation paths. The script enters
-the x64 developer shell itself; hardware availability is still determined at runtime.
+The runner requires Visual Studio 2022 C++ Build Tools/Windows SDK. CI uses `-Bootstrap` to
+provision missing build dependencies: embedded Python 3.12.10, pip 25.1.1, CMake 3.31.6,
+Ninja 1.11.1.4, aqtinstall 3.3.0, Qt 6.8.3 `msvc2022_64` (including Multimedia, WebEngine,
+WebSockets and image-format plugins), Vulkan SDK 1.4.363.0 and Inno Setup 6.7.3. Downloaded
+Python/pip/Vulkan/Inno installers or archives are SHA-256 checked. The ignored
+`build/windows-x64/toolchain/` cache survives job cleanup; the Vulkan SDK installer requires an
+account permitted to install SDKs. Existing SDKs can be selected with `QT_ROOT` and `VULKAN_SDK`.
+Without `-Bootstrap`, preinstall CMake >=3.28, Ninja, those Qt/Vulkan SDKs and Inno Setup 6.
+The script enters the x64 developer shell itself; hardware remains detected at runtime.
 
 From an x64 VS developer shell:
 
@@ -757,3 +761,30 @@ MSVC runtime DLLs rather than requiring an administrator to install the runtime.
 removes installed application files; projects and preferences remain outside the installation.
 Packages are unsigned local acceptance artifacts. Signing, clean-machine qualification and
 redistribution/license-notice review remain release gates.
+
+## Combined output and capture-recovery acceptance
+
+`test_windows_product <renderer.exe> --combined-short` runs a 45-second live HDMI pilot;
+`--combined-soak` runs the same workload for 1,800 seconds. Both share one H.264/AAC encode
+between local RTMP and MP4, retain live preview traffic and an independently presented projector,
+fade between two live scenes and resize the projector repeatedly. The harness forcibly terminates
+only its own renderer's verified source-worker child, then requires a missing-picture interval
+followed by recovered live frames within 15 seconds. Output must continue throughout recovery.
+The long mode repeats this at five-minute intervals. Neither capture's detected input timing nor
+the 1920x1080/60 output target is changed.
+
+Acceptance requires zero missed output slots/encode lag, all encoded RTMP video packets and the
+recorded video packets, monotonic A/V packet timestamps with bounded gaps, and less than 100 ms
+A/V timestamp-span difference. It then decodes the entire MP4 video and audio to end of stream,
+verifies frame count/resolution and requires non-silent audio. Packet-clock continuity does not
+establish physical lip sync without an input timing reference.
+
+The initial pilot (`combined-pilot.log`, `combined-pilot-render.log`) passed with **2,702 frames**
+in both outputs, **zero missed slots/encode lag**, eight scene changes/projector resizes and one
+successful capture recovery. Main-thread rendering averaged **1.939 ms**. Timestamp-span
+difference was -20.000 ms (RTMP), -19.979 ms (MP4); independent packet inspection
+(`pilot-clock-continuity.log`) found maximum video/audio steps of 16.69 / 21.33 ms. Full decode
+retained every video frame and non-silent audio. Local installer acceptance
+(`installer-acceptance.log`, `installer-installed-ui.log`, `installer-install.log`,
+`installer-upgrade.log`, `installer-uninstall.log`) passed initial install, SDK-free workspace,
+same-version reinstall and uninstall; a user-created file survived reinstall and uninstall.

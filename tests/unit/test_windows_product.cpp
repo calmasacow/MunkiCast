@@ -26,11 +26,89 @@ extern "C" {
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <wrl/client.h>
+#include <tlhelp32.h>
 using Microsoft::WRL::ComPtr;
 
 namespace {
 std::filesystem::path renderer;
 unsigned capture_seconds = 3;
+bool combined_capture = false;
+
+struct PacketTimeline {
+    std::uint64_t packets = 0;
+    std::int64_t first = AV_NOPTS_VALUE, end = AV_NOPTS_VALUE, last = AV_NOPTS_VALUE;
+    std::int64_t largest_step = 0;
+    bool monotonic = true;
+
+    void add(const AVPacket& packet, AVRational time_base) {
+        if (packet.pts == AV_NOPTS_VALUE) {
+            monotonic = false;
+            return;
+        }
+        const auto time = av_rescale_q(packet.pts, time_base, {1, 1000000000});
+        const auto duration = av_rescale_q(packet.duration, time_base, {1, 1000000000});
+        if (!packets)
+            first = time;
+        else {
+            monotonic = monotonic && time > last;
+            largest_step = std::max(largest_step, time - last);
+        }
+        last = time;
+        end = time + duration;
+        ++packets;
+    }
+};
+
+struct StreamTimeline {
+    PacketTimeline video, audio;
+};
+
+StreamTimeline packet_timeline(const std::string& path) {
+    AVFormatContext* file = nullptr;
+    REQUIRE(avformat_open_input(&file, path.c_str(), nullptr, nullptr) >= 0);
+    REQUIRE(avformat_find_stream_info(file, nullptr) >= 0);
+    auto* packet = av_packet_alloc();
+    REQUIRE(packet);
+    StreamTimeline result;
+    while (av_read_frame(file, packet) >= 0) {
+        const auto* stream = file->streams[packet->stream_index];
+        if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+            result.video.add(*packet, stream->time_base);
+        if (stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+            result.audio.add(*packet, stream->time_base);
+        av_packet_unref(packet);
+    }
+    av_packet_free(&packet);
+    avformat_close_input(&file);
+    return result;
+}
+
+void restart_capture_worker(DWORD renderer_pid) {
+    lipc::Resource snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)};
+    REQUIRE(snapshot.valid());
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof entry;
+    for (BOOL found = Process32FirstW(snapshot.get(), &entry); found;
+         found = Process32NextW(snapshot.get(), &entry)) {
+        if (entry.th32ParentProcessID != renderer_pid ||
+            _wcsicmp(entry.szExeFile, L"munkicast-source.exe"))
+            continue;
+        lipc::Resource child{
+            OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
+                        entry.th32ProcessID)};
+        std::array<wchar_t, 32768> path{};
+        DWORD size = static_cast<DWORD>(path.size());
+        if (!child.valid() || !QueryFullProcessImageNameW(child.get(), 0, path.data(), &size) ||
+            !std::filesystem::equivalent(std::filesystem::path(std::wstring(path.data(), size)),
+                                         renderer.parent_path() / L"munkicast-source.exe"))
+            continue;
+        REQUIRE(TerminateProcess(child.get(), 77));
+        REQUIRE(WaitForSingleObject(child.get(), 5000) == WAIT_OBJECT_0);
+        return;
+    }
+    REQUIRE_MSG(false, "Capture child not found for renderer {}", renderer_pid);
+}
+
 munkicast::rhi::VkCtxPtr native_device;
 
 lcomp::PreviewEvent until(lcomp::PreviewLink& link, lcomp::PreviewEvent::Kind kind) {
@@ -616,6 +694,66 @@ static void elgato_product_capture() {
     output.audio_encode = audio.id;
     output.destination.kind = ldoc::DestinationKind::File;
     project.outputs.push_back(output);
+    std::future<StreamTimeline> receiver;
+    std::string stream_url;
+    auto stream_output = output;
+    stream_output.id = ldoc::Id::generate();
+    if (combined_capture) {
+        stream_output.enabled = true;
+        stream_output.destination.kind = ldoc::DestinationKind::Rtmp;
+        project.outputs.push_back(stream_output);
+        auto alternate = project.scenes.front();
+        alternate.id = ldoc::Id::generate();
+        alternate.name = "Second live scene";
+        alternate.roots.front().id = ldoc::Id::generate();
+        alternate.roots.front().transform.scale = {.9, .9};
+        project.scenes.push_back(alternate);
+        project.decks.front().transition = "transition.fade";
+        project.decks.front().transition_ms = 250;
+        QTcpServer reservation;
+        REQUIRE(reservation.listen(QHostAddress::LocalHost, 0));
+        stream_url =
+            "rtmp://127.0.0.1:" + std::to_string(reservation.serverPort()) + "/live/combined";
+        reservation.close();
+        const auto receive_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(capture_seconds + 90);
+        receiver = std::async(std::launch::async, [stream_url, receive_deadline] {
+            auto* input = avformat_alloc_context();
+            if (!input)
+                throw std::runtime_error("Cannot allocate RTMP receiver");
+            input->interrupt_callback = {
+                [](void* value) {
+                    return std::chrono::steady_clock::now() >=
+                                   *static_cast<const std::chrono::steady_clock::time_point*>(value)
+                               ? 1
+                               : 0;
+                },
+                const_cast<void*>(static_cast<const void*>(&receive_deadline))};
+            AVDictionary* options = nullptr;
+            av_dict_set(&options, "listen", "1", 0);
+            av_dict_set(&options, "listen_timeout", "30", 0);
+            const auto opened = avformat_open_input(&input, stream_url.c_str(), nullptr, &options);
+            av_dict_free(&options);
+            if (opened < 0) {
+                avformat_close_input(&input);
+                throw std::runtime_error("RTMP receiver failed to open");
+            }
+            auto* packet = av_packet_alloc();
+            StreamTimeline result;
+            if (packet)
+                while (av_read_frame(input, packet) >= 0) {
+                    const auto* stream = input->streams[packet->stream_index];
+                    if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+                        result.video.add(*packet, stream->time_base);
+                    if (stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+                        result.audio.add(*packet, stream->time_base);
+                    av_packet_unref(packet);
+                }
+            av_packet_free(&packet);
+            avformat_close_input(&input);
+            return result;
+        });
+    }
     auto pair = lipc::Channel::pair();
     REQUIRE(pair);
     auto child = lcomp::spawn_renderer(renderer, pair->second.take_socket());
@@ -664,6 +802,12 @@ static void elgato_product_capture() {
     request.path.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
     std::printf("Elgato 1920x1080@60: starting recording\n");
     std::fflush(stdout);
+    if (combined_capture) {
+        lcomp::RecordRequest stream{true, video.id, stream_url, stream_output.id};
+        REQUIRE(link.send_record(stream));
+        const auto streaming = until(link, lcomp::PreviewEvent::Kind::Record).record;
+        REQUIRE_MSG(streaming.running && streaming.streaming, "{}", streaming.error);
+    }
     REQUIRE(link.send_record(request));
     const auto started = until(link, lcomp::PreviewEvent::Kind::Record).record;
     REQUIRE_MSG(started.running, "{}", started.error);
@@ -678,6 +822,29 @@ static void elgato_product_capture() {
         return std::pair{ticks(kernel), ticks(user)};
     };
     const auto cpu_started = renderer_cpu();
+    if (combined_capture) {
+        REQUIRE(link.send_projector(
+            QJsonDocument(QJsonObject{{"id", 1},
+                                      {"canvas", QString::fromStdString(canvas.id.to_string())},
+                                      {"fullscreen", false},
+                                      {"screen", ""}})
+                .toJson(QJsonDocument::Compact)
+                .toStdString()));
+        const auto state = until(link, lcomp::PreviewEvent::Kind::Projector).projector;
+        REQUIRE_MSG(QJsonDocument::fromJson(QByteArray::fromStdString(state))
+                        .object()["error"]
+                        .toString()
+                        .isEmpty(),
+                    "{}", state);
+    }
+    unsigned changes = 0, restarts = 0, recoveries = 0, resizes = 0;
+    bool recovering = false, recovery_saw_gap = false;
+    const auto interval = std::chrono::seconds(capture_seconds > 120 ? 30 : 5);
+    auto next_scene = std::chrono::steady_clock::now() + interval;
+    auto next_restart =
+        std::chrono::steady_clock::now() + interval * (capture_seconds > 120 ? 10 : 3);
+    auto recovery_deadline = std::chrono::steady_clock::time_point::max();
+    auto next_progress = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     // Keep preview/status traffic active as in the real workspace, alongside full-rate output.
     REQUIRE(link.refresh(960));
     std::size_t previews = 0;
@@ -689,13 +856,25 @@ static void elgato_product_capture() {
     while (std::chrono::steady_clock::now() < record_until) {
         const auto event = link.receive(100);
         REQUIRE(event);
+        if (recovering)
+            REQUIRE_MSG(std::chrono::steady_clock::now() < recovery_deadline,
+                        "Live capture did not recover within 15 seconds");
         if (!*event)
             continue;
         const auto& value = **event;
         REQUIRE(value.kind != lcomp::PreviewEvent::Kind::Fault);
         REQUIRE(value.kind != lcomp::PreviewEvent::Kind::PeerGone);
         if (value.kind == lcomp::PreviewEvent::Kind::Frame) {
-            REQUIRE(value.frame.status == lcomp::PictureStatus::Complete);
+            if (recovering && value.frame.status != lcomp::PictureStatus::Complete)
+                recovery_saw_gap = true;
+            if (value.frame.status == lcomp::PictureStatus::Complete && recovering &&
+                recovery_saw_gap) {
+                recovering = false;
+                ++recoveries;
+                std::printf("Combined capture recovered %u/%u\n", recoveries, restarts);
+                std::fflush(stdout);
+            }
+            REQUIRE(recovering || value.frame.status == lcomp::PictureStatus::Complete);
             ++previews;
             last_render = {value.frame.render_ns, value.frame.rendered_frames};
             if (!first_render)
@@ -707,7 +886,60 @@ static void elgato_product_capture() {
             preview_after = std::max(preview_after + std::chrono::milliseconds(33),
                                      std::chrono::steady_clock::now());
             std::this_thread::sleep_until(preview_after);
-            if (std::chrono::steady_clock::now() < record_until)
+            const auto now = std::chrono::steady_clock::now();
+            bool changed = false;
+            if (combined_capture && now >= next_scene &&
+                now + std::chrono::seconds(2) < record_until) {
+                ++changes;
+                project.decks.front().program_scene = project.scenes[changes % 2].id;
+                next_scene += interval;
+                REQUIRE(link.send_project(project, 960));
+                changed = true;
+
+                struct Search {
+                    DWORD pid;
+                    HWND window = nullptr;
+                } search{child->id};
+
+                EnumWindows(
+                    [](HWND window, LPARAM opaque) -> BOOL {
+                        auto& found = *reinterpret_cast<Search*>(opaque);
+                        DWORD pid = 0;
+                        GetWindowThreadProcessId(window, &pid);
+                        wchar_t title[64]{};
+                        GetWindowTextW(window, title, 64);
+                        if (pid == found.pid && std::wstring_view(title) == L"MunkiCast Projector")
+                            found.window = window;
+                        return TRUE;
+                    },
+                    reinterpret_cast<LPARAM>(&search));
+                if (search.window) {
+                    REQUIRE(SetWindowPos(search.window, nullptr, 100, 100, changes % 2 ? 800 : 960,
+                                         changes % 2 ? 450 : 540, SWP_NOZORDER | SWP_NOACTIVATE));
+                    ++resizes;
+                }
+            }
+            if (combined_capture && now >= next_restart &&
+                now + std::chrono::seconds(20) < record_until) {
+                restart_capture_worker(child->id);
+                ++restarts;
+                recovering = true;
+                recovery_saw_gap = false;
+                recovery_deadline = now + std::chrono::seconds(15);
+                next_restart += interval * (capture_seconds > 120 ? 10 : 3);
+                std::printf("Combined capture restart %u\n", restarts);
+                std::fflush(stdout);
+            }
+            if (combined_capture && now >= next_progress) {
+                std::printf("Combined progress: elapsed=%.1f previews=%zu scenes=%u restarts=%u "
+                            "recovered=%u resizes=%u\n",
+                            double(capture_seconds) -
+                                std::chrono::duration<double>(record_until - now).count(),
+                            previews, changes, restarts, recoveries, resizes);
+                std::fflush(stdout);
+                next_progress += std::chrono::seconds(30);
+            }
+            if (now < record_until && !changed)
                 REQUIRE(link.refresh(960));
         }
     }
@@ -718,6 +950,10 @@ static void elgato_product_capture() {
                     double(last_render.first - first_render->first) /
                         double(last_render.second - first_render->second) / 1e6);
     request.start = false;
+    if (combined_capture) {
+        request.encode = ldoc::Id::nil();
+        request.output = ldoc::Id::nil();
+    }
     REQUIRE(link.send_record(request));
     auto stopped = until(link, lcomp::PreviewEvent::Kind::Record).record;
     while (!stopped.control_reply)
@@ -736,6 +972,33 @@ static void elgato_product_capture() {
     std::fflush(stdout);
     REQUIRE_MSG(stopped.frames >= capture_seconds * 59,
                 "Expected at least 59 fps: frames={} seconds={}", stopped.frames, capture_seconds);
+    if (combined_capture) {
+        const auto streamed = receiver.get();
+        const auto recorded = packet_timeline(request.path);
+        std::printf("Combined result: encoded=%llu streamed=%llu recorded=%llu changes=%u "
+                    "restarts=%u recoveries=%u resizes=%u\n",
+                    static_cast<unsigned long long>(stopped.frames),
+                    static_cast<unsigned long long>(streamed.video.packets),
+                    static_cast<unsigned long long>(recorded.video.packets), changes, restarts,
+                    recoveries, resizes);
+        REQUIRE(stopped.missed == 0 && stopped.encode_lag == 0);
+        REQUIRE(streamed.video.packets == stopped.frames);
+        REQUIRE(recorded.video.packets + 2 >= stopped.frames);
+        REQUIRE(restarts > 0 && recoveries == restarts && changes > 0 && resizes > 0);
+        for (const auto& [label, timeline] : {std::pair{"RTMP", streamed}, {"MP4", recorded}}) {
+            REQUIRE(timeline.video.monotonic && timeline.audio.monotonic &&
+                    timeline.audio.packets > 0);
+            CHECK(timeline.video.largest_step <= 34000000);
+            CHECK(timeline.audio.largest_step <= 50000000);
+            const double drift_ms = double((timeline.audio.end - timeline.audio.first) -
+                                           (timeline.video.end - timeline.video.first)) /
+                                    1e6;
+            std::printf("Combined %s timestamp-span drift_ms=%.3f audio_packets=%llu\n", label,
+                        drift_ms, static_cast<unsigned long long>(timeline.audio.packets));
+            CHECK(std::abs(drift_ms) < 100);
+        }
+        std::fflush(stdout);
+    }
     link.quit();
     REQUIRE(child->wait(5000));
     ComPtr<IMFSourceReader> reader;
@@ -1199,8 +1462,19 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (argc == 3 && (std::string_view(argv[2]) == "--capture-card" ||
-                      std::string_view(argv[2]) == "--capture-soak")) {
-        if (std::string_view(argv[2]) == "--capture-soak") capture_seconds = 120;
+                      std::string_view(argv[2]) == "--capture-soak" ||
+                      std::string_view(argv[2]) == "--combined-short" ||
+                      std::string_view(argv[2]) == "--combined-soak")) {
+        if (std::string_view(argv[2]) == "--capture-soak")
+            capture_seconds = 120;
+        if (std::string_view(argv[2]) == "--combined-short") {
+            combined_capture = true;
+            capture_seconds = 45;
+        }
+        if (std::string_view(argv[2]) == "--combined-soak") {
+            combined_capture = true;
+            capture_seconds = 1800;
+        }
         ltest::registry().clear();
         ltest::registry().push_back({"elgato_product_capture", elgato_product_capture});
     }
