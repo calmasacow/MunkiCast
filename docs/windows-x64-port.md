@@ -732,7 +732,7 @@ or hardware/driver failure. HDR and other-platform runtime acceptance remain def
 The GitLab `windows-x64` job targets the existing `windows` runner tag. It runs
 `tools/ci-windows.ps1`: MSVC x64 configure/build with warnings as errors, the full Windows CTest
 suite with a JUnit report, Inno Setup packaging, and an SDK-free portable workspace check.
-Tests and logs are retained for 14 days, together with the installer when compilation succeeds.
+Tests, logs and installer SHA-256 checksums are retained for 14 days. The job builds the installer; the server upload proxy rejects its 116 MB payload, so executable delivery uses the locally validated package.
 Live capture, projector and long soak checks require an interactive hardware session and remain
 explicit diagnostic modes rather than service-session CI requirements.
 
@@ -741,7 +741,7 @@ provision missing build dependencies: embedded Python 3.12.10, pip 25.1.1, CMake
 Ninja 1.11.1.4, aqtinstall 3.3.0, Qt 6.8.3 `msvc2022_64` (including Multimedia, WebEngine,
 WebSockets and image-format plugins), Vulkan SDK 1.4.363.0 and Inno Setup 6.7.3. Downloaded
 Python/pip/Vulkan/Inno installers or archives are SHA-256 checked. The ignored
-`build/windows-x64/toolchain/` cache survives job cleanup; the Vulkan SDK installer requires an
+`build/windows-x64/` incremental build/toolchain cache survives job cleanup; the Vulkan SDK installer requires an
 account permitted to install SDKs. Existing SDKs can be selected with `QT_ROOT` and `VULKAN_SDK`.
 Without `-Bootstrap`, preinstall CMake >=3.28, Ninja, those Qt/Vulkan SDKs and Inno Setup 6.
 The script enters the x64 developer shell itself; hardware remains detected at runtime.
@@ -788,3 +788,61 @@ retained every video frame and non-silent audio. Local installer acceptance
 (`installer-acceptance.log`, `installer-installed-ui.log`, `installer-install.log`,
 `installer-upgrade.log`, `installer-uninstall.log`) passed initial install, SDK-free workspace,
 same-version reinstall and uninstall; a user-created file survived reinstall and uninstall.
+
+The full 1,800-second run (`combined-soak.log`, `combined-soak-render.log`) passed:
+
+- **108,001 encoded frames**, all **108,001 RTMP** and **108,001 MP4** video packets retained.
+- **Zero missed output slots**, **zero encode lag**; 54,542 live preview updates.
+- **59 scene changes/projector resizes**; **five forced capture-worker crashes/recoveries**.
+- Main-thread rendering averaged **1.706 ms**; renderer kernel/user CPU time across all threads
+  averaged 5.985 / 3.126 ms per encoded frame.
+- All 108,001 video frames decoded to end of stream: **338,414,653,440 NV12 bytes**.
+  Audio decoded to end of stream: **691,200,000 float PCM bytes**, peak 1.336019.
+- A/V timestamp-span difference: **-16.000 ms RTMP**, **-16.625 ms MP4**.
+
+Recording: `elgato-01M8ATRPMEA2MSQS3RBN42JBZ7.mp4`. Independent complete-file inspection
+(`combined-soak-clock-continuity.log`) confirmed monotonic timestamps, maximum video/audio
+steps of 16.69 / 21.33 ms, zero initial packet offset and a 16.69 ms final packet-span difference.
+These are output clock measurements; physical input lip sync still needs known flash/beep markers.
+Observed renderer working set stayed around 424–428 MB in the sampled latter portion of the
+run (`combined-soak-process.csv`). A separate direct-card diagnostic then passed three additional
+capture-worker restart cycles at detected 59.940 Hz (`combined-final-reconnect.log`).
+
+The software-only CI worker exposed a separate FFmpeg 7.1 failure path: opening its hardware MF
+encoder with no registered hardware MFT shut Media Foundation down twice, breaking subsequent
+recording/reader calls with `MF_E_SHUTDOWN`. Windows now enumerates H.264 hardware MFTs before
+that open attempt, balancing its own COM/MF references and falling back before entering the
+broken dependency path. The regression check requires MF file creation to remain usable after
+encoder cleanup. The shared native GPU encode path used by the long soak is unchanged.
+`mf-fallback-build.log` and `mf-fallback-ctest.log` validate the fix locally (26/26 passed).
+
+The final post-fix 45-second GPU pilot (`combined-after-fallback.log`) passed all packet/gap
+checks with 2,701 frames in each destination, zero misses/encode lag, eight scene changes/resizes
+and one recovery; both streams decoded completely. Final native SDK-free UI acceptance is
+`combined-package-ui.log`: all 15 source creation/settings flows, actual Elgato selection/live
+pixels, asynchronous projector controls, save/reopen and AAC recording passed from
+`package-combined-qualified`. The final local Windows suite passed 26/26 after the fallback fix.
+
+Final installer compilation and install/uninstall acceptance are recorded in
+`combined-installer-build.log`, `combined-installer-acceptance.log`,
+`combined-installer-install.log` and `combined-installer-uninstall.log`. All four installed
+executable SHA-256 hashes matched the tested build, app-local runtime DLLs were present,
+uninstall removed the application/registration and preserved a user-created file.
+`combined-package-hashes.csv` confirms all four product executables match in each stable launch
+folder (`package`, `package-final`, `package-sources`). The deliverable remains unsigned:
+`build/windows-x64/installer/munkicast-0.0.1-windows-x64-setup.exe`.
+
+Final GitLab acceptance succeeded on commit `8e11c90`:
+[Windows job 473](https://continuum.hosaka-corp.com/munkidev/munkicast/-/jobs/473).
+MSVC warnings-as-errors build passed; CTest reported zero failures (25 passed, the GPU test
+skipped because that service worker has no Vulkan device), Inno Setup compiled the installer,
+the SDK-free portable UI passed and logs/checksums/JUnit uploaded successfully. Local hardware
+acceptance above additionally ran the GPU test and live capture/projector workload. Evidence:
+`windows-ci-473.log`, `windows-ci-473-portable-ui.log`. The local deliverable's SHA-256 is
+`2bef9317fc70352728a7dfd62e9d33a31feaa5d6a719b9dee4ed03314f769290`
+(116,391,943 bytes), recorded in `combined-installer-artifact.json`.
+
+Deferred acceptance: HDR requires hardware; physical lip-sync calibration requires an input
+with known audiovisual timing markers; signing/redistribution review and an independent clean
+Windows machine remain public-release gates. This machine's SDR 1080p60 workload and automated
+Windows CI are qualified as recorded above.
