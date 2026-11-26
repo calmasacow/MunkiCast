@@ -13,22 +13,22 @@ $toolchain = "$repoDirectory/build/windows-x64/toolchain"
 if ($Bootstrap) {
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    if (!(Test-Path -LiteralPath "$toolchain/python/Scripts/python.exe")) {
-        $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
-        if ($pythonCommand) { $pythonBase = $pythonCommand.Source }
-        else {
-            [void](New-Item -ItemType Directory -Force -Path $toolchain)
-            $pythonInstaller = "$toolchain/python-installer.exe"
-            Invoke-WebRequest -UseBasicParsing -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' -OutFile $pythonInstaller
-            if ((Get-FileHash -LiteralPath $pythonInstaller -Algorithm SHA256).Hash -ne '67B5635E80EA51072B87941312D00EC8927C4DB9BA18938F7AD2D27B328B95FB') { throw 'Python checksum mismatch' }
-            $install = Start-Process -FilePath $pythonInstaller -ArgumentList @('/quiet', 'InstallAllUsers=0', "TargetDir=`"$toolchain/python-base`"", 'Include_launcher=0', 'Include_test=0', 'PrependPath=0') -WindowStyle Hidden -Wait -PassThru
-            if ($install.ExitCode) { throw "Python installation failed: $($install.ExitCode)" }
-            $pythonBase = "$toolchain/python-base/python.exe"
-        }
-        & $pythonBase -m venv "$toolchain/python"
-        if ($LASTEXITCODE) { throw 'Cannot create CI Python environment' }
+    [void](New-Item -ItemType Directory -Force -Path $toolchain)
+    # Embedded Python works under service accounts without an MSI or registry installation.
+    if (!(Test-Path -LiteralPath "$toolchain/python/python.exe")) {
+        $pythonArchive = "$toolchain/python.zip"
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip' -OutFile $pythonArchive
+        if ((Get-FileHash -LiteralPath $pythonArchive -Algorithm SHA256).Hash -ne '4ACBED6DD1C744B0376E3B1CF57CE906F9DC9E95E68824584C8099A63025A3C3') { throw 'Python checksum mismatch' }
+        Expand-Archive -LiteralPath $pythonArchive -DestinationPath "$toolchain/python"
     }
-    $python = "$toolchain/python/Scripts/python.exe"
+    $python = "$toolchain/python/python.exe"
+    if (!(Test-Path -LiteralPath "$toolchain/python/Lib/site-packages/pip/__main__.py")) {
+        $pipArchive = "$toolchain/pip.zip"
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://files.pythonhosted.org/packages/29/a2/d40fb2460e883eca5199c62cfc2463fd261f760556ae6290f88488c362c0/pip-25.1.1-py3-none-any.whl' -OutFile $pipArchive
+        if ((Get-FileHash -LiteralPath $pipArchive -Algorithm SHA256).Hash -ne '2913A38A2ABF4EA6B64AB507BD9E967F3B53DC1EDE74B01B0931E1CE548751AF') { throw 'pip checksum mismatch' }
+        Expand-Archive -LiteralPath $pipArchive -DestinationPath "$toolchain/python/Lib/site-packages"
+    }
+    [IO.File]::WriteAllText("$toolchain/python/python312._pth", "python312.zip`n.`nLib/site-packages`nimport site`n")
     & $python -m pip --disable-pip-version-check install cmake==3.31.6 ninja==1.11.1.4 aqtinstall==3.3.0
     if ($LASTEXITCODE) { throw 'CI build-tool installation failed' }
     $env:PATH = "$toolchain/python/Scripts;$env:PATH"
