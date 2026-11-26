@@ -31,18 +31,19 @@ if ($Bootstrap) {
     [IO.File]::WriteAllText("$toolchain/python/python312._pth", "python312.zip`n.`nLib/site-packages`nimport site`n")
     & $python -m pip --disable-pip-version-check install cmake==3.31.6 ninja==1.11.1.4 aqtinstall==3.3.0
     if ($LASTEXITCODE) { throw 'CI build-tool installation failed' }
-    $env:PATH = "$toolchain/python/Scripts;$env:PATH"
+    $env:PATH = "$toolchain/python;$toolchain/python/Scripts;$env:PATH"
 }
 if (!$env:QT_ROOT) {
     $env:QT_ROOT = @('C:/Qt/6.8.3/msvc2022_64', 'E:/Development/Qt/6.8.3/msvc2022_64') |
         Where-Object { Test-Path -LiteralPath "$_/bin/windeployqt.exe" } | Select-Object -First 1
 }
-if (!$env:QT_ROOT -or !(Test-Path -LiteralPath "$env:QT_ROOT/bin/windeployqt.exe")) {
+if (!$env:QT_ROOT -or !(Test-Path -LiteralPath "$env:QT_ROOT/bin/windeployqt.exe") -or
+    !(Test-Path -LiteralPath "$env:QT_ROOT/plugins/imageformats/qwebp.dll")) {
     if (!$Bootstrap) { throw 'Set QT_ROOT to Qt 6.8.3 msvc2022_64 or use -Bootstrap' }
     $env:QT_ROOT = "$toolchain/Qt/6.8.3/msvc2022_64"
-    if (!(Test-Path -LiteralPath "$env:QT_ROOT/bin/windeployqt.exe")) {
+    if (!(Test-Path -LiteralPath "$env:QT_ROOT/plugins/imageformats/qwebp.dll")) {
         & $python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 --outputdir "$toolchain/Qt" `
-            --modules qtmultimedia qtwebengine qtpositioning qtwebchannel qtwebsockets qtshadertools qtquick3d qtquicktimeline
+            --modules qtmultimedia qtwebengine qtpositioning qtwebchannel qtwebsockets qtshadertools qtquick3d qtquicktimeline qtimageformats
         if ($LASTEXITCODE) { throw 'Qt SDK installation failed' }
     }
 }
