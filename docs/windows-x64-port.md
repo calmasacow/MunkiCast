@@ -726,3 +726,34 @@ This qualifies the previously pending non-silent live-card soak; the concurrent 
 stress results above cover projector creation, twelve resizes and close without missed frames.
 These results describe the tested workloads and hardware, not a guarantee against future overload
 or hardware/driver failure. HDR and other-platform runtime acceptance remain deferred.
+
+## Windows CI and per-user installer
+
+The GitLab `windows-x64` job targets the existing `windows` runner tag. It runs
+`tools/ci-windows.ps1`: MSVC x64 configure/build with warnings as errors, the full Windows CTest
+suite with a JUnit report, Inno Setup packaging, and an SDK-free portable workspace check.
+Tests and logs are retained for 14 days, together with the installer when compilation succeeds.
+Live capture, projector and long soak checks require an interactive hardware session and remain
+explicit diagnostic modes rather than service-session CI requirements.
+
+Runner prerequisites: Visual Studio 2022 C++ Build Tools/Windows SDK, CMake >=3.28, Ninja,
+Qt 6.8.3 `msvc2022_64` (Multimedia, WebEngine, Positioning, WebChannel, WebSockets and their Qt
+dependencies), Vulkan SDK with `glslc` (validated 1.4.363.0), and Inno Setup 6. Set `QT_ROOT` and
+`VULKAN_SDK` when they are outside the script's standard installation paths. The script enters
+the x64 developer shell itself; hardware availability is still determined at runtime.
+
+From an x64 VS developer shell:
+
+```powershell
+tools/package-windows.ps1 -QtDirectory E:/Development/Qt/6.8.3/msvc2022_64 `
+  -Destination E:/Development/munkicast/build/windows-x64/package-release -Installer
+```
+
+The destination must be new. `-InstallerCompiler` can select `ISCC.exe` explicitly. The resulting
+`build/windows-x64/installer/munkicast-0.0.1-windows-x64-setup.exe` installs under the current
+user's LocalAppData Programs directory without elevation, creates a Start menu shortcut and
+offers an optional desktop shortcut. The portable stage and installer include the app-local
+MSVC runtime DLLs rather than requiring an administrator to install the runtime. Uninstall
+removes installed application files; projects and preferences remain outside the installation.
+Packages are unsigned local acceptance artifacts. Signing, clean-machine qualification and
+redistribution/license-notice review remain release gates.

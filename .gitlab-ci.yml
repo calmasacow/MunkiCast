@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+stages: [test]
+
+windows-x64:
+  stage: test
+  tags: [windows]
+  timeout: 2h
+  script:
+    - powershell -NoProfile -ExecutionPolicy Bypass -File tools/ci-windows.ps1
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - build/windows-x64/Testing/
+      - build/windows-x64/*.log
+      - build/windows-x64/installer/*.exe
+    reports:
+      junit: build/windows-x64/ctest.xml
