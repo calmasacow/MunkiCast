@@ -236,7 +236,8 @@ int main(int argc, char** argv) {
         check ? collectionsBase / "collections.json" : config_dir() / "collections.json");
     munkicast::ui::Document::configure(
         parser.isSet(project_opt)
-            ? std::filesystem::path(parser.value(project_opt).toStdString())
+            // Absolute: the collection catalog rejects relative entries, which blocked saving.
+            ? std::filesystem::absolute(parser.value(project_opt).toStdString())
             : (check ? std::filesystem::path{} : munkicast::ui::Document::lastCollection()));
     QTemporaryDir checkPresets;
     const auto preset_path = (check ? std::filesystem::path(checkPresets.path().toStdString())
