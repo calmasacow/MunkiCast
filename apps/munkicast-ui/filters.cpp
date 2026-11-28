@@ -228,9 +228,6 @@ QVariantList Document::filterTypes(const QString& owner) const {
         (source && (source->type == "source.audio-input" || source->type == "source.audio-output"));
     const bool audio = !source || ldoc::has_audio(*source);
     for (const auto& info : lcomp::filter_catalog()) {
-#ifdef __APPLE__
-        if (info.type == "filter.vst") continue;
-#endif
         if ((info.audio && !audio) || (!info.audio && audioOnly))
             continue;
         result.push_back(QVariantMap{{"type", QString::fromStdString(info.type)},

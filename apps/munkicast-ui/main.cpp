@@ -876,11 +876,7 @@ int main(int argc, char** argv) {
                     }
                     QMetaObject::invokeMethod(menu, "close");
                 }
-#ifdef Q_OS_MACOS
-                constexpr bool projectorsSupported = false;
-#else
                 constexpr bool projectorsSupported = true;
-#endif
                 report(opened && (projectorsSupported ? program && modes && staged == studio
                                                      : unavailable && !program && !staged),
                        !projectorsSupported ? "native menus explain that projectors are unavailable" :
@@ -999,6 +995,32 @@ int main(int argc, char** argv) {
             if (!programOverlays.isEmpty()) checkProjectorMenu(programOverlays.front(), false);
             report(!preview.openProjector("", true, false, ""),
                    "native projector API rejects Preview while Studio Mode is disabled");
+#ifdef Q_OS_MACOS
+            {
+                const bool opened = preview.openProjector("", false, false, "");
+                QQuickWindow* projector = nullptr;
+                for (int i = 0; i < 100 && !projector; ++i) {
+                    pump(20);
+                    for (auto* top : QGuiApplication::topLevelWindows())
+                        if (top->objectName() == "projectorWindow" && top->isVisible())
+                            projector = qobject_cast<QQuickWindow*>(top);
+                }
+                bool drawn = false;
+                for (int i = 0; i < 100 && projector && !drawn; ++i) {
+                    pump(20);
+                    const auto image = projector->grabWindow();
+                    drawn = !image.isNull() && image.pixelColor(image.width() / 2, image.height() / 2) != Qt::black;
+                }
+                const auto id = preview.projectors().value(0).toMap().value("id").toInt();
+                preview.closeProjector(id);
+                pump(50);
+                bool closed = preview.projectors().isEmpty();
+                for (auto* top : QGuiApplication::topLevelWindows())
+                    closed = closed && top->objectName() != "projectorWindow";
+                report(opened && projector && drawn && closed,
+                       "a macOS Program projector window shows the canvas and closes");
+            }
+#endif
             document.setDeckTransition(deckId, QStringLiteral("transition.fade"), 300);
             report(!document.hasLiveSource() && !refreshing(),
                    "selecting Fade on static scenes does not continuously refresh");
@@ -3348,12 +3370,7 @@ int main(int argc, char** argv) {
                 const auto previews = collect(dialog, QStringLiteral("filterSourcePreview"));
                 report(previews.size() == 1 && !previews.front()->isVisible(),
                        "audio filter editor does not show video preview");
-                const auto audioFilterCount =
-#ifdef __APPLE__
-                    9;
-#else
-                    10;
-#endif
+                const auto audioFilterCount = 10;
                 report(document.filterTypes(audioOwner).size() == audioFilterCount,
                        "audio source offers the supported audio filters only");
                 dialog->setVisible(false);

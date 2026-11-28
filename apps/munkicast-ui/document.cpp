@@ -2285,6 +2285,11 @@ constexpr FieldSpec kBlackmagic[] = {
 };
 
 constexpr FieldSpec kAudioOutput[] = {
+#ifdef __APPLE__
+    {"", "Captures what macOS plays, except MunkiCast itself. System default captures every "
+         "output. Allow MunkiCast under Screen & System Audio Recording in Privacy & Security.",
+     "note"},
+#endif
     {"device", "Output monitor", "choice", "default"},
     {"", "Captures the selected output's monitor at 48 kHz. Input meters show the signal "
          "before fader changes. Monitor plays locally; avoid monitoring the output being captured.", "note"},
@@ -2558,7 +2563,7 @@ QVariantList Document::sourceTypes() const {
     for (const Entry& e : kTypes) {
 #ifdef __APPLE__
         const std::string_view type{e.id};
-        if (type == "source.blackmagic" || type == "source.audio-output")
+        if (type == "source.blackmagic")
             continue;
 #endif
         QVariantMap m;
@@ -2926,7 +2931,15 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
                 labels["default"] = QStringLiteral("Default (matching capture device)");
             }
             std::string error;
-            for (const auto& device : munkicast::capture::list_audio_devices(error)) {
+#ifdef __APPLE__
+            // Core Audio lists outputs separately; Linux monitors come with the inputs.
+            const auto devices = type == QLatin1String("source.audio-output")
+                                     ? munkicast::capture::list_audio_sinks(error)
+                                     : munkicast::capture::list_audio_devices(error);
+#else
+            const auto devices = munkicast::capture::list_audio_devices(error);
+#endif
+            for (const auto& device : devices) {
                 if (device.monitor != (type == QLatin1String("source.audio-output"))) continue;
                 const auto id = QString::fromStdString(device.id);
                 options.append(id);

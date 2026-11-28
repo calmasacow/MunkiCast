@@ -35,9 +35,8 @@ Implemented paths:
 - A relocatable app/DMG packaging target that includes the workers, Qt, media dependencies,
   FFmpeg and FFprobe. Signing is local ad hoc signing, not Developer ID/notarization.
 
-Blackmagic SDK capture, device audio monitoring, system/browser audio, VST selection and
-projectors remain unavailable in this macOS build. Existing projects retain
-those sources/settings and report unsupported paths. Broader hardware media acceptance and
+Blackmagic SDK capture remains unavailable in this macOS build; existing projects retain those
+sources and report the unsupported path. Broader hardware media acceptance and
 release signing remain later gates.
 
 ## Metal scene composition
@@ -151,6 +150,22 @@ MUNKICAST_TEST_VIDEO_DEVICE='Elgato 4K X' MUNKICAST_TEST_CAPTURE_MODE=2560x1440@
   QT_QPA_PLATFORM=offscreen MUNKICAST_RENDER_BACKEND=gpu build/macos/tests/unit/test_macos_media
 ```
 
+## Audio monitoring, system audio, VST and projectors
+
+- **Monitoring** plays through an AudioQueue at 48 kHz stereo, three 10 ms buffers, to the
+  system default or a chosen output (listed by Core Audio device UID).
+- **Audio Output** sources and **browser audio** use Core Audio process taps (macOS 14.2+),
+  read through a private aggregate device pinned to 48 kHz. The default tap captures every
+  process except the renderer, so monitoring never feeds back; a chosen output taps that device
+  only. A browser source taps its own worker process, silenced locally. Chromium's audio service
+  is kept in-process (`--disable-features=AudioServiceOutOfProcess`) so that tap sees it. Taps
+  need **Screen & System Audio Recording** permission (`NSAudioCaptureUsageDescription`).
+- **VST2** loads `.vst` bundles (the worker resolves `Contents/MacOS/<binary>`). The plug-in
+  must contain an arm64 slice; Intel-only plug-ins report "incompatible". The test fixture is
+  built as a real `.vst` bundle.
+- **Projectors** are UI windows drawing the preview stream at the projector's pixel size, not
+  renderer-owned GPU windows as on Linux. They survive a renderer restart but not a UI crash.
+
 ## Apple hardware encoding
 
 In **Encoder Flow**, select the video encoder, then choose **H.264 (Apple Hardware)** or
@@ -254,7 +269,7 @@ Add **Video Capture**, select **Elgato 4K X**, then select a mode supported by t
 expose HDMI input timing, so automatic signal matching is unavailable; unsupported explicit
 modes fail rather than silently selecting another. Colour conversion uses device metadata.
 **Default (matching capture device)** captures the card's audio. **None** disables it; Audio
-Input can also select a device explicitly. Local audio monitoring remains unavailable.
+Input can also select a device explicitly.
 
 Camera and Microphone permission descriptions are included in the app and capture executable.
 Allow both under **System Settings > Privacy & Security**, then restart MunkiCast if its initial

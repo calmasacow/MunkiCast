@@ -315,7 +315,13 @@ VstInfo vst_probe(const ldoc::Effect& effect) {
     const auto path = filter_text(effect, "path"), chunk = filter_text(effect, "chunk_data");
     const int program = static_cast<int>(filter_number(effect, "program"));
     if (path.empty())
-        return {"Choose a Linux VST2 .so plugin", 0, 0, {}};
+        return {
+#ifdef __APPLE__
+            "Choose a VST2 .vst plugin",
+#else
+            "Choose a Linux VST2 .so plugin",
+#endif
+            0, 0, {}};
     if (!cache.contains(effect.id) && cache.size() >= 4)
         cache.erase(cache.begin());
     auto& entry = cache[effect.id];

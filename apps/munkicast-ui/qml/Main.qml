@@ -102,6 +102,13 @@ Window {
 
     CollectionDialog { id: collectionEditor }
 
+    // macOS projectors are windows of this process (Linux: the renderer owns them).
+    Instantiator {
+        active: Qt.platform.os === "osx"
+        model: Preview.projectorList
+        delegate: ProjectorWindow { required property var modelData; entry: modelData }
+    }
+
     // One of these for the whole shell: it shows itself whenever a cache build runs, wherever
     // the build was started -- the Caching menu, a source row's indicator, or Preferences.
     // z above the workspace, as FiltersDialog does. Parenting to contentItem is not enough:

@@ -87,6 +87,7 @@ qt_add_qml_module(munkicast-ui
     QML_FILES
         qml/AddSourceDialog.qml
         qml/FiltersDialog.qml
+        qml/ProjectorWindow.qml
         qml/FilterSetting.qml
         qml/AudioMixerPanel.qml
         qml/BrowserDockPanel.qml

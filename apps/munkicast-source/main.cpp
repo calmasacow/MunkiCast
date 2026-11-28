@@ -605,6 +605,15 @@ class Content : public QObject {
                 (url.scheme() != "https" && url.scheme() != "http" && url.scheme() != "file"))
                 throw std::runtime_error("browser URL must use http, https or file");
             if (ldoc::has_audio(source)) {
+#ifdef __APPLE__
+                // Chromium plays from this process; tap it, silenced locally (Linux: private sink).
+                std::string audio_error;
+                browser_audio_ = munkicast::capture::AudioCapture::open(
+                    "process:" + std::to_string(getpid()), false,
+                    [this](auto pcm) { append_audio(pcm); }, audio_error);
+                if (!browser_audio_)
+                    qWarning("browser audio: %s", audio_error.c_str());
+#else
                 const std::string sink = "munkicast_browser_" + std::to_string(getpid());
                 std::string audio_error;
                 browser_sink_ = munkicast::capture::AudioSink::open(sink, audio_error);
@@ -615,6 +624,7 @@ class Content : public QObject {
                 }
                 if (!browser_audio_)
                     qWarning("browser audio: %s", audio_error.c_str());
+#endif
             }
             web_ = std::make_unique<QWebEngineView>();
             web_->setAttribute(Qt::WA_TranslucentBackground, flag("transparentBackground", true));
@@ -694,7 +704,12 @@ int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
             qgetenv("QTWEBENGINE_CHROMIUM_FLAGS") +
-                " --disable-gpu --autoplay-policy=no-user-gesture-required");
+                " --disable-gpu --autoplay-policy=no-user-gesture-required"
+#ifdef __APPLE__
+                // Keep Chromium's audio in this process so the browser-source tap can see it.
+                " --disable-features=AudioServiceOutOfProcess"
+#endif
+            );
     QApplication app(argc, argv);
     QImageReader::setAllocationLimit(128);
     Content content;

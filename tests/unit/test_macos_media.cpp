@@ -721,4 +721,64 @@ LTEST_CASE(window_source_renders_through_the_renderer_and_follows_a_resize_when_
     CHECK_MSG(after, "window source stopped drawing after a resize");
 }
 
+namespace {
+/// Waits until `capture` delivers a sample louder than `level`.
+bool hears(std::mutex& mutex, std::condition_variable& ready, const float& peak, float level) {
+    std::unique_lock lock(mutex);
+    return ready.wait_for(lock, std::chrono::seconds(8), [&] { return peak > level; });
+}
+}
+
+LTEST_CASE(monitoring_plays_to_outputs_and_taps_capture_system_and_browser_audio_when_requested) {
+    std::string error;
+    const auto outputs = munkicast::capture::list_audio_sinks(error);
+    CHECK_MSG(error.empty(), "{}", error);
+    for (const auto& output : outputs) CHECK(!output.id.empty() && !output.name.empty() && output.monitor);
+    if (!std::getenv("MUNKICAST_TEST_SYSTEM_AUDIO")) {
+        std::fprintf(stderr, "       system audio acceptance requires MUNKICAST_TEST_SYSTEM_AUDIO=1\n");
+        return;
+    }
+    REQUIRE(!outputs.empty());
+    std::mutex mutex;
+    std::condition_variable ready;
+    float peak = 0;
+    const auto listen = [&](std::span<const float> samples) {
+        std::lock_guard lock(mutex);
+        for (float sample : samples) peak = std::max(peak, std::abs(sample));
+        ready.notify_all();
+    };
+    {   // Monitoring: our own output, heard through a tap on this process.
+        auto monitor = munkicast::capture::AudioMonitor::open(error, outputs.front().id);
+        REQUIRE_MSG(monitor != nullptr, "{}", error);
+        auto tap = munkicast::capture::AudioCapture::open("process:" + std::to_string(::getpid()), false, listen, error);
+        REQUIRE_MSG(tap != nullptr, "{}", error);
+        std::vector<float> tone(4800 * 2);
+        for (int block = 0; block < 40 && peak < 0.1f; ++block) {
+            for (std::size_t i = 0; i < tone.size(); i += 2)
+                tone[i] = tone[i + 1] = 0.25f * std::sin(static_cast<float>(i / 2) * 2 * 3.14159f * 440 / 48000);
+            monitor->write(tone);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        CHECK_MSG(hears(mutex, ready, peak, 0.1f), "monitor tone not heard; peak {}", peak);
+    }
+    peak = 0;
+    {   // System audio: another process playing, caught by the default (global) tap.
+        auto tap = munkicast::capture::AudioCapture::open("default", true, listen, error);
+        REQUIRE_MSG(tap != nullptr, "{}", error);
+        CHECK(std::system("/usr/bin/afplay /System/Library/Sounds/Glass.aiff") == 0);
+        CHECK_MSG(hears(mutex, ready, peak, 0.01f), "system audio not heard; peak {}", peak);
+    }
+    // Browser source: Chromium's WebAudio tone through the source worker into the renderer mix.
+    auto project = red_project();
+    project.sources[0].type = "source.browser";
+    project.sources[0].settings["url"] = std::string{"file://"} + MUNKICAST_IMAGE_FIXTURES + "/browser-tone.html";
+    std::get<ldoc::SourceData>(project.scenes[0].roots[0].data).audio.bus = project.buses[0].id;
+    Renderer renderer;
+    for (int i = 0; i < 300 && renderer.peak < 0.001f; ++i) {
+        (void)renderer.commit(project);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    CHECK_MSG(renderer.peak > 0.001f, "browser audio not mixed; peak {}", renderer.peak);
+}
+
 LTEST_MAIN("macos_media")

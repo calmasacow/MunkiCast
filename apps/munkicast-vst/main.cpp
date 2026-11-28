@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <string>
 #ifdef __APPLE__
+#include <dirent.h>
 #include <thread>
 #include <chrono>
 #else
@@ -120,7 +121,18 @@ int main(int argc, char** argv) {
     ::prctl(PR_SET_PDEATHSIG, SIGKILL);
 #endif
     const int program = std::atoi(argv[2]);
+#ifdef __APPLE__
+    // A .vst bundle is a directory; its executable is the one file in Contents/MacOS.
+    std::string binary = argv[1];
+    if (const auto contents = binary + "/Contents/MacOS"; auto* dir = ::opendir(contents.c_str())) {
+        while (auto* entry = ::readdir(dir))
+            if (entry->d_name[0] != '.') { binary = contents + "/" + entry->d_name; break; }
+        ::closedir(dir);
+    }
+    void* library = ::dlopen(binary.c_str(), RTLD_NOW | RTLD_LOCAL);
+#else
     void* library = ::dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+#endif
     if (!library)
         return 3;
     using Entry = vst2::Effect* (*)(vst2::Callback);

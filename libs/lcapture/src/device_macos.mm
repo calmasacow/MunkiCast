@@ -552,14 +552,23 @@ std::string video_audio_device(const std::string& id, std::string& error) {
         return {};
     }
 }
-struct AudioCapture::State : CaptureSession {};
+namespace detail {
+std::shared_ptr<void> open_audio_tap(const std::string&, AudioCapture::Callback, std::string&);
+}
+struct AudioCapture::State : CaptureSession { std::shared_ptr<void> tap; };
 AudioCapture::AudioCapture(std::unique_ptr<State> state) : state_(std::move(state)) {}
 AudioCapture::~AudioCapture() = default;
 std::unique_ptr<AudioCapture> AudioCapture::open(const std::string& id, bool output, Callback callback,
                                                std::string& error, bool exact_device) {
     error.clear();
     @autoreleasepool { @try {
-        if (output) { error = "System audio capture is unavailable in this macOS build."; return {}; }
+        if (id == "none") { error = "Audio capture is disabled."; return {}; }
+        if (output || id.starts_with("process:")) {
+            auto state = std::make_unique<State>();
+            state->tap = detail::open_audio_tap(id, std::move(callback), error);
+            if (!state->tap) return {};
+            return std::unique_ptr<AudioCapture>(new AudioCapture(std::move(state)));
+        }
         if (id == "none") { error = "Audio capture is disabled."; return {}; }
         AVCaptureDevice* device = nil;
         if (!exact_device && (id.empty() || id == "default")) device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
