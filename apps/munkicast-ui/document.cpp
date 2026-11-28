@@ -2185,8 +2185,8 @@ constexpr FieldSpec kScreen[] = {
 
 constexpr FieldSpec kWindow[] = {
 #ifdef __APPLE__
-    {"", "Capture one window through ScreenCaptureKit, including while it is covered or on "
-         "another Space. Game Capture uses this same path. Resizing the window follows it. Allow "
+    {"", "Capture one window, or a game, through ScreenCaptureKit, including while it is covered "
+         "or on another Space. Resizing the window follows it. Allow "
          "MunkiCast under Screen & System Audio Recording in Privacy & Security. Choose the "
          "window again after the application closes and reopens.", "note"},
 #else
@@ -2563,7 +2563,9 @@ QVariantList Document::sourceTypes() const {
     for (const Entry& e : kTypes) {
 #ifdef __APPLE__
         const std::string_view type{e.id};
-        if (type == "source.blackmagic")
+        // Window Capture already captures games through ScreenCaptureKit; existing Game
+        // Capture sources keep working, they are just not offered twice.
+        if (type == "source.blackmagic" || type == "source.game")
             continue;
 #endif
         QVariantMap m;

@@ -24,6 +24,8 @@ Implemented paths:
   covered, minimised or on another Space. Windows are listed with their title and application;
   the stream runs at up to 120 fps at the window's backing resolution. A resized window reopens
   at its new size within about a second, and a closed window is reported instead of freezing.
+  Window Capture covers games, so Game Capture is not offered on macOS; projects that already
+  have one keep it working through the same path.
 - AVFoundation camera/UVC capture, including Elgato HDMI capture cards, and stereo float audio
   input at 48 kHz. Stable device IDs persist in projects; automatic capture-card audio matching
   uses linked devices or an unambiguous identical device name, never the system microphone.
