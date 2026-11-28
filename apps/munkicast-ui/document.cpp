@@ -2184,8 +2184,15 @@ constexpr FieldSpec kScreen[] = {
 };
 
 constexpr FieldSpec kWindow[] = {
+#ifdef __APPLE__
+    {"", "Capture one window through ScreenCaptureKit, including while it is covered or on "
+         "another Space. Game Capture uses this same path. Resizing the window follows it. Allow "
+         "MunkiCast under Screen & System Audio Recording in Privacy & Security. Choose the "
+         "window again after the application closes and reopens.", "note"},
+#else
     {"", "Capture a window through the Wayland compositor. Game Capture uses this same path. "
          "Choose it again after the application closes and reopens.", "note"},
+#endif
     {"window", "Window", "choice"},
     {"showCursor", "Show the cursor", "bool", "", true},
 };
@@ -2551,9 +2558,7 @@ QVariantList Document::sourceTypes() const {
     for (const Entry& e : kTypes) {
 #ifdef __APPLE__
         const std::string_view type{e.id};
-        if (type == "source.window" || type == "source.game" ||
-            type == "source.blackmagic" ||
-            type == "source.audio-output")
+        if (type == "source.blackmagic" || type == "source.audio-output")
             continue;
 #endif
         QVariantMap m;

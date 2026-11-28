@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <sys/wait.h>
 #include <thread>
+#include <cstring>
 #include <unistd.h>
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -563,6 +564,161 @@ LTEST_CASE(native_capture_card_delivers_through_coremediaio_and_avfoundation_whe
     std::string error;
     CHECK(!VideoCapture::open(selected->path, resolution, rate, "Default", error, cpu));
     CHECK(!error.empty());
+}
+
+namespace {
+/// The window fixture as a child process with a line-based control pipe.
+struct WindowFixture {
+    pid_t pid = -1;
+    FILE* to = nullptr;
+    FILE* from = nullptr;
+    std::string id;
+    WindowFixture(int width, int height) {
+        int in[2], out[2];
+        REQUIRE(::pipe(in) == 0 && ::pipe(out) == 0);
+        pid = ::fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            ::dup2(in[0], 0); ::dup2(out[1], 1);
+            ::close(in[0]); ::close(in[1]); ::close(out[0]); ::close(out[1]);
+            const auto w = std::to_string(width), h = std::to_string(height);
+            ::execl(MUNKICAST_WINDOW_FIXTURE, MUNKICAST_WINDOW_FIXTURE, w.c_str(), h.c_str(), nullptr);
+            ::_exit(127);
+        }
+        ::close(in[0]); ::close(out[1]);
+        to = ::fdopen(in[1], "w");
+        from = ::fdopen(out[0], "r");
+        char line[64] = {};
+        REQUIRE_MSG(std::fgets(line, sizeof line, from) && std::strncmp(line, "ready ", 6) == 0,
+                    "window fixture did not start");
+        id = std::to_string(std::strtol(line + 6, nullptr, 10));
+    }
+    void command(const char* text, const char* expect) {
+        std::fprintf(to, "%s\n", text);
+        std::fflush(to);
+        char line[64] = {};
+        if (expect) REQUIRE(std::fgets(line, sizeof line, from) && std::strncmp(line, expect, std::strlen(expect)) == 0);
+    }
+    void close() {
+        if (pid <= 0) return;
+        command("quit", nullptr);
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        pid = -1;
+    }
+    ~WindowFixture() {
+        if (pid > 0) { ::kill(pid, SIGKILL); ::waitpid(pid, nullptr, 0); }
+        if (to) std::fclose(to);
+        if (from) std::fclose(from);
+    }
+};
+} // namespace
+
+// Opt-in like screen capture: needs Screen Recording permission and a logged-in display.
+LTEST_CASE(window_capture_follows_one_window_through_resize_and_close_when_requested) {
+    using namespace munkicast::capture;
+    if (!std::getenv("MUNKICAST_TEST_SCREEN_CAPTURE")) return;
+    WindowFixture fixture(640, 360);
+    std::string error;
+    // The fixture's window is listed with its title and owning application.
+    std::vector<WlWindowInfo> windows;
+    for (int i = 0; i < 20; ++i) {
+        windows = list_windows(error);
+        if (std::ranges::any_of(windows, [&](const auto& w) { return w.id == fixture.id; })) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    const auto listed = std::ranges::find_if(windows, [&](const auto& w) { return w.id == fixture.id; });
+    REQUIRE_MSG(listed != windows.end(), "fixture window {} not listed: {}", fixture.id, error);
+    CHECK_EQ(listed->title, std::string{"MunkiCast window fixture"});
+    CHECK(!listed->app_id.empty());
+    int width = 0, height = 0;
+    REQUIRE_MSG(window_size(fixture.id, width, height, error), "{}", error);
+    CHECK(width >= 640 && height >= 360);  // Content plus title bar, times the display scale.
+
+    auto capture = ScreenCapture::open(fixture.id, false, error, true);
+    REQUIRE_MSG(capture, "{}", error);
+    CHECK_EQ(static_cast<int>(capture->width()), width);
+    CHECK_EQ(static_cast<int>(capture->height()), height);
+    std::mutex mutex;
+    std::condition_variable ready;
+    int frames = 0;
+    bool magenta = false;
+    capture->start([&](std::vector<std::uint8_t>&& pixels) {
+        std::lock_guard lock(mutex);
+        // Sample the middle of the content area, well below the title bar. Pixels are BGRA.
+        const auto w = capture->width(), h = capture->height();
+        const auto* p = pixels.data() + (static_cast<std::size_t>(h) * 2 / 3 * w + w / 2) * 4;
+        magenta = magenta || (p[0] > 200 && p[1] < 60 && p[2] > 200);
+        ++frames;
+        ready.notify_one();
+    });
+    {
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, std::chrono::seconds(10), [&] { return frames > 0 && magenta; });
+    }
+    REQUIRE_MSG(frames > 0, "no window frames: {}", capture->last_error());
+    CHECK_MSG(magenta, "captured window did not show the fixture's colour");
+    CHECK(!capture->stale());
+
+    // Resizing the window marks the stream stale so the renderer reopens at the new size.
+    fixture.command("size 900 500", "sized");
+    for (int i = 0; i < 50 && !capture->stale(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_MSG(capture->stale(), "resize did not mark the window capture stale");
+    int resized_w = 0, resized_h = 0;
+    REQUIRE(window_size(fixture.id, resized_w, resized_h, error));
+    CHECK(resized_w > width && resized_h > height);
+    capture->stop();
+    capture = ScreenCapture::open(fixture.id, false, error, true);
+    REQUIRE_MSG(capture, "{}", error);
+    CHECK_EQ(static_cast<int>(capture->width()), resized_w);
+
+    // A closed window is reported rather than drawn as a frozen frame.
+    capture->start([](std::vector<std::uint8_t>&&) {});
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    fixture.close();
+    for (int i = 0; i < 50 && !capture->stale(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_MSG(capture->stale(), "closing the window did not mark the capture stale");
+    capture->stop();
+    CHECK(!ScreenCapture::open(fixture.id, false, error, true));
+    CHECK_EQ(error, std::string{"The selected window is no longer open."});
+    // Invalid IDs are errors too, never another window.
+    CHECK(!ScreenCapture::open("not-a-window", false, error, true));
+}
+
+// Opt-in: a Window source draws the window through the real renderer and survives a resize.
+LTEST_CASE(window_source_renders_through_the_renderer_and_follows_a_resize_when_requested) {
+    if (!std::getenv("MUNKICAST_TEST_SCREEN_CAPTURE")) return;
+    WindowFixture fixture(640, 360);
+    auto project = red_project();
+    project.canvases[0].width = 320; project.canvases[0].height = 180;
+    project.sources[0].type = "source.window";
+    project.sources[0].settings = {{"window", fixture.id}, {"showCursor", false}};
+    auto& node = project.scenes[0].roots[0];
+    node.layout.size = {1.0, 1.0};
+    node.layout.fit = ldoc::FitMode::Stretch;
+    Renderer renderer;
+    const auto magenta_centre = [](const lcomp::PreviewFrame& frame) {
+        if (frame.status != lcomp::PictureStatus::Complete || frame.width <= 0) return false;
+        const auto bytes = frame.bytes();
+        // RGBA preview; centre of the lower half sits in the content area.
+        const auto* p = bytes.data() + (static_cast<std::size_t>(frame.height) * 2 / 3 * frame.stride +
+                                        static_cast<std::size_t>(frame.width) / 2 * 4);
+        return p[0] > 200 && p[1] < 60 && p[2] > 200;
+    };
+    bool shown = false;
+    for (int i = 0; i < 100 && !shown; ++i) {
+        shown = magenta_centre(renderer.commit(project));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    REQUIRE_MSG(shown, "window source never drew the fixture window");
+    fixture.command("size 900 500", "sized");
+    // The renderer reopens at the new size within about a second and keeps drawing the window.
+    bool after = false;
+    for (int i = 0; i < 100 && !after; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        after = i > 20 && magenta_centre(renderer.commit(project));
+    }
+    CHECK_MSG(after, "window source stopped drawing after a resize");
 }
 
 LTEST_MAIN("macos_media")

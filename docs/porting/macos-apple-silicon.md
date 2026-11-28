@@ -20,6 +20,10 @@ Implemented paths:
   Worker frames are copied on receipt because Darwin cannot seal their contents against writes.
 - Native open/save/folder dialogs and CoreGraphics display enumeration.
 - ScreenCaptureKit display capture with a visible permission error in Broadcast Stats.
+- Window and Game Capture through ScreenCaptureKit, one window at a time, including while it is
+  covered, minimised or on another Space. Windows are listed with their title and application;
+  the stream runs at up to 120 fps at the window's backing resolution. A resized window reopens
+  at its new size within about a second, and a closed window is reported instead of freezing.
 - AVFoundation camera/UVC capture, including Elgato HDMI capture cards, and stereo float audio
   input at 48 kHz. Stable device IDs persist in projects; automatic capture-card audio matching
   uses linked devices or an unambiguous identical device name, never the system microphone.
@@ -31,8 +35,8 @@ Implemented paths:
 - A relocatable app/DMG packaging target that includes the workers, Qt, media dependencies,
   FFmpeg and FFprobe. Signing is local ad hoc signing, not Developer ID/notarization.
 
-Window/game capture, Blackmagic SDK capture, device audio monitoring, system/browser audio,
-VST selection and projectors remain unavailable in this macOS build. Existing projects retain
+Blackmagic SDK capture, device audio monitoring, system/browser audio, VST selection and
+projectors remain unavailable in this macOS build. Existing projects retain
 those sources/settings and report unsupported paths. Broader hardware media acceptance and
 release signing remain later gates.
 

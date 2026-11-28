@@ -50,6 +50,12 @@ if(APPLE)
         MUNKICAST_RENDER="$<TARGET_FILE:munkicast-render>"
         MUNKICAST_IMAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/images")
     add_dependencies(test_macos_media munkicast-render)
+    add_executable(window_fixture window_fixture.mm)
+    target_compile_options(window_fixture PRIVATE -fobjc-arc)
+    target_link_libraries(window_fixture PRIVATE "-framework AppKit")
+    add_dependencies(test_macos_media window_fixture)
+    target_compile_definitions(test_macos_media PRIVATE
+        MUNKICAST_WINDOW_FIXTURE="$<TARGET_FILE:window_fixture>")
     target_link_options(test_macos_media PRIVATE
         "LINKER:-sectcreate,__TEXT,__info_plist,${PROJECT_SOURCE_DIR}/cmake/CaptureMacOS.plist")
     set_tests_properties(test_macos_media PROPERTIES ENVIRONMENT

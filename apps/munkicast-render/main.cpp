@@ -368,8 +368,13 @@ class Renderer {
         }
         for (const auto& [name, session] : sessions_) {
             std::lock_guard lock(session->mu);
-            if (session->sequence != session->drawn ||
-                (session->retry && std::chrono::steady_clock::now() >= session->retry_at))
+            const bool due = std::chrono::steady_clock::now() >= session->retry_at;
+#ifdef __APPLE__
+            const bool stale = session->capture && session->capture->stale();
+#else
+            const bool stale = false;
+#endif
+            if (session->sequence != session->drawn || ((session->retry || stale) && due))
                 return true;
         }
         return false;
@@ -850,10 +855,26 @@ class Renderer {
         const std::string connector = (window ? "window:" : "screen:") + target +
             (cursor ? ":cursor" : ":bare");
         wanted_.insert(connector);
+        // A window that was resized, closed or lost reopens at its current size, at most once a
+        // second, like the Linux path. A failed open retries on the same schedule.
+        if (auto it = sessions_.find(connector); window && it != sessions_.end()) {
+            auto& existing = *it->second;
+            bool reopen = false;
+            {
+                std::lock_guard lock(existing.mu);
+                const bool due = std::chrono::steady_clock::now() >= existing.retry_at;
+                reopen = due && (existing.retry || (existing.capture && existing.capture->stale()));
+            }
+            if (reopen) { held_.erase(connector); sessions_.erase(it); }
+        }
         if (!sessions_.contains(connector)) {
             auto session = std::make_unique<Session>();
-            if (window) session->error = "Window capture is unavailable in this macOS build.";
-            else session->capture = munkicast::capture::ScreenCapture::open(target, cursor, session->error);
+            if (window && target.empty()) session->error = "Choose a window to capture.";
+            else session->capture = munkicast::capture::ScreenCapture::open(target, cursor, session->error, window);
+            // Next reopen no sooner than a second from now: a failed open retries then, and a
+            // window being dragged larger reopens once a second rather than every frame.
+            session->retry = window && !session->capture;
+            session->retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
             if (session->capture) {
                 session->width = static_cast<int>(session->capture->width());
                 session->height = static_cast<int>(session->capture->height());

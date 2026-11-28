@@ -23,12 +23,5 @@ std::unique_ptr<AudioSink> AudioSink::open(const std::string&, std::string& erro
     error = "Audio monitoring is unavailable in this macOS build.";
     return {};
 }
-std::vector<WlWindowInfo> list_windows(std::string& error) {
-    error = "Window capture is unavailable in this macOS build.";
-    return {};
-}
-bool window_size(const std::string&, int&, int&, std::string& error) {
-    error = "Window capture is unavailable in this macOS build.";
-    return false;
-}
+
 } // namespace munkicast::capture
