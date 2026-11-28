@@ -2865,6 +2865,23 @@ int main(int argc, char** argv) {
             report(clickScene("sceneRow", blueScene, Qt::RightButton) &&
                        document.selectedScene() == blueScene && programSceneFor(mainCanvas) == redScene,
                    "right-click selects a scene for context actions without switching Program");
+            {
+                bool renaming = false;
+                for (auto* menu : collect(window->contentItem(), "sceneMenu")) {
+                    if (!menu->isVisible()) continue;
+                    auto data = menu->property("items");
+                    if (data.metaType() == QMetaType::fromType<QJSValue>()) data = data.value<QJSValue>().toVariant();
+                    const auto rows = data.toList();
+                    if (rows.isEmpty() || rows.front().toMap().value("text") != "Rename scene") continue;
+                    menu->property("items").value<QJSValue>().property(0).property("action").call();
+                    QMetaObject::invokeMethod(menu, "close");
+                    pump(50);
+                    auto* focused = window->activeFocusItem();
+                    renaming = focused && focused->inherits("QQuickTextInput") && focused->isVisible() &&
+                               focused->property("text").toString() == "Click activation blue";
+                }
+                report(renaming, "the scene context menu starts an inline Rename scene");
+            }
             QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
             QCoreApplication::sendEvent(window, &escape);
             workspace.openPanel(QStringLiteral("favourites"));

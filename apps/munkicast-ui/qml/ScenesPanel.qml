@@ -176,6 +176,10 @@ Item {
                     Document.selectSceneOn(panel.canvasId, row.sceneId);
                     const at = mapToItem(sceneMenu, ev.x, ev.y);
                     const rows = [{
+                        text: qsTr("Rename scene"),
+                        checked: false,
+                        action: () => Qt.callLater(mouse.startRename)
+                    }, {
                         text: qsTr("Copy scene"),
                         checked: false,
                         action: () => Document.copyScene(row.sceneId)
@@ -203,7 +207,9 @@ Item {
                     sceneMenu.popup(at.x, at.y, rows);
                 }
                 onDoubleClicked: {
-                    if (mouse.suppressClick) return;
+                    if (!mouse.suppressClick) startRename();
+                }
+                function startRename() {
                     rename.text = row.name;
                     rename.visible = true;
                     rename.forceActiveFocus();
