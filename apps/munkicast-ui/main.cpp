@@ -9937,8 +9937,27 @@ int main(int argc, char** argv) {
                         "../../tests/unit/fixtures/images/alpha-tone.webm").lexically_normal();
                     dialog->setProperty("filePath", QString::fromStdString(clip.string()));
                     dialog->setProperty("stingerName", "UI stinger check");
-                    dialog->setProperty("cutMs", 400);
                     dialog->setProperty("durationMs", 1000);
+                    // Type the cut point and click Add while the field still has focus: the
+                    // draft has to commit on the click, not only on Tab.
+                    QQuickItem* cut_input = nullptr;
+                    for (auto* input : collect(dialog->contentItem(), "numberInput"))
+                        for (auto* up = input->parentItem(); up && !cut_input; up = up->parentItem())
+                            if (up->property("label").toString() == "Cut point") cut_input = input;
+                    report(cut_input != nullptr, "stinger dialog has a Cut point field");
+                    if (cut_input) {
+                        dialog->requestActivate();
+                        QMetaObject::invokeMethod(cut_input, "forceActiveFocus");
+                        settle();
+                        for (const auto key : {Qt::Key_4, Qt::Key_0, Qt::Key_0}) {
+                            const auto ch = QString(QChar(char(key)));
+                            QKeyEvent down(QEvent::KeyPress, key, Qt::NoModifier, ch);
+                            QKeyEvent up(QEvent::KeyRelease, key, Qt::NoModifier, ch);
+                            QCoreApplication::sendEvent(dialog, &down);
+                            QCoreApplication::sendEvent(dialog, &up);
+                        }
+                        settle();
+                    }
                     const auto accept = collect(dialog->contentItem(), "acceptStinger");
                     if (!accept.isEmpty()) {
                         const auto point = accept.front()->mapToScene(QPointF(30, 12));

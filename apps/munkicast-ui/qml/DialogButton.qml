@@ -71,6 +71,8 @@ Rectangle {
         anchors.fill: parent
         hoverEnabled: true
         enabled: button.enabled
-        onClicked: button.clicked()
+        // Take focus first: the field still being typed in loses it, fires editingFinished,
+        // and commits its draft before the click acts on the dialog's values.
+        onClicked: { button.forceActiveFocus(); button.clicked(); }
     }
 }
