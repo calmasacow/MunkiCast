@@ -262,7 +262,13 @@ const std::vector<FilterInfo>& filter_catalog() {
          "VST 2.x Plugin",
          "vst_filter",
          true,
-         {{"path", "Linux plugin (.so)", "text", std::string{}},
+         {{"path",
+#ifdef __APPLE__
+           "Plugin (.vst)",
+#else
+           "Linux plugin (.so)",
+#endif
+           "text", std::string{}},
           integer("program", "Program", 0, 0, 99999),
           {"chunk_data", "Saved plugin state (Base64)", "text", std::string{}}}}};
     return catalog;

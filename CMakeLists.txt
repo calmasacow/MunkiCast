@@ -33,6 +33,7 @@ option(MUNKICAST_SANITIZE   "Enable ASan+UBSan"                   OFF)
 option(MUNKICAST_TSAN       "Enable ThreadSanitizer"              OFF)
 option(MUNKICAST_BUILD_TOOLS "Build spikes and dev tools"         ON)
 option(MUNKICAST_BUILD_TESTS "Build tests"                        ON)
+option(MUNKICAST_MACOS_CORE_ONLY "Build portable project core on macOS" OFF)
 set(MUNKICAST_DEPS "auto" CACHE STRING "Dependency strategy: system|vcpkg|auto")
 option(MUNKICAST_USE_SYSTEM_FFMPEG "Use system FFmpeg instead of the pinned local build" OFF)
 
@@ -48,7 +49,7 @@ if(NOT "${MUNKICAST_CONFIGURED_SYSTEM_FFMPEG}" STREQUAL "${MUNKICAST_USE_SYSTEM_
         CACHE INTERNAL "Last configured FFmpeg selection")
 endif()
 
-if(NOT MUNKICAST_USE_SYSTEM_FFMPEG)
+if(NOT MUNKICAST_USE_SYSTEM_FFMPEG AND NOT MUNKICAST_MACOS_CORE_ONLY)
     set(MUNKICAST_FFMPEG_PREFIX "${CMAKE_SOURCE_DIR}/build/ffmpeg-9.1/prefix")
     if(NOT EXISTS "${MUNKICAST_FFMPEG_PREFIX}/lib/pkgconfig/libavcodec.pc" OR
        NOT EXISTS "${MUNKICAST_FFMPEG_PREFIX}/bin/ffmpeg")
@@ -63,9 +64,34 @@ endif()
 
 include(MunkiCastFlags)
 
+if(MUNKICAST_MACOS_CORE_ONLY)
+    if(NOT APPLE OR NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        message(FATAL_ERROR "MUNKICAST_MACOS_CORE_ONLY requires a native macOS build")
+    endif()
+
+    add_subdirectory(libs/lcore)
+    add_subdirectory(libs/ldoc)
+    add_subdirectory(libs/lipc)
+    add_subdirectory(libs/llayout)
+    add_subdirectory(libs/lsession)
+    add_subdirectory(libs/ltheme)
+
+    if(MUNKICAST_BUILD_TESTS)
+        enable_testing()
+        add_subdirectory(tests/unit)
+    endif()
+    message(STATUS "MunkiCast ${PROJECT_VERSION}: macOS project core only (no applications)")
+    return()
+endif()
+
+if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    include(MunkiCastMacOS)
+    return()
+endif()
+
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR
-        "Only Linux is supported at this stage. macOS and Windows arrive in Phase 3 (see the plan).")
+        "MunkiCast requires Linux or macOS.")
 endif()
 
 if(MUNKICAST_BUILD_TESTS)

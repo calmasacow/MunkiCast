@@ -182,7 +182,7 @@ Item {
                     onToggled: Document.editFilter(dialog.owner, dialog.selected, dialog.current.name, !checked, dialog.current.values)
                 }
                 Text { width: parent.width; wrapMode: Text.WordWrap; text: dialog.current.status || ""; visible: text !== ""; color: Theme.c.textMuted }
-                Text { width: parent.width; wrapMode: Text.WordWrap; visible: dialog.current.type === "filter.vst"; text: qsTr("Linux VST2 (.so). Generic parameter controls; plugin windows are not supported. Adds at least 10 ms audio latency without automatic compensation."); color: Theme.c.textMuted }
+                Text { width: parent.width; wrapMode: Text.WordWrap; visible: dialog.current.type === "filter.vst"; text: (Qt.platform.os === "osx" ? qsTr("VST2 (.vst bundle) built for Apple Silicon or Universal; Intel-only plugins do not load.") : qsTr("Linux VST2 (.so).")) + " " + qsTr("Generic parameter controls; plugin windows are not supported. Adds at least 10 ms audio latency without automatic compensation."); color: Theme.c.textMuted }
                 Text { width: parent.width; wrapMode: Text.WordWrap; visible: dialog.current.type === "filter.hdr-tonemap" || dialog.current.type === "filter.sdr-white"; text: qsTr("These controls map into SDR output. End-to-end HDR output is not supported."); color: Theme.c.textMuted }
                 Text { text: qsTr("No properties available."); visible: (dialog.current.schema || []).length === 0; color: Theme.c.textMuted }
                 ChoiceField {

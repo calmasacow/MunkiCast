@@ -38,6 +38,7 @@ class Preview : public QObject {
 
     /// Bumped when a commit's frames have been copied. The image URL carries it so Qt reloads.
     Q_PROPERTY(int generation READ generation NOTIFY changed)
+    Q_PROPERTY(QVariantList projectorList READ projectors NOTIFY projectorsChanged)
     Q_PROPERTY(bool rendererAttached READ rendererAttached NOTIFY changed)
     /// Whether the renderer is writing a file right now. Reported by the renderer rather than
     /// assumed from the request: the encoder opens over there, and it can fail to.

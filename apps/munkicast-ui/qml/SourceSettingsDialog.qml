@@ -139,6 +139,10 @@ Item {
     function setValue(key, value) {
         const next = Object.assign({}, dialog.pending);
         next[key] = value;
+        // A newly picked capture device starts at its own CoreMediaIO default; the toggle can
+        // still override it before OK.
+        if (key === "device" && next.useCoreMediaIO !== undefined)
+            next.useCoreMediaIO = Document.coreMediaIODefault(String(value));
         dialog.pending = next;
         // Picking a file or a device is the moment to show it, not OK. `refreshPreview` is a
         // no-op when nothing it cares about moved, so this costs nothing on the other keys.

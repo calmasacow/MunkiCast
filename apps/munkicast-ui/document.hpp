@@ -116,6 +116,8 @@ public:
     explicit Document(QObject* parent = nullptr);
     ~Document() override;
     [[nodiscard]] QVariantList countdowns() const;
+    /// Whether a capture device reads through CoreMediaIO by default (external, non-Apple).
+    Q_INVOKABLE bool coreMediaIODefault(const QString& device) const;
     Q_INVOKABLE QVariantList countdownTextSources() const;
     Q_INVOKABLE QVariantList countdownScenes() const;
     Q_INVOKABLE QString addCountdown(const QString& sourceId);

@@ -40,6 +40,14 @@ public:
     static std::unique_ptr<ScreenCapture> open(rhi::VkCtx& device, const std::string& connector,
                                                bool with_cursor, std::string& error, bool window = false);
 
+#ifdef __APPLE__
+    /// A display (its CGDirectDisplayID) or, with `window`, a window (its CGWindowID).
+    static std::unique_ptr<ScreenCapture> open(const std::string& connector, bool with_cursor,
+                                               std::string& error, bool window = false);
+    /// Window captures: the window was resized, closed or lost; reopen at its current size.
+    [[nodiscard]] bool stale() const;
+    [[nodiscard]] std::string last_error() const;
+#endif
     ~ScreenCapture();
     ScreenCapture(const ScreenCapture&) = delete;
     ScreenCapture& operator=(const ScreenCapture&) = delete;

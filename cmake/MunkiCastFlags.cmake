@@ -53,11 +53,13 @@ endif()
 # Split debug info keeps binaries small while staying debuggable with systemd-coredump.
 include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag("-gsplit-dwarf" MUNKICAST_HAS_SPLIT_DWARF)
-if(MUNKICAST_HAS_SPLIT_DWARF AND CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+if(NOT APPLE AND MUNKICAST_HAS_SPLIT_DWARF AND CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     target_compile_options(munkicast_flags INTERFACE -gsplit-dwarf)
 endif()
 
-target_link_options(munkicast_flags INTERFACE
-    LINKER:--build-id
-    LINKER:--as-needed
-)
+if(NOT APPLE)
+    target_link_options(munkicast_flags INTERFACE
+        LINKER:--build-id
+        LINKER:--as-needed
+    )
+endif()

@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "alpha_video.hpp"
+#ifdef __APPLE__
+#include "file_audio.hpp"
+#endif
 #include "decklink.hpp"
 
 #include <QApplication>
@@ -57,6 +60,15 @@ class Content : public QObject {
     /// Settled once per configure so that the size cannot change while it counts.
     std::unique_ptr<QMovie> movie_;
     std::unique_ptr<QAudioBufferOutput> audio_;
+#ifdef __APPLE__
+    std::unique_ptr<FileAudio> file_audio_;
+    bool native_playing_ = false;
+    qint64 native_offset_ = 0;
+    qint64 native_position() const {
+        return native_offset_ + (native_playing_ && media_position_clock_.isValid() ?
+            media_position_clock_.elapsed() : 0);
+    }
+#endif
     std::vector<float> audio_pending_;
     std::mutex audio_mu_;
     std::unique_ptr<munkicast::capture::AudioSink> browser_sink_;
@@ -206,6 +218,10 @@ class Content : public QObject {
     void publish(const QImage& image) {
         valid_ = !image.isNull();
         if (valid_ && !active_ && flag("restartOnActivate", true)) {
+#ifdef __APPLE__
+            native_playing_ = false;
+            native_offset_ = 0;
+#endif
             if (player_) player_->pause();
             if (alpha_) alpha_->pause();
             if (movie_) movie_->setPaused(true);
@@ -285,6 +301,9 @@ class Content : public QObject {
 
     void play_file() try {
         media_position_clock_.invalidate();
+#ifdef __APPLE__
+        file_audio_.reset();
+#endif
         alpha_.reset();
         movie_.reset();
         if (player_)
@@ -339,6 +358,36 @@ class Content : public QObject {
             movie_->start();
             return;
         }
+#ifdef __APPLE__
+        if (!allow_player_) { waiting_for_player_ = true; return; }
+        waiting_for_player_ = false;
+        auto decoded = std::make_unique<AlphaVideo>();
+        if (decoded->open(path, false)) alpha_ = std::move(decoded);
+        const double speed = std::clamp(number("speedPercent", 100), 25, 400) / 100.0;
+        native_playing_ = true;
+        native_offset_ = 0;
+        media_position_clock_.start();
+        auto position = [this, speed] {
+            return static_cast<qint64>(static_cast<double>(native_position()) * speed);
+        };
+        file_audio_.reset();
+        if ((!alpha_ || alpha_->has_audio()) && ldoc::has_audio(source_)) {
+            auto audio = std::make_unique<FileAudio>();
+            if (!audio->open(path, speed, position, [this](auto samples) { append_audio(samples); },
+                             alpha_ ? std::function<void()>{} : finished))
+                throw std::runtime_error("Media audio decoder could not open.");
+            file_audio_ = std::move(audio);
+        }
+        // ponytail: native media uses CPU FFmpeg decoding; add VideoToolbox after pixel parity.
+        if (alpha_) alpha_->start(speed, position, [this](const QImage& image) { publish(image); }, finished);
+        else {
+            if (!file_audio_) throw std::runtime_error("Media file has no supported audio or video.");
+            QImage silence(size_, QImage::Format_RGBA8888);
+            silence.fill(Qt::transparent);
+            publish(silence);
+        }
+        return;
+#else
         if (suffix == "webm") {
             auto alpha = std::make_unique<AlphaVideo>();
             if (alpha->open(path))
@@ -371,6 +420,7 @@ class Content : public QObject {
             alpha_->start(
                 player_->playbackRate(), [this] { return media_position(); },
                 [this](const QImage& image) { publish(image); }, finished);
+#endif
     } catch (const std::exception& error) {
         qWarning("media source: %s", error.what());
         alpha_.reset();
@@ -392,7 +442,9 @@ class Content : public QObject {
         format.setChannelCount(2);
         format.setSampleFormat(QAudioFormat::Float);
         audio_ = std::make_unique<QAudioBufferOutput>(format);
+#ifndef __APPLE__
         player_->setAudioBufferOutput(audio_.get());
+#endif
         connect(player_.get(), &QMediaPlayer::tracksChanged, this, [this] {
             player_->setActiveVideoTrack(alpha_ || player_->videoTracks().isEmpty() ? -1 : 0);
         });
@@ -562,6 +614,10 @@ class Content : public QObject {
         if (active_ == active) return;
         active_ = active;
         if (!flag("restartOnActivate", true)) return;
+#ifdef __APPLE__
+        native_playing_ = active;
+        native_offset_ = 0;
+#endif
         if (active) {
             media_position_clock_.start();
             if (player_) player_->play();
@@ -596,6 +652,10 @@ class Content : public QObject {
                 apply_live(std::move(live), active && !was_active, !active && was_active);
             if (waiting_for_player_ && allow_player_) play_file();
             if (restarted) {
+#ifdef __APPLE__
+                native_playing_ = active_ || !flag("restartOnActivate", true);
+                native_offset_ = 0;
+#endif
                 media_position_clock_.start();
                 if (player_) { player_->setPosition(0); if (active_) player_->play(); }
                 if (alpha_) alpha_->rewind();
@@ -612,6 +672,9 @@ class Content : public QObject {
         countdown_clock_.start();
         alpha_.reset();
         movie_.reset();
+#ifdef __APPLE__
+        file_audio_.reset();
+#endif
         decklink_.reset();
         ++generation_;
         web_frames_.stop();
@@ -668,6 +731,15 @@ class Content : public QObject {
                 (url.scheme() != "https" && url.scheme() != "http" && url.scheme() != "file"))
                 throw std::runtime_error("browser URL must use http, https or file");
             if (ldoc::has_audio(source)) {
+#ifdef __APPLE__
+                // Chromium plays from this process; tap it, silenced locally (Linux: private sink).
+                std::string audio_error;
+                browser_audio_ = munkicast::capture::AudioCapture::open(
+                    "process:" + std::to_string(getpid()), false,
+                    [this](auto pcm) { append_audio(pcm); }, audio_error);
+                if (!browser_audio_)
+                    qWarning("browser audio: %s", audio_error.c_str());
+#else
                 const std::string sink = "munkicast_browser_" + std::to_string(getpid());
                 std::string audio_error;
                 browser_sink_ = munkicast::capture::AudioSink::open(sink, audio_error);
@@ -678,6 +750,7 @@ class Content : public QObject {
                 }
                 if (!browser_audio_)
                     qWarning("browser audio: %s", audio_error.c_str());
+#endif
             }
             web_ = std::make_unique<QWebEngineView>();
             web_->setAttribute(Qt::WA_TranslucentBackground, flag("transparentBackground", true));
@@ -769,7 +842,12 @@ int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
             qgetenv("QTWEBENGINE_CHROMIUM_FLAGS") +
-                " --disable-gpu --autoplay-policy=no-user-gesture-required");
+                " --disable-gpu --autoplay-policy=no-user-gesture-required"
+#ifdef __APPLE__
+                // Keep Chromium's audio in this process so the browser-source tap can see it.
+                " --disable-features=AudioServiceOutOfProcess"
+#endif
+            );
     QApplication app(argc, argv);
     QImageReader::setAllocationLimit(128);
     Content content;

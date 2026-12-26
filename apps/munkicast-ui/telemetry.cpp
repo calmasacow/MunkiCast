@@ -13,6 +13,10 @@
 #include <dlfcn.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/resource.h>
+#endif
 
 namespace munkicast::ui {
 
@@ -172,6 +176,13 @@ void Telemetry::sample() {
 }
 
 void Telemetry::read_cpu() {
+#ifdef __APPLE__
+    rusage usage{};
+    if (::getrusage(RUSAGE_SELF, &usage) != 0) return;
+    const std::uint64_t ticks = static_cast<std::uint64_t>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000 +
+        static_cast<std::uint64_t>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec);
+    constexpr long hz = 1000000;
+#else
     QFile stat{QStringLiteral("/proc/self/stat")};
     if (!stat.open(QIODevice::ReadOnly))
         return;
@@ -197,8 +208,9 @@ void Telemetry::read_cpu() {
         return;
 
     const std::uint64_t ticks = utime + stime;
-    const std::int64_t now_ms = QDateTime::currentMSecsSinceEpoch();
     const long hz = ::sysconf(_SC_CLK_TCK);
+#endif
+    const std::int64_t now_ms = QDateTime::currentMSecsSinceEpoch();
 
     if (last_cpu_wall_ms_ != 0 && now_ms > last_cpu_wall_ms_ && hz > 0) {
         const double elapsed_s = static_cast<double>(now_ms - last_cpu_wall_ms_) / 1000.0;
@@ -213,6 +225,18 @@ void Telemetry::read_cpu() {
 /// The machine, from the aggregate line of /proc/stat. Idle is `idle + iowait`: a disk-bound
 /// recording is not CPU load, and counting iowait as busy would read 100% while the cores wait.
 void Telemetry::read_system_cpu() {
+#ifdef __APPLE__
+    host_cpu_load_info_data_t load{};
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    const auto host = mach_host_self();
+    const auto status = host_statistics(host, HOST_CPU_LOAD_INFO,
+        reinterpret_cast<host_info_t>(&load), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (status != KERN_SUCCESS) return;
+    std::uint64_t total = 0;
+    for (const auto ticks : load.cpu_ticks) total += ticks;
+    const std::uint64_t idle = load.cpu_ticks[CPU_STATE_IDLE];
+#else
     QFile stat{QStringLiteral("/proc/stat")};
     if (!stat.open(QIODevice::ReadOnly))
         return;
@@ -234,6 +258,7 @@ void Telemetry::read_system_cpu() {
         if (i == 4 || i == 5)
             idle += value;
     }
+#endif
     const std::uint64_t busy = total - idle;
     if (last_system_total_ != 0 && total > last_system_total_) {
         const double span = static_cast<double>(total - last_system_total_);
@@ -246,6 +271,15 @@ void Telemetry::read_system_cpu() {
 }
 
 void Telemetry::read_memory() {
+#ifdef __APPLE__
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        memory_bytes_ = info.resident_size;
+        memory_ok_ = true;
+    }
+#else
     QFile status{QStringLiteral("/proc/self/status")};
     if (!status.open(QIODevice::ReadOnly))
         return;
@@ -268,6 +302,7 @@ void Telemetry::read_memory() {
         }
         return;
     }
+#endif
 }
 
 void Telemetry::read_disk() {

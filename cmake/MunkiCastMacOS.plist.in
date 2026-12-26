@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-FileCopyrightText: MunkiCast contributors -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
+<key>CFBundleName</key><string>MunkiCast</string>
+<key>NSCameraUsageDescription</key><string>MunkiCast captures video from your selected camera or HDMI capture device.</string>
+<key>NSMicrophoneUsageDescription</key><string>MunkiCast captures audio from your selected microphone or HDMI capture device.</string>
+<key>NSAudioCaptureUsageDescription</key><string>MunkiCast captures system audio, browser source audio and the output you choose.</string>
+<key>NSCameraUseExternalDeviceType</key><true/>
+<key>CFBundleExecutable</key><string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleVersion</key><string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
+<key>CFBundleShortVersionString</key><string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
+<key>LSMinimumSystemVersion</key><string>${CMAKE_OSX_DEPLOYMENT_TARGET}</string>
+</dict></plist>

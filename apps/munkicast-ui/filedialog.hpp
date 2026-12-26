@@ -42,7 +42,9 @@ class FileDialog : public QObject {
   private:
     QString choose(const QString& title, const QString& currentPath, bool imagesOnly,
                    bool directory, bool save);
+#ifndef __APPLE__
     Q_SLOT void portalResponse(uint response, const QVariantMap& results);
+#endif
 
     QString last_error_;
     /// Set for the duration of one `pickMany`.

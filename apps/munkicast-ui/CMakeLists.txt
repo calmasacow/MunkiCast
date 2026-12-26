@@ -12,8 +12,11 @@
 # desktop portal's OpenFile, and this machine's portal config sends that to Omanta. Qt's own
 # dialog is not used. Widgets is here for QColorDialog, which the colour field opens. That
 # dialog already has the picker and the custom-colour slots, so they are not rebuilt here.
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core DBus Gui Multimedia Network Qml Quick QuickControls2 QuickShapes Widgets WebEngineQuick)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Multimedia Network Qml Quick QuickControls2 QuickShapes Widgets WebEngineQuick)
 
+if(NOT APPLE)
+    find_package(Qt6 REQUIRED COMPONENTS DBus)
+endif()
 qt_standard_project_setup(REQUIRES 6.5)
 
 qt_add_executable(munkicast-ui
@@ -69,6 +72,19 @@ qt_add_executable(munkicast-ui
     workspace.hpp
 )
 
+if(APPLE)
+    set_target_properties(munkicast-ui PROPERTIES
+        MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/cmake/MunkiCastMacOS.plist.in"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.munkicast.Studio"
+        MACOSX_BUNDLE_BUNDLE_NAME "MunkiCast"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+    install(TARGETS munkicast-ui BUNDLE DESTINATION .)
+    install(TARGETS munkicast-render munkicast-source munkicast-vst
+        RUNTIME DESTINATION munkicast-ui.app/Contents/MacOS)
+endif()
+
 # The QML files live in qml/ rather than beside the C++; QTP0004 generates the extra qmldir
 # that makes a subdirectory a proper part of the module.
 # NoticeLog is a QML-side singleton: a rolling record of everything the shell has said, which
@@ -84,6 +100,7 @@ qt_add_qml_module(munkicast-ui
     QML_FILES
         qml/AddSourceDialog.qml
         qml/FiltersDialog.qml
+        qml/ProjectorWindow.qml
         qml/FilterSetting.qml
         qml/AudioMixerPanel.qml
         qml/BrowserDockPanel.qml
@@ -195,7 +212,7 @@ target_link_libraries(munkicast-ui PRIVATE
     munkicast::lsession
     munkicast::ltheme
     Qt6::Network
-    Qt6::DBus
+    $<$<NOT:$<BOOL:${APPLE}>>:Qt6::DBus>
     # Review playback on the Media and Edit tabs. Not the program path: a file being looked
     # at has none of a live feed's frame deadlines, and routing it through the renderer would
     # make a preview depend on a pipeline that may not be attached.

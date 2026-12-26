@@ -606,6 +606,14 @@ bool Preview::openProjector(const QString& canvasId, bool preview, bool fullscre
         report(QStringLiteral("Invalid projector canvas or monitor."));
         return false;
     }
+#ifdef __APPLE__
+    // ponytail: macOS projectors are UI windows drawing the preview stream (sized by
+    // requestSize) rather than renderer-owned GPU windows; port projectors.cpp to CAMetalLayer
+    // if a projector must survive a UI crash or skip the CPU readback.
+    projectors_.append(QVariantMap{{"id", int(next_projector_++)}, {"canvas", key}, {"preview", preview},
+                                   {"fullscreen", fullscreen}, {"screen", screen}, {"active", true}});
+    emit projectorsChanged();
+#else
     queueProjector(QJsonDocument(QJsonObject{{"id", int(next_projector_++)},
                                              {"canvas", key},
                                              {"preview", preview},
@@ -613,16 +621,27 @@ bool Preview::openProjector(const QString& canvasId, bool preview, bool fullscre
                                              {"screen", screen}})
                        .toJson(QJsonDocument::Compact));
     projector_poll_->start();
+#endif
     return true;
 }
 
 void Preview::closeProjector(int id) {
+#ifdef __APPLE__
+    projectors_.removeIf([id](const QVariant& entry) { return entry.toMap().value("id").toInt() == id; });
+    emit projectorsChanged();
+#else
     if (id > 0)
         queueProjector(QJsonDocument(QJsonObject{{"close", id}}).toJson(QJsonDocument::Compact));
+#endif
 }
 
 void Preview::closeProjectors() {
+#ifdef __APPLE__
+    projectors_.clear();
+    emit projectorsChanged();
+#else
     queueProjector(R"({"closeAll":true})");
+#endif
 }
 
 void Preview::queueProjector(const QByteArray& request) {
@@ -1564,8 +1583,10 @@ void Preview::lose(const QString& why) {
     link_->record_request.reset();
     link_->projector_requests.clear();
     projector_poll_->stop();
+#ifndef __APPLE__  // macOS projectors are UI windows; they outlive a renderer restart.
     projectors_.clear();
     emit projectorsChanged();
+#endif
     link_->alive = false;
     link_->in_flight = false;
     link_->have_pending = false;
