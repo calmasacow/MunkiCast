@@ -123,9 +123,41 @@ class Content : public QObject {
     /// Once in a while whatever happens, so a paint nobody told us about is not lost for good.
     QTimer web_idle_;
     bool web_ready_ = false, web_grabbing_ = false;
+    /// The loaded page has put a frame on screen. Before that a grab is the blank view, and
+    /// would go to air as one.
+    bool web_painted_ = false;
 
+    /// Asks the page, in a script world its own code cannot see, whether two animation frames
+    /// have passed since it loaded: the second starts once the first has been drawn. A page that
+    /// never says so is shown after a second all the same.
+    void await_first_paint(std::uint64_t generation, std::chrono::steady_clock::time_point give_up) {
+        if (generation != generation_ || !web_ || !web_ready_)
+            return;
+        web_->page()->runJavaScript(
+            QStringLiteral("(()=>{const w=window;if(w.munkicastDrawn===undefined){"
+                           "w.munkicastDrawn=false;requestAnimationFrame(()=>"
+                           "requestAnimationFrame(()=>{w.munkicastDrawn=true;}));}"
+                           "return w.munkicastDrawn;})()"),
+            QWebEngineScript::ApplicationWorld,
+            [this, generation, give_up](const QVariant& drawn) {
+                if (generation != generation_ || !web_ || !web_ready_ || web_painted_)
+                    return;
+                const auto now = std::chrono::steady_clock::now();
+                if (!drawn.toBool() && now < give_up) {
+                    QTimer::singleShot(8, this, [this, generation, give_up] {
+                        await_first_paint(generation, give_up);
+                    });
+                    return;
+                }
+                web_painted_ = true;
+                // One more frame for the picture to reach the view from Chromium.
+                web_due_ = now + web_period();
+                web_frames_.setInterval(web_period());
+                web_frames_.start();
+            });
+    }
     void take_web_picture() {
-        if (!web_ || !web_ready_)
+        if (!web_ || !web_ready_ || !web_painted_)
             return;
         web_grabbing_ = true;
         publish(web_->grab().toImage());
@@ -141,7 +173,7 @@ class Content : public QObject {
         if (event->type() == QEvent::ChildAdded) {
             auto* child = static_cast<QChildEvent*>(event)->child();
             child->installEventFilter(this);
-        } else if (event->type() == QEvent::Paint && web_ready_ && !web_grabbing_ &&
+        } else if (event->type() == QEvent::Paint && web_painted_ && !web_grabbing_ &&
                    !web_frames_.isActive()) {
             // Not from inside the paint: `grab` paints the same widget again.
             const auto now = std::chrono::steady_clock::now();
@@ -904,7 +936,7 @@ class Content : public QObject {
         ++generation_;
         web_frames_.stop();
         web_idle_.stop();
-        web_ready_ = false;
+        web_ready_ = web_painted_ = false;
         web_.reset();
         browser_audio_.reset();
 #ifndef _WIN32
@@ -1031,6 +1063,9 @@ class Content : public QObject {
                              lcomp::timer_flag(live_, "autoPlay")))
                             send_command("play");
                     }
+                    web_painted_ = false;
+                    await_first_paint(generation_, std::chrono::steady_clock::now() +
+                                                       std::chrono::seconds(1));
                     web_idle_.start();
                 } else {
                     web_frames_.stop();
