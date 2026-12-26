@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: MunkiCast contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Reuse the LGPL FFmpeg DLLs shipped with the supported Qt SDK. Fetch public headers only.
+# Playback and recording both ask for it, and there is one of it.
+include_guard(GLOBAL)
 include(FetchContent)
 FetchContent_Declare(windows_ffmpeg_headers
     URL https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/refs/tags/n7.1
