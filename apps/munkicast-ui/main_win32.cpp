@@ -3,9 +3,11 @@
 #include "assetcache.hpp"
 #include "connectors.hpp"
 #include "document.hpp"
+#include "graphics.hpp"
 #include "ldoc/json.hpp"
 #include "ldoc/project_io.hpp"
 #include "mcpserver.hpp"
+#include "onair.hpp"
 #include "preferences.hpp"
 #include "preview.hpp"
 #include "replaywebsocket.hpp"
@@ -214,6 +216,16 @@ int main(int argc, char** argv) {
     QObject::connect(&theme, &munkicast::ui::Theme::notice, &app, say);
     QObject::connect(&document, &munkicast::ui::Document::notice, &app, say);
     QObject::connect(&preview, &munkicast::ui::Preview::notice, &app, say);
+
+    // Reopen the project that was open at close, as the Linux shell does.
+    if (!check && !parser.isSet(project_opt)) {
+        const QVariantList recent = document.recentProjects();
+        const QString last =
+            recent.isEmpty() ? QString{}
+                             : recent.front().toMap().value(QStringLiteral("path")).toString();
+        if (!last.isEmpty() && QFileInfo::exists(last))
+            document.openProject(last);
+    }
     auto* websocket =
         engine.singletonInstance<munkicast::ui::WebsocketServer*>("MunkiCast", "WebsocketServer");
     if (!websocket)
@@ -284,6 +296,22 @@ int main(int argc, char** argv) {
                          preview.publish(document.projectForBindings());
                          follow_live();
                      });
+    // Playing a graphic, and saving a new version of one, change what the renderer has to do and
+    // nothing in the document.
+    auto* on_air = engine.singletonInstance<munkicast::ui::OnAir*>("MunkiCast", "OnAir");
+    auto* graphics_tab =
+        engine.singletonInstance<munkicast::ui::Graphics*>("MunkiCast", "Graphics");
+    if (on_air && graphics_tab) {
+        const auto republish = [&preview, &document, follow_live] {
+            preview.publish(document.projectForBindings());
+            follow_live();
+        };
+        QObject::connect(on_air, &munkicast::ui::OnAir::commanded, &app, republish);
+        QObject::connect(on_air, &munkicast::ui::OnAir::notice, &app, say);
+        QObject::connect(graphics_tab, &munkicast::ui::Graphics::published, &app, republish);
+        QObject::connect(graphics_tab, &munkicast::ui::Graphics::published, on_air,
+                         &munkicast::ui::OnAir::changed);
+    }
     preview.publish(document.projectForBindings());
     // Nothing is saved while recording or streaming (or about to); a save asked for meanwhile
     // runs once both have stopped.
@@ -298,6 +326,11 @@ int main(int argc, char** argv) {
                      [&document] { document.flushSaves(); });
     follow_live();
 
+    // Connected before the load, so a QML error says what was wrong and not only that it failed.
+    QObject::connect(&engine, &QQmlEngine::warnings, &app, [](const QList<QQmlError>& warnings) {
+        for (const QQmlError& error : warnings)
+            std::fprintf(stderr, "qml: %s\n", qPrintable(error.toString()));
+    });
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/MunkiCast/qml/Main.qml")));
 
     if (engine.rootObjects().isEmpty())
@@ -316,6 +349,8 @@ int main(int argc, char** argv) {
          {"preferences", preferences},
          {"shortcuts", &shortcuts},
          {"cache", cache},
+         {"graphics", graphics_tab},
+         {"onair", on_air},
          {"theme", &theme},
          {"connectors", document.connectors()},
          {"websocket", websocket},

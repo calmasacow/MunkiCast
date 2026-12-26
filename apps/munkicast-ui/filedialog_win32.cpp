@@ -9,6 +9,19 @@ QString FileDialog::pick(const QString& title, const QString& path, bool images)
     return choose(title, path, images, false, false);
 }
 
+QStringList FileDialog::pickMany(const QString& title, const QString& path,
+                                 const QStringList& suffixes) {
+    last_error_.clear();
+    QStringList patterns;
+    for (const QString& suffix : suffixes)
+        patterns.append(QStringLiteral("*.") + suffix);
+    const QString filter =
+        patterns.isEmpty()
+            ? QString{}
+            : tr("Media (%1);;All files (*)").arg(patterns.join(QLatin1Char(' ')));
+    return QFileDialog::getOpenFileNames(nullptr, title, path, filter);
+}
+
 QString FileDialog::directory(const QString& title, const QString& path) {
     return choose(title, path, false, true, false);
 }

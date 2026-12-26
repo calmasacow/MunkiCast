@@ -12,6 +12,16 @@ QString FileDialog::pick(const QString& title, const QString& path, bool images)
     return QFileDialog::getOpenFileName(nullptr, title, path,
         images ? tr("Images (*.png *.jpg *.jpeg *.webp);;All files (*)") : QString{});
 }
+QStringList FileDialog::pickMany(const QString& title, const QString& path,
+                                 const QStringList& suffixes) {
+    last_error_.clear();
+    QStringList patterns;
+    for (const QString& suffix : suffixes)
+        patterns.append(QStringLiteral("*.") + suffix);
+    return QFileDialog::getOpenFileNames(nullptr, title, path,
+        patterns.isEmpty() ? QString{}
+                           : tr("Media (%1);;All files (*)").arg(patterns.join(QLatin1Char(' '))));
+}
 QString FileDialog::directory(const QString& title, const QString& path) {
     last_error_.clear();
     return QFileDialog::getExistingDirectory(nullptr, title, path);
