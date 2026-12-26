@@ -92,8 +92,8 @@ Item {
             objectName: "editIndexRow"
             width: list.width
             height: 20
-            color: Edit.selection.includes(row.modelData.id) ? "#4a4a50"
-                 : row.index % 2 ? "#242428" : "transparent"
+            color: Edit.selection.includes(row.modelData.id) ? Theme.c.panelHeaderActive
+                 : row.index % 2 ? Qt.alpha(Theme.c.text, 0.03) : "transparent"
             Row {
                 x: 4
                 Repeater {

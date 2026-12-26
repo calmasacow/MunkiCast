@@ -41,7 +41,7 @@ Item {
             text: flag.letter
             font.pixelSize: 9
             font.weight: Font.DemiBold
-            color: flag.on ? "#16161a" : Theme.c.textMuted
+            color: flag.on ? Theme.c.window : Theme.c.textMuted
         }
     }
     MouseArea {

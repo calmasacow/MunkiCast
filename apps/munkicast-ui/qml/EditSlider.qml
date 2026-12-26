@@ -53,7 +53,7 @@ Item {
         width: 10
         height: 10
         radius: 5
-        color: mouse.pressed || mouse.containsMouse ? "#ffffff" : "#c4c4ca"
+        color: mouse.pressed || mouse.containsMouse ? Theme.c.accent : Theme.c.text
     }
     MouseArea {
         id: mouse

@@ -154,7 +154,7 @@ Item {
             visible: tools.searching
             height: 18
             radius: 2
-            color: "#1b1b1f"
+            color: Theme.c.window
             border.width: search.activeFocus ? 1 : 0
             border.color: Theme.c.accent
 
@@ -222,7 +222,7 @@ Item {
         signal asked(var item, var event)
         width: parent ? parent.width : 0
         height: 20
-        color: place.current ? "#19191c" : placeMouse.containsMouse ? "#333338" : "transparent"
+        color: place.current ? Theme.c.panelHeaderActive : placeMouse.containsMouse ? Qt.alpha(Theme.c.text, 0.08) : "transparent"
         EditIcon {
             x: 6 + place.depth * 10
             anchors.verticalCenter: parent.verticalCenter
@@ -236,7 +236,7 @@ Item {
                       rightMargin: 4; verticalCenter: parent.verticalCenter }
             text: place.name
             font.pixelSize: 11
-            color: place.current ? "#ffffff" : Theme.c.text
+            color: Theme.c.text
             elide: Text.ElideRight
         }
         Text {
@@ -244,7 +244,7 @@ Item {
             anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
             text: place.count >= 0 ? place.count : ""
             font.pixelSize: 10
-            color: "#77777d"
+            color: Theme.c.textMuted
         }
         MouseArea {
             id: placeMouse
@@ -343,7 +343,7 @@ Item {
                     Rectangle {
                         anchors.fill: parent
                         radius: 3
-                        color: tileMouse.containsMouse ? "#3a3a40" : "transparent"
+                        color: tileMouse.containsMouse ? Qt.alpha(Theme.c.text, 0.08) : "transparent"
                     }
 
                     // A folder, drawn: two rectangles say it as well as any picture.
@@ -359,20 +359,20 @@ Item {
                             width: 22
                             height: 8
                             radius: 2
-                            color: "#7d828c"
+                            color: Qt.tint(Theme.c.textMuted, Qt.alpha(Theme.c.window, 0.25))
                         }
                         Rectangle {
                             anchors.bottom: parent.bottom
                             width: parent.width
                             height: 33
                             radius: 2
-                            color: "#8f95a1"
+                            color: Theme.c.textMuted
                         }
                         Text {
                             anchors { right: parent.right; bottom: parent.bottom; margins: 3 }
                             text: tile.modelData.items
                             font.pixelSize: 9
-                            color: "#26262a"
+                            color: Theme.c.window
                         }
                     }
 
@@ -534,7 +534,7 @@ Item {
                     width: parent.width - 10
                     height: parent.height - 24
                     clip: true
-                    color: "#141416"
+                    color: Theme.c.window
 
                     Image {
                         id: strip
@@ -553,13 +553,13 @@ Item {
                     Rectangle {
                         width: Math.max(0, (poster.width - strip.frame) / 2)
                         height: parent.height
-                        color: "#141416"
+                        color: Theme.c.window
                     }
                     Rectangle {
                         anchors.right: parent.right
                         width: Math.max(0, (poster.width - strip.frame) / 2)
                         height: parent.height
-                        color: "#141416"
+                        color: Theme.c.window
                     }
                     EditIcon {
                         anchors.centerIn: parent
@@ -567,7 +567,7 @@ Item {
                         // A note for sound; anything else is on its way.
                         readonly property bool sound: /\.(wav|mp3|flac|aac|m4a|ogg|opus|aiff?)$/i.test(gtile.path)
                         name: sound ? "note" : "pool"; size: 20
-                        color: sound ? "#4b9368" : "#3f3f45"
+                        color: sound ? Theme.c.good : Theme.c.textMuted
                     }
                     Rectangle {
                         visible: gridMouse.containsMouse && strip.status === Image.Ready
@@ -591,7 +591,7 @@ Item {
                     color: "transparent"
                     visible: gtile.current || gridMouse.containsMouse
                     border.width: gtile.current ? 2 : 1
-                    border.color: gtile.current ? Theme.c.accent : "#8a8a90"
+                    border.color: gtile.current ? Theme.c.accent : Theme.c.textMuted
                 }
                 Text {
                     anchors { top: poster.bottom; topMargin: 4; horizontalCenter: parent.horizontalCenter }
@@ -634,9 +634,9 @@ Item {
 
                 width: ListView.view.width
                 height: 20
-                color: Edit.source.path === file.path ? "#4a4a50"
-                     : fileMouse.containsMouse ? "#333338"
-                     : file.index % 2 ? "#242428" : "transparent"
+                color: Edit.source.path === file.path ? Theme.c.panelHeaderActive
+                     : fileMouse.containsMouse ? Qt.alpha(Theme.c.text, 0.08)
+                     : file.index % 2 ? Qt.alpha(Theme.c.text, 0.03) : "transparent"
 
                 Text {
                     anchors { left: parent.left; leftMargin: 10; right: length.left; rightMargin: 6
@@ -885,7 +885,7 @@ Item {
             objectName: "timelineRow"
             width: ListView.view.width
             height: 22
-            color: row.modelData.open ? "#4a4a50" : mouse.containsMouse ? "#333338" : "transparent"
+            color: row.modelData.open ? Theme.c.panelHeaderActive : mouse.containsMouse ? Qt.alpha(Theme.c.text, 0.08) : "transparent"
 
             EditIcon {
                 id: film

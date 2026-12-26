@@ -5,6 +5,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Shapes
+import MunkiCast
 
 /// The Edit page's icons, all of them, drawn on a 16 by 16 grid.
 ///
@@ -15,7 +16,7 @@ Item {
     id: icon
 
     required property string name
-    property color color: "white"
+    property color color: Theme.c.text
     property real size: 16
 
     readonly property var shapes: ({

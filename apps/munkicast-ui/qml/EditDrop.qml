@@ -24,7 +24,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         radius: 2
-        color: drop.boxed ? "#1b1b1f" : Theme.c.text
+        color: drop.boxed ? Theme.c.window : Theme.c.text
         opacity: drop.boxed ? 1 : mouse.containsMouse ? 0.07 : 0
     }
     Text {

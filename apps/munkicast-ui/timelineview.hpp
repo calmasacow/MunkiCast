@@ -53,6 +53,12 @@ class TimelineView : public QQuickPaintedItem {
     Q_PROPERTY(bool showWaveforms MEMBER waveforms_ WRITE setWaveforms NOTIFY optionsChanged)
 
 public:
+    /// What it is painted in, all of it out of the theme.
+    struct Ink {
+        QColor ground, lane, lane_line, grid, ruler, tick, text, dim, picked, outline, good, bad;
+        QColor video, audio, title, generator, adjustment, compound, disabled;
+    };
+
     explicit TimelineView(QQuickItem* parent = nullptr);
 
     void paint(QPainter* painter) override;
@@ -171,7 +177,8 @@ private:
     void paintLane(QPainter& p, const Lane& lane);
     void paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& clip);
     void paintPictures(QPainter& p, const ldoc::Clip& clip, const QRectF& body);
-    void paintWave(QPainter& p, const ldoc::Clip& clip, const QRectF& body);
+    void paintWave(QPainter& p, const ldoc::Clip& clip, const QRectF& body,
+                   const QColor& colour);
     void paintTransition(QPainter& p, const Lane& lane, const ldoc::Clip& clip);
     void paintEdges(QPainter& p, const Lane& lane);
 
@@ -184,6 +191,7 @@ private:
     std::optional<double> divider_share_;
     double video_scroll_ = 0.0;
     double audio_scroll_ = 0.0;
+    Ink ink_;
     std::vector<Lane> lanes_;
     bool thumbnails_ = true;
     bool waveforms_ = true;

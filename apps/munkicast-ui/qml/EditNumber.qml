@@ -27,7 +27,7 @@ Rectangle {
     implicitWidth: 58
     implicitHeight: 18
     radius: 2
-    color: "#1b1b1f"
+    color: Theme.c.window
     border.width: entry.visible || mouse.pressed ? 1 : 0
     border.color: Theme.c.accent
     clip: true

@@ -47,7 +47,7 @@ Column {
             width: 16
             height: 9
             radius: 4.5
-            color: "#1b1b1f"
+            color: Theme.c.window
             Rectangle {
                 x: section.on ? 8 : 1
                 anchors.verticalCenter: parent.verticalCenter

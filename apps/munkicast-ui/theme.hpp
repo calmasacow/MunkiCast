@@ -30,9 +30,6 @@ class Theme : public QObject {
     QML_SINGLETON
 
     Q_PROPERTY(QVariantMap c READ colors NOTIFY changed)
-    /// The editing room: a neutral grey in place of the desktop's colours, because what is
-    /// being judged there is colour, and a tinted wall tints the picture.
-    Q_PROPERTY(bool room READ room WRITE setRoom NOTIFY changed)
     Q_PROPERTY(QString name READ name NOTIFY changed)
     Q_PROPERTY(bool dark READ dark NOTIFY changed)
     Q_PROPERTY(QString source READ source NOTIFY changed)
@@ -42,9 +39,7 @@ public:
 
     static Theme* create(QQmlEngine*, QJSEngine*) { return new Theme; }
 
-    [[nodiscard]] QVariantMap colors() const { return room_ ? room_colors_ : colors_; }
-    [[nodiscard]] bool room() const { return room_; }
-    void setRoom(bool on);
+    [[nodiscard]] QVariantMap colors() const { return colors_; }
     [[nodiscard]] QString name() const { return name_; }
     [[nodiscard]] bool dark() const { return palette_.dark(); }
     [[nodiscard]] QString source() const { return QString::fromStdString(palette_.source()); }
@@ -62,8 +57,6 @@ private:
 
     ltheme::Palette palette_ = ltheme::Palette::fallback();
     QVariantMap colors_;
-    QVariantMap room_colors_;
-    bool room_ = false;
     QString name_ = QStringLiteral("built-in");
 
     QFileSystemWatcher watcher_;

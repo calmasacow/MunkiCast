@@ -657,7 +657,7 @@ FocusScope {
             width: said.implicitWidth + 12
             height: 20
             radius: 3
-            color: "#e6101014"
+            color: Qt.alpha(Theme.c.window, 0.92)
             border.color: Theme.c.border
 
             Text {
@@ -812,11 +812,6 @@ FocusScope {
                         onReleased: Edit.endGesture()
                     }
                 }
-            }
-            CheckLabel {
-                text: qsTr("Neutral grey page")
-                checked: panel.options.grey !== false
-                onToggled: Preferences.setEditPage("grey", panel.options.grey === false)
             }
             CheckLabel {
                 text: qsTr("Tabs on the viewers and timeline")

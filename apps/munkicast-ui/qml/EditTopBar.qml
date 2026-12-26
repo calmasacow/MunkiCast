@@ -66,7 +66,7 @@ Rectangle {
                           verticalCenter: parent.verticalCenter }
                 height: 4
                 radius: 2
-                color: "#1b1b1f"
+                color: Theme.c.window
                 Rectangle {
                     width: parent.width * (working.job ? working.job.progress : 0)
                     height: 4

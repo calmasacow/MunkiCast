@@ -6,6 +6,7 @@
 #include "clipart.hpp"
 #include "edit.hpp"
 #include "editconvert.hpp"
+#include "theme.hpp"
 
 #include <QCursor>
 #include <QFileInfo>
@@ -42,47 +43,44 @@ constexpr double kEdgeSlack = 7.0;
 constexpr double kMinScale = 0.002;
 constexpr double kMaxScale = 60.0;
 
-// The editing room's colours: a neutral grey that says nothing about the pictures on it, and
-// one colour for each kind of thing a clip can be.
-const QColor kGround{0x20, 0x20, 0x24};
-const QColor kLane{0x26, 0x26, 0x2B};
-const QColor kLaneLine{0x18, 0x18, 0x1B};
-const QColor kGrid{0x2F, 0x2F, 0x35};
-const QColor kRulerGround{0x25, 0x25, 0x2A};
-const QColor kTick{0x55, 0x55, 0x5D};
-const QColor kText{0xC9, 0xC9, 0xCE};
-const QColor kDim{0x86, 0x86, 0x8E};
-const QColor kPicked{0xE8, 0x4B, 0x3C};
-const QColor kVideoClip{0x3F, 0x73, 0xA3};
-const QColor kAudioClip{0x2B, 0x6B, 0x4C};
-const QColor kTitleClip{0xB3, 0xA5, 0x85};
-const QColor kGeneratorClip{0x8C, 0x7A, 0xA8};
-const QColor kAdjustmentClip{0x6E, 0x74, 0x7C};
-const QColor kCompoundClip{0x4C, 0x85, 0x8F};
-const QColor kDisabled{0x4A, 0x4A, 0x50};
-const QColor kWave{0xBF, 0xE6, 0xCF};
-const QColor kTrimmable{0x9B, 0xD6, 0x4A};
+/// So much of `b` in `a`: 0 is all `a`, 1 is all `b`.
+QColor mixed(const QColor& a, const QColor& b, double share) {
+    const auto part = [share](int x, int y) { return int(std::lround(x + (y - x) * share)); };
+    return QColor(part(a.red(), b.red()), part(a.green(), b.green()), part(a.blue(), b.blue()));
+}
+
+QColor faint(QColor colour, int alpha) {
+    colour.setAlpha(alpha);
+    return colour;
+}
 
 QColor rgb(std::uint32_t packed) { return QColor::fromRgb(QRgb(packed & 0xFFFFFF)); }
 
-QColor colour_of(const ldoc::Clip& clip, const ldoc::Track& track) {
+QColor colour_of(const TimelineView::Ink& ink, const ldoc::Clip& clip, const ldoc::Track& track) {
     if (!clip.enabled || !track.enabled)
-        return kDisabled;
+        return ink.disabled;
     if (clip.color)
         return rgb(clip.color);
     if (track.color)
         return rgb(track.color);
     if (clip.generator == "timeline")
-        return kCompoundClip;
+        return ink.compound;
     if (track.kind == TrackKind::Audio)
-        return kAudioClip;
+        return ink.audio;
     if (clip.generator == "text" || clip.generator == "graphic")
-        return kTitleClip;
+        return ink.title;
     if (clip.generator == "adjustment")
-        return kAdjustmentClip;
+        return ink.adjustment;
     if (!clip.is_media())
-        return kGeneratorClip;
-    return kVideoClip;
+        return ink.generator;
+    return ink.video;
+}
+
+/// Round a clip, on whole pixels.
+QRectF outline(const QRectF& whole) {
+    const double left = std::round(whole.left());
+    return QRectF(left, whole.top(), std::max(1.0, std::round(whole.right()) - left - 1.0),
+                  whole.height() - 1.0);
 }
 
 QFont small_font(int pixels, bool bold = false) {
@@ -122,6 +120,40 @@ void TimelineView::componentComplete() {
     art_ = engine->singletonInstance<ClipArt*>("MunkiCast", "ClipArt");
     if (!edit_)
         return;
+    if (auto* theme = engine->singletonInstance<Theme*>("MunkiCast", "Theme")) {
+        const auto dip = [this, theme] {
+            const QVariantMap c = theme->colors();
+            const auto of = [&c](const char* role) {
+                return c.value(QLatin1String(role)).value<QColor>();
+            };
+            ink_.ground = of("window");
+            ink_.lane = of("panelBackground");
+            ink_.lane_line = of("divider");
+            ink_.ruler = of("panelHeader");
+            ink_.text = of("text");
+            ink_.dim = of("textMuted");
+            ink_.tick = mixed(ink_.ruler, ink_.dim, 0.6);
+            ink_.grid = mixed(ink_.lane, ink_.text, 0.06);
+            ink_.picked = of("accent");
+            // Not the accent alone: that is what the video clips are dyed with.
+            ink_.outline = mixed(ink_.text, ink_.picked, 0.15);
+            ink_.good = of("good");
+            ink_.bad = of("error");
+            // One of the theme's colours for each kind of thing a clip can be, let down with the
+            // background so that a full timeline does not shout over the pictures in it.
+            const auto cloth = [this](const QColor& dye) { return mixed(ink_.ground, dye, 0.55); };
+            ink_.video = cloth(ink_.picked);
+            ink_.audio = cloth(ink_.good);
+            ink_.title = cloth(of("warning"));
+            ink_.generator = cloth(mixed(ink_.picked, ink_.bad, 0.5));
+            ink_.compound = cloth(mixed(ink_.picked, ink_.good, 0.5));
+            ink_.adjustment = cloth(ink_.dim);
+            ink_.disabled = mixed(ink_.ground, ink_.dim, 0.35);
+            update();
+        };
+        connect(theme, &Theme::changed, this, dip);
+        dip();
+    }
     const auto redraw = [this] {
         layOut();
         update();
@@ -339,7 +371,7 @@ double TimelineView::levelAt(const QRectF& body, double y) const {
 void TimelineView::paint(QPainter* painter) {
     QPainter& p = *painter;
     p.setRenderHint(QPainter::Antialiasing, false);
-    p.fillRect(QRectF(0, 0, width(), height()), kGround);
+    p.fillRect(QRectF(0, 0, width(), height()), ink_.ground);
     const Timeline* t = edit_ ? edit_->shown() : nullptr;
     if (!t)
         return;
@@ -354,34 +386,34 @@ void TimelineView::paint(QPainter* painter) {
                 paintLane(p, lane);
         p.restore();
     }
-    p.fillRect(QRectF(0, divider_, width(), kSplit), kLaneLine);
-    p.fillRect(QRectF(width() / 2.0 - 14.0, divider_ + 2.0, 28.0, 1.0), kTick);
+    p.fillRect(QRectF(0, divider_, width(), kSplit), ink_.lane_line);
+    p.fillRect(QRectF(width() / 2.0 - 14.0, divider_ + 2.0, 28.0, 1.0), ink_.tick);
     paintRuler(p);
 
     if (snap_line_) {
-        p.setPen(QPen(QColor(255, 255, 255, 190), 1, Qt::DashLine));
+        p.setPen(QPen(faint(ink_.text, 190), 1, Qt::DashLine));
         const double x = std::round(xOf(double(*snap_line_))) + 0.5;
         p.drawLine(QPointF(x, kRuler), QPointF(x, height()));
     }
     if (grab_ == Grab::Marquee && moved_) {
-        p.setPen(QColor(255, 255, 255, 200));
-        p.setBrush(QColor(255, 255, 255, 28));
+        p.setPen(faint(ink_.text, 200));
+        p.setBrush(faint(ink_.text, 28));
         p.drawRect(marquee_.normalized());
     }
 }
 
 void TimelineView::paintRuler(QPainter& p) {
     const Timeline& t = *edit_->shown();
-    p.fillRect(QRectF(0, 0, width(), kRuler), kRulerGround);
-    p.fillRect(QRectF(0, kRuler - 1, width(), 1), kLaneLine);
+    p.fillRect(QRectF(0, 0, width(), kRuler), ink_.ruler);
+    p.fillRect(QRectF(0, kRuler - 1, width(), 1), ink_.lane_line);
 
     // The marked range, as a lighter bar along the ruler.
     if (t.in_point || t.out_point) {
         const double a = std::max(0.0, t.in_point ? xOf(double(*t.in_point)) : 0.0);
         const double b = t.out_point ? xOf(double(*t.out_point)) : width();
-        p.fillRect(QRectF(a, 0, b - a, kRuler - 1), QColor(255, 255, 255, 26));
+        p.fillRect(QRectF(a, 0, b - a, kRuler - 1), faint(ink_.text, 26));
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(0xD8, 0xD8, 0xDC));
+        p.setBrush(ink_.text);
         const auto corner = [&](double x, double way) {
             const QPointF points[] = {{x, 2}, {x + way * 7, 2}, {x, 9}};
             p.drawPolygon(points, 3);
@@ -412,11 +444,11 @@ void TimelineView::paintRuler(QPainter& p) {
     for (qint64 i = std::max<qint64>(0, first); xOf(double(i) * minor) < width(); ++i) {
         const double x = std::round(xOf(double(i) * minor)) + 0.5;
         const bool major = i % 10 == 0;
-        p.setPen(kTick);
+        p.setPen(ink_.tick);
         p.drawLine(QPointF(x, major ? kRuler - 13 : i % 5 == 0 ? kRuler - 8 : kRuler - 5),
                    QPointF(x, kRuler - 2));
         if (major) {
-            p.setPen(kText);
+            p.setPen(ink_.text);
             p.drawText(QPointF(x + 4, kRuler - 15),
                        edit_->timecode(static_cast<int>(std::llround(double(i) * minor))));
         }
@@ -447,7 +479,7 @@ void TimelineView::paintRuler(QPainter& p) {
 void TimelineView::paintLane(QPainter& p, const Lane& lane) {
     const ldoc::Track& track = *lane.track;
     const QRectF band(0, lane.y, width(), lane.height);
-    p.fillRect(band, track.locked ? kGround : kLane);
+    p.fillRect(band, track.locked ? ink_.ground : ink_.lane);
 
     // The same grid as the ruler, faint, so a clip can be read against the time without
     // looking up.
@@ -455,19 +487,19 @@ void TimelineView::paintLane(QPainter& p, const Lane& lane) {
     double step = double(per);
     while (step * scale_ < 104.0)
         step *= 2.0;
-    p.setPen(kGrid);
+    p.setPen(ink_.grid);
     for (double f = std::max(0.0, std::floor(offset_ / step) * step); xOf(f) < width(); f += step)
         p.drawLine(QPointF(std::round(xOf(f)) + 0.5, band.top()),
                    QPointF(std::round(xOf(f)) + 0.5, band.bottom()));
-    p.fillRect(QRectF(0, band.bottom() - 1, width(), 1), kLaneLine);
+    p.fillRect(QRectF(0, band.bottom() - 1, width(), 1), ink_.lane_line);
 
     // A gap that has been picked.
     if (const auto gap = edit_->selectedGap(); gap && gap->first == track.id)
         if (const auto span = ldoc::gap_at(track, gap->second)) {
             const QRectF r(xOf(double(span->first)), band.top() + 1,
                            double(span->second - span->first) * scale_, band.height() - 2);
-            p.fillRect(r, QColor(255, 255, 255, 40));
-            p.setPen(kPicked);
+            p.fillRect(r, faint(ink_.text, 40));
+            p.setPen(ink_.picked);
             p.drawRect(r.adjusted(0, 0, -1, -1));
         }
 
@@ -480,10 +512,25 @@ void TimelineView::paintLane(QPainter& p, const Lane& lane) {
     for (const ldoc::Clip& clip : track.clips)
         if (clip.transition.real())
             paintTransition(p, lane, clip);
+    // Over the transitions, which would otherwise hide the ends of it.
+    p.setBrush(Qt::NoBrush);
+    for (const ldoc::Clip& clip : track.clips) {
+        if (!edit_->isSelected(clip.id))
+            continue;
+        const QRectF line = outline(rectOf(lane, clip));
+        if (line.right() < 0.0 || line.left() > width())
+            continue;
+        p.setPen(ink_.outline);
+        p.drawRect(line);
+        p.drawRect(line.adjusted(1, 1, -1, -1));
+        // A dark line inside the bright one, so it shows against a bright picture too.
+        p.setPen(faint(ink_.ground, 170));
+        p.drawRect(line.adjusted(2, 2, -2, -2));
+    }
     paintEdges(p, lane);
 
     if (track.locked) {
-        p.setPen(QColor(255, 255, 255, 22));
+        p.setPen(faint(ink_.text, 22));
         for (double x = -band.height(); x < width(); x += 9.0)
             p.drawLine(QPointF(x, band.bottom() - 2), QPointF(x + band.height(), band.top()));
     }
@@ -492,8 +539,9 @@ void TimelineView::paintLane(QPainter& p, const Lane& lane) {
 void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& clip) {
     const ldoc::Track& track = *lane.track;
     const bool audio = track.kind == TrackKind::Audio;
-    const QColor colour = colour_of(clip, track);
     const bool picked = edit_->isSelected(clip.id);
+    // Picked, it is lit as well as outlined.
+    const QColor colour = mixed(colour_of(ink_, clip, track), ink_.text, picked ? 0.3 : 0.0);
     const QRectF whole = rectOf(lane, clip);
     // Only the part that can be seen: a clip an hour long is a rectangle a million pixels wide
     // close up, and painting that is not the same as painting what shows of it.
@@ -520,7 +568,7 @@ void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& cl
         }
     } else if (audio) {
         if (waveforms_)
-            paintWave(p, clip, body);
+            paintWave(p, clip, body, colour);
     } else if (clip.is_media() && thumbnails_ && whole.height() > 24.0) {
         paintPictures(p, clip, body);
     } else {
@@ -529,7 +577,7 @@ void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& cl
     if (barred)
         p.fillRect(QRectF(r.left(), body.bottom(), r.width(), kNameBar), colour);
     if (!clip.enabled || !track.enabled)
-        p.fillRect(r, QColor(0x20, 0x20, 0x24, 130));
+        p.fillRect(r, faint(ink_.ground, 130));
 
     // Fades: what the picture or the sound has not reached yet, shaded off.
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -678,15 +726,11 @@ void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& cl
     }
     p.restore();
 
-    // The outline: red when it is picked, and otherwise only enough to tell two apart.
+    // Only enough of an outline to tell two apart; a picked one is drawn over it afterwards.
     p.setBrush(Qt::NoBrush);
-    p.setPen(picked ? kPicked : QColor(0, 0, 0, 150));
-    const QRectF line(std::round(whole.left()), whole.top(),
-                      std::max(1.0, std::round(whole.right()) - std::round(whole.left()) - 1.0),
-                      whole.height() - 1.0);
+    p.setPen(QColor(0, 0, 0, 150));
+    const QRectF line = outline(whole);
     p.drawRect(line);
-    if (picked)
-        p.drawRect(line.adjusted(1, 1, -1, -1));
     // A cut that changes nothing, which is one that could be joined.
     if (ldoc::through_edit(track, clip)) {
         p.setPen(QPen(QColor(255, 255, 255, 200), 1, Qt::DotLine));
@@ -731,7 +775,8 @@ void TimelineView::paintPictures(QPainter& p, const ldoc::Clip& clip, const QRec
     p.setRenderHint(QPainter::SmoothPixmapTransform, false);
 }
 
-void TimelineView::paintWave(QPainter& p, const ldoc::Clip& clip, const QRectF& body) {
+void TimelineView::paintWave(QPainter& p, const ldoc::Clip& clip, const QRectF& body,
+                             const QColor& colour) {
     const QString path = QString::fromStdString(clip.source);
     if (!art_ || !clip.is_media())
         return;
@@ -743,7 +788,9 @@ void TimelineView::paintWave(QPainter& p, const ldoc::Clip& clip, const QRectF& 
     const double middle = body.center().y();
     const double reach = body.height() / 2.0 - 2.0;
     const double volume = std::pow(10.0, clip.gain_db / 20.0);
-    p.setPen(clip.enabled ? kWave : kDim);
+    const QColor under = colour.darker(118);
+    p.setPen(!clip.enabled ? ink_.dim
+                           : mixed(under, under.lightness() < 128 ? Qt::white : Qt::black, 0.62));
     const int first = std::max(0, int(body.left()));
     const int last = std::min(int(width()), int(std::ceil(body.right())));
     const bool keyed = clip.params.contains("volume");
@@ -789,7 +836,7 @@ void TimelineView::paintTransition(QPainter& p, const Lane& lane, const ldoc::Cl
     p.setBrush(QColor(255, 255, 255, 95));
     const QPointF half[] = {r.bottomLeft(), r.topRight(), r.bottomRight()};
     p.drawPolygon(half, 3);
-    p.setPen(QPen(picked ? kPicked : QColor(255, 255, 255, 190), 1.0));
+    p.setPen(QPen(picked ? ink_.outline : QColor(255, 255, 255, 190), 1.0));
     p.setBrush(Qt::NoBrush);
     p.drawLine(r.bottomLeft(), r.topRight());
     p.setRenderHint(QPainter::Antialiasing, false);
@@ -809,7 +856,7 @@ void TimelineView::paintEdges(QPainter& p, const Lane& lane) {
         const bool head = e.edge == Edge::Head;
         // Green with media to spare and red without, which is the question a trim starts with.
         const Frame room = head ? ldoc::head_room(*clip, media) : ldoc::tail_room(*clip, media);
-        const QColor on = room > 0 ? kTrimmable : kPicked;
+        const QColor on = room > 0 ? ink_.good : ink_.bad;
         const double x = std::round(head ? r.left() : r.right() - 3.0);
         p.fillRect(QRectF(x, r.top(), 3, r.height() - 1), on);
         const double arm = head ? x : x - 4.0;

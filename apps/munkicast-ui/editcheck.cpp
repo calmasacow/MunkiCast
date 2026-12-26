@@ -8,6 +8,7 @@
 #include "edit.hpp"
 #include "editengine.hpp"
 #include "media.hpp"
+#include "theme.hpp"
 #include "workspace.hpp"
 
 #include <ldoc/edits.hpp>
@@ -396,6 +397,20 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
     }
     hands.key(Qt::Key_Z, kShift);
     shot("edit-page");
+    if (auto* theme = engine.singletonInstance<Theme*>("MunkiCast", "Theme")) {
+        // The right-hand end of the ruler, above its ticks: nothing but ground.
+        QQuickItem* lanes = hands.one(QStringLiteral("timelineLanes"));
+        const QImage seen = window.grabWindow();
+        const QPointF at = lanes ? lanes->mapToScene(QPointF(lanes->width() - 3, 2)) : QPointF();
+        const QColor ruler = seen.pixelColor((at * seen.devicePixelRatio()).toPoint());
+        const QColor wanted = theme->colors().value(QStringLiteral("panelHeader")).value<QColor>();
+        if (!report(lanes && std::abs(ruler.red() - wanted.red()) < 4 &&
+                        std::abs(ruler.green() - wanted.green()) < 4 &&
+                        std::abs(ruler.blue() - wanted.blue()) < 4,
+                    "the timeline is drawn in the theme's colours"))
+            std::fprintf(stderr, "    ruler is %s, the theme says %s\n", qPrintable(ruler.name()),
+                         qPrintable(wanted.name()));
+    }
     const int fps = int(std::lround(edit->fps()));
     const auto width = [&] { return hands.scale(); };
 

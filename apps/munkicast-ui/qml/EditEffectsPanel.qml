@@ -139,7 +139,7 @@ Item {
             objectName: "library-" + place.modelData.id
             width: places.width
             height: 20
-            color: place.current ? "#19191c" : "transparent"
+            color: place.current ? Theme.c.panelHeaderActive : "transparent"
             EditIcon {
                 x: 6 + place.modelData.depth * 6
                 anchors.verticalCenter: parent.verticalCenter
@@ -153,7 +153,7 @@ Item {
                           right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
                 text: place.modelData.name
                 font.pixelSize: 11
-                color: place.current ? "#ffffff" : Theme.c.textMuted
+                color: place.current ? Theme.c.text : Theme.c.textMuted
                 elide: Text.ElideRight
             }
             MouseArea {
@@ -215,7 +215,7 @@ Item {
                 visible: !row.heading
                 anchors { fill: parent; leftMargin: 6; rightMargin: 6; topMargin: 1; bottomMargin: 1 }
                 radius: 2
-                color: over.containsMouse ? "#3a3a40" : "transparent"
+                color: over.containsMouse ? Qt.alpha(Theme.c.text, 0.08) : "transparent"
 
                 Rectangle {
                     visible: row.standard
@@ -337,7 +337,7 @@ Item {
         width: name.implicitWidth + 24
         height: 22
         radius: 2
-        color: "#3a3a40"
+        color: Theme.c.panelHeaderActive
         opacity: 0.92
         border.width: 1
         border.color: Theme.c.accent

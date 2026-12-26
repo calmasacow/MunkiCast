@@ -43,7 +43,7 @@ Item {
         x: bar.xOf(from)
         width: Math.max(1, bar.xOf(to) - bar.xOf(from))
         height: 1
-        color: "#9a9aa2"
+        color: Theme.c.textMuted
     }
     Repeater {
         model: [bar.inPoint, bar.outPoint]
@@ -55,7 +55,7 @@ Item {
             x: bar.xOf(modelData) - (index === 0 ? 0 : 2)
             width: 2
             height: 7
-            color: "#c4c4ca"
+            color: Theme.c.text
         }
     }
     Repeater {
@@ -78,7 +78,7 @@ Item {
         width: 3
         height: 10
         radius: 1
-        color: mouse.pressed || mouse.containsMouse ? "#ffffff" : "#d6d6da"
+        color: mouse.pressed || mouse.containsMouse ? Theme.c.accent : Theme.c.text
     }
     MouseArea {
         id: mouse

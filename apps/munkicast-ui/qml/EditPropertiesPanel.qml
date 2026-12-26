@@ -135,14 +135,14 @@ Item {
                     anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; topMargin: 3 }
                     name: tab.modelData.icon
                     size: 14
-                    color: tab.current ? "#ffffff" : Theme.c.textMuted
+                    color: tab.current ? Theme.c.text : Theme.c.textMuted
                 }
                 Text {
                     anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom
                               bottomMargin: 4 }
                     text: tab.modelData.name
                     font.pixelSize: 10
-                    color: tab.current ? "#ffffff" : Theme.c.textMuted
+                    color: tab.current ? Theme.c.text : Theme.c.textMuted
                 }
                 Rectangle {
                     anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
@@ -220,7 +220,7 @@ Item {
             y: 4
             visible: pair.canLink
             name: "link"; size: 12
-            color: pair.linked ? Theme.c.text : "#5a5a60"
+            color: pair.linked ? Theme.c.text : Qt.alpha(Theme.c.textMuted, 0.6)
             MouseArea { anchors.fill: parent; anchors.margins: -3; onClicked: pair.linkToggled() }
         }
         Text {
@@ -291,12 +291,12 @@ Item {
         property string tip: ""
         signal clicked
         width: 24; height: 18; radius: 2
-        color: knob.on ? "#4a4a50" : "#1b1b1f"
+        color: knob.on ? Theme.c.panelHeaderActive : Theme.c.window
         EditIcon { anchors.centerIn: parent; visible: knob.icon !== ""; name: knob.icon || "plus"
-                   size: 12; color: knob.on ? "#ffffff" : Theme.c.textMuted }
+                   size: 12; color: knob.on ? Theme.c.text : Theme.c.textMuted }
         Text { anchors.centerIn: parent; visible: knob.letter !== ""; text: knob.letter
                font.pixelSize: 11; font.bold: true
-               color: knob.on ? "#ffffff" : Theme.c.textMuted }
+               color: knob.on ? Theme.c.text : Theme.c.textMuted }
         MouseArea { id: over; anchors.fill: parent; hoverEnabled: true; onClicked: knob.clicked() }
         ToolTipText { text: knob.tip; visible: over.containsMouse && knob.tip !== ""; hoverArea: over }
     }
@@ -613,7 +613,7 @@ Item {
                     width: parent.width - 20
                     height: 84
                     radius: 2
-                    color: "#1b1b1f"
+                    color: Theme.c.window
                     border.width: text.activeFocus ? 1 : 0
                     border.color: Theme.c.accent
                     clip: true
@@ -662,7 +662,7 @@ Item {
                     visible: open
                     width: parent.width - 20
                     height: open ? 150 : 0
-                    color: "#1b1b1f"
+                    color: Theme.c.window
                     ListView {
                         anchors.fill: parent
                         clip: true

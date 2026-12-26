@@ -312,7 +312,7 @@ Item {
 
     Rectangle {
         anchors { left: parent.left; right: parent.right; top: head.bottom; bottom: scrub.top }
-        color: "#161618"
+        color: Theme.c.window
     }
 
     VideoOutput {

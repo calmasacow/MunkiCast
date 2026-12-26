@@ -42,7 +42,7 @@ class Preferences : public QObject {
     Q_PROPERTY(bool snapGraphics READ snapGraphics NOTIFY changed)
     /// How much of the Graphics tools panel is above its divider, or left of it: 0 to 1.
     Q_PROPERTY(double graphicsToolsSplit READ graphicsToolsSplit NOTIFY changed)
-    /// How the Edit page is set up: what its timeline draws, how tall, whether it is grey.
+    /// How the Edit page is set up: what its timeline draws and how tall.
     /// A map rather than a property each, because they are the page's to add to. A key that is
     /// not there is at its default, which the page knows and this does not.
     Q_PROPERTY(QVariantMap editPage READ editPage NOTIFY changed)

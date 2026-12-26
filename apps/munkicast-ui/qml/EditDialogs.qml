@@ -213,7 +213,7 @@ Item {
                             width: 16; height: 16; radius: 8
                             color: dialog.menus.css(dot.modelData[1])
                             border.width: dialog.color === dot.modelData[1] ? 2 : 0
-                            border.color: "#ffffff"
+                            border.color: Theme.c.text
                             MouseArea {
                                 anchors.fill: parent
                                 onClicked: dialog.color = dot.modelData[1]
@@ -272,7 +272,7 @@ Item {
                         required property var modelData
                         objectName: "deliver-" + format.modelData.id
                         width: 86; height: 58; radius: 3
-                        color: "#1b1b1f"
+                        color: Theme.c.window
                         border.width: dialog.format === format.modelData.id ? 2 : 1
                         border.color: dialog.format === format.modelData.id ? Theme.c.accent
                                                                             : Theme.c.border
@@ -311,12 +311,12 @@ Item {
                         id: size
                         required property int modelData
                         width: 58; height: 20; radius: 3
-                        color: dialog.tall === size.modelData ? "#4a4a50" : "#1b1b1f"
+                        color: dialog.tall === size.modelData ? Theme.c.accent : Theme.c.window
                         Text {
                             anchors.centerIn: parent
                             text: size.modelData === 0 ? qsTr("Timeline") : size.modelData + "p"
                             font.pixelSize: 11
-                            color: Theme.c.text
+                            color: dialog.tall === size.modelData ? Theme.c.window : Theme.c.text
                         }
                         MouseArea { anchors.fill: parent; onClicked: dialog.tall = size.modelData }
                     }

@@ -1420,7 +1420,14 @@ int main(int argc, char** argv) {
                         graphics->setPlayhead(at);
                         ask(exported, QStringLiteral("(seek(%1), 1)").arg(at));
                         ask(stage, QStringLiteral("1"));
-                        const QImage a = picture(stage), b = picture(exported);
+                        // The page has run the seek, but on a busy machine its picture can still
+                        // be on the way. Both are held still, so another look is the same test.
+                        QImage a, b;
+                        wait_until([&] {
+                            a = picture(stage);
+                            b = picture(exported);
+                            return a == b;
+                        }, 5000);
                         int ink = 0, off = 0;
                         for (int y = 0; y < a.height(); ++y)
                             for (int x = 0; x < a.width(); ++x) {

@@ -34,12 +34,6 @@ Window {
 
     readonly property bool editActive: Workspace.activeWorkspaceName === "Edit"
 
-    Binding {
-        target: Theme
-        property: "room"
-        value: root.editActive && Preferences.editPage.grey !== false
-    }
-
     function report(text) {
         root.notice = text;
         noticeTimer.restart();

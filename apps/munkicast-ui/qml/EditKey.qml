@@ -34,7 +34,7 @@ Item {
         anchors.centerIn: parent
         name: key.keyed || !key.animated ? "keyframe" : "keyframe-empty"
         size: 10
-        color: key.keyed ? Theme.c.accent : key.animated ? Theme.c.text : "#6a6a70"
+        color: key.keyed ? Theme.c.accent : key.animated ? Theme.c.text : Theme.c.textMuted
         MouseArea {
             id: spot
             objectName: "key-" + key.names[0]

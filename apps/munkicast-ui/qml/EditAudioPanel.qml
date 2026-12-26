@@ -115,7 +115,7 @@ Item {
                 Rectangle {
                     anchors { left: parent.left; right: parent.right; top: parent.top; rightMargin: 1 }
                     height: 2
-                    color: strip.main ? "#c9a227" : "#4b9368"
+                    color: strip.main ? Theme.c.warning : Theme.c.good
                 }
                 Text {
                     anchors.centerIn: parent
@@ -139,18 +139,18 @@ Item {
                 width: strip.width - 14
                 height: 26
                 radius: 2
-                color: "#1b1b1f"
+                color: Theme.c.window
                 Rectangle {
                     anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; bottom: parent.bottom
                               topMargin: 4; bottomMargin: 4 }
                     width: 1
-                    color: "#3a3a40"
+                    color: Theme.c.border
                 }
                 Rectangle {
                     x: (field.width - 6) * (strip.pan + 1) / 2
                     anchors.verticalCenter: parent.verticalCenter
                     width: 6; height: 6; radius: 3
-                    color: "#4aa3df"
+                    color: Theme.c.accent
                 }
                 MouseArea {
                     id: panMouse
@@ -198,14 +198,14 @@ Item {
                         readonly property bool on: key.modelData === "S" ? strip.solo : strip.muted
                         objectName: "mixer" + key.modelData
                         width: 17; height: 15; radius: 2
-                        color: key.on ? (key.modelData === "S" ? "#c9a227" : "#c4463c") : "transparent"
+                        color: key.on ? (key.modelData === "S" ? Theme.c.warning : Theme.c.error) : "transparent"
                         border.width: 1
-                        border.color: key.on ? "transparent" : "#55555b"
+                        border.color: key.on ? "transparent" : Theme.c.border
                         Text {
                             anchors.centerIn: parent
                             text: key.modelData
                             font.pixelSize: 9
-                            color: key.on ? "#101012" : Theme.c.textMuted
+                            color: key.on ? Theme.c.window : Theme.c.textMuted
                         }
                         MouseArea {
                             anchors.fill: parent
@@ -242,7 +242,7 @@ Item {
                     y: run.height * (1 - panel.share(modelData)) - height / 2
                     text: Math.abs(modelData)
                     font.pixelSize: 8
-                    color: "#77777d"
+                    color: Theme.c.textMuted
                 }
             }
 
@@ -252,18 +252,18 @@ Item {
                 x: 13
                 width: 2
                 height: parent.height
-                color: "#16161a"
+                color: Theme.c.window
             }
             Rectangle {
                 objectName: "mixerFader"
                 x: slot.x - 5
                 y: run.height * (1 - panel.share(strip.gain)) - height / 2
                 width: 12; height: 18; radius: 2
-                color: grab.pressed ? "#ffffff" : "#c9c9cf"
+                color: grab.pressed ? Theme.c.accent : Theme.c.text
                 Rectangle {
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
                     height: 2
-                    color: "#36363a"
+                    color: Theme.c.window
                 }
             }
             MouseArea {
@@ -303,16 +303,16 @@ Item {
                         readonly property real db: well.index === 0 ? strip.leftDb : strip.rightDb
                         width: 5
                         height: run.height
-                        color: "#16161a"
+                        color: Theme.c.window
 
-                        Part { level: well.db; from: -100; to: -10; color: "#37b24d" }
-                        Part { level: well.db; from: -10; to: 0; color: "#e5c02a" }
-                        Part { level: well.db; from: 0; to: 10; color: "#e0382c" }
+                        Part { level: well.db; from: -100; to: -10; color: Theme.c.good }
+                        Part { level: well.db; from: -10; to: 0; color: Theme.c.warning }
+                        Part { level: well.db; from: 0; to: 10; color: Theme.c.error }
                         Rectangle {
                             visible: strip.peak > -60
                             width: 5; height: 1
                             y: well.height * (1 - panel.share(strip.peak))
-                            color: strip.peak > 0 ? "#e0382c" : "#e8e8ea"
+                            color: strip.peak > 0 ? Theme.c.error : Theme.c.text
                         }
                     }
                 }
