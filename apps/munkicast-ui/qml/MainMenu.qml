@@ -314,6 +314,12 @@ Controls.MenuBar {
             checked: Workspace.revision >= 0 && Workspace.layoutHasPanel("countdowns")
             onTriggered: checked ? bar.showPanel("countdowns") : Workspace.closePanel("countdowns")
         }
+        Entry {
+            text: qsTr("Graphics Live")
+            checkable: true
+            checked: Workspace.revision >= 0 && Workspace.layoutHasPanel("graphics-live")
+            onTriggered: checked ? bar.showPanel("graphics-live") : Workspace.closePanel("graphics-live")
+        }
         Pending { text: qsTr("Chat") }
         Pending { text: qsTr("Activity") }
         Pending { text: qsTr("Stream Info") }

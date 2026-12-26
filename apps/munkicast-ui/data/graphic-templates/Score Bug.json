@@ -1,0 +1,636 @@
+{
+ "format": "munkicast.graphic-template",
+ "graphic": {
+  "format": "munkicast.graphic",
+  "schema_version": 8,
+  "generation": 0,
+  "id": "0100000000000000000000000M",
+  "name": "Score Bug",
+  "fps": {
+   "num": 60,
+   "den": 1
+  },
+  "width": 1920,
+  "height": 1080,
+  "duration": 120,
+  "playhead": 88,
+  "layers": [
+   {
+    "id": "0100000000000000000000000C",
+    "name": "home plate",
+    "kind": "rect",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 60.0
+    },
+    "y": {
+     "constant": -90.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": -90.0,
+       "ease": "out"
+      },
+      {
+       "at": 30,
+       "value": 50.0,
+       "ease": true
+      },
+      {
+       "at": 90,
+       "value": 50.0,
+       "ease": "in"
+      },
+      {
+       "at": 116,
+       "value": -90.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 260.0
+    },
+    "height": {
+     "constant": 76.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 1989288,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": "",
+    "look": {
+     "gradient": true,
+     "color2": 1053720,
+     "gradient_angle": 180.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 400,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": false,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000D",
+    "name": "home name",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 80.0
+    },
+    "y": {
+     "constant": -90.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": -90.0,
+       "ease": "out"
+      },
+      {
+       "at": 30,
+       "value": 50.0,
+       "ease": true
+      },
+      {
+       "at": 90,
+       "value": 50.0,
+       "ease": "in"
+      },
+      {
+       "at": 116,
+       "value": -90.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 140.0
+    },
+    "height": {
+     "constant": 76.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16777215,
+    "text": "HOM",
+    "data_field": "homeName",
+    "font_size": 40.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 700,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000E",
+    "name": "home score",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 230.0
+    },
+    "y": {
+     "constant": -90.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": -90.0,
+       "ease": "out"
+      },
+      {
+       "at": 30,
+       "value": 50.0,
+       "ease": true
+      },
+      {
+       "at": 90,
+       "value": 50.0,
+       "ease": "in"
+      },
+      {
+       "at": 116,
+       "value": -90.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 74.0
+    },
+    "height": {
+     "constant": 76.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16777215,
+    "text": "0",
+    "data_field": "homeScore",
+    "font_size": 48.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 800,
+     "italic": false,
+     "align": "center",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000F",
+    "name": "away plate",
+    "kind": "rect",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 330.0
+    },
+    "y": {
+     "constant": -90.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": -90.0,
+       "ease": "out"
+      },
+      {
+       "at": 30,
+       "value": 50.0,
+       "ease": true
+      },
+      {
+       "at": 90,
+       "value": 50.0,
+       "ease": "in"
+      },
+      {
+       "at": 116,
+       "value": -90.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 260.0
+    },
+    "height": {
+     "constant": 76.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 11022898,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": "",
+    "look": {
+     "gradient": true,
+     "color2": 1053720,
+     "gradient_angle": 180.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 400,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": false,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000G",
+    "name": "away name",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 350.0
+    },
+    "y": {
+     "constant": -90.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": -90.0,
+       "ease": "out"
+      },
+      {
+       "at": 30,
+       "value": 50.0,
+       "ease": true
+      },
+      {
+       "at": 90,
+       "value": 50.0,
+       "ease": "in"
+      },
+      {
+       "at": 116,
+       "value": -90.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 140.0
+    },
+    "height": {
+     "constant": 76.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16777215,
+    "text": "AWY",
+    "data_field": "awayName",
+    "font_size": 40.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 700,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000H",
+    "name": "away score",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 500.0
+    },
+    "y": {
+     "constant": -90.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": -90.0,
+       "ease": "out"
+      },
+      {
+       "at": 30,
+       "value": 50.0,
+       "ease": true
+      },
+      {
+       "at": 90,
+       "value": 50.0,
+       "ease": "in"
+      },
+      {
+       "at": 116,
+       "value": -90.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 74.0
+    },
+    "height": {
+     "constant": 76.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16777215,
+    "text": "0",
+    "data_field": "awayScore",
+    "font_size": 48.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 800,
+     "italic": false,
+     "align": "center",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000J",
+    "name": "Clock plate",
+    "kind": "rect",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 600.0
+    },
+    "y": {
+     "constant": -90.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": -90.0,
+       "ease": "out"
+      },
+      {
+       "at": 30,
+       "value": 50.0,
+       "ease": true
+      },
+      {
+       "at": 90,
+       "value": 50.0,
+       "ease": "in"
+      },
+      {
+       "at": 116,
+       "value": -90.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 150.0
+    },
+    "height": {
+     "constant": 76.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 724498,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": ""
+   },
+   {
+    "id": "0100000000000000000000000K",
+    "name": "Clock",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 600.0
+    },
+    "y": {
+     "constant": -90.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": -90.0,
+       "ease": "out"
+      },
+      {
+       "at": 30,
+       "value": 50.0,
+       "ease": true
+      },
+      {
+       "at": 90,
+       "value": 50.0,
+       "ease": "in"
+      },
+      {
+       "at": 116,
+       "value": -90.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 150.0
+    },
+    "height": {
+     "constant": 76.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16769162,
+    "text": "00:00",
+    "data_field": "clock",
+    "font_size": 38.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 600,
+     "italic": false,
+     "align": "center",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": false,
+     "image_fit": "contain"
+    }
+   }
+  ],
+  "stop": 88,
+  "fields": [
+   {
+    "key": "homeName",
+    "label": "Home",
+    "type": "text",
+    "value": "HOM",
+    "options": []
+   },
+   {
+    "key": "homeScore",
+    "label": "Home score",
+    "type": "number",
+    "value": "0",
+    "options": []
+   },
+   {
+    "key": "awayName",
+    "label": "Away",
+    "type": "text",
+    "value": "AWY",
+    "options": []
+   },
+   {
+    "key": "awayScore",
+    "label": "Away score",
+    "type": "number",
+    "value": "0",
+    "options": []
+   },
+   {
+    "key": "clock",
+    "label": "Clock",
+    "type": "text",
+    "value": "00:00",
+    "options": []
+   }
+  ]
+ },
+ "nested": []
+}

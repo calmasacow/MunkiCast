@@ -46,7 +46,13 @@ enum class Scope : std::uint8_t {
 /// "Switch to scene" is one action with one row per scene, exactly as OBS lists them. Modelling
 /// that as an argument rather than as one action per scene is what keeps a binding attached to
 /// the scene when it is renamed.
-enum class ArgumentKind : std::uint8_t { None, Scene, Canvas };
+enum class ArgumentKind : std::uint8_t {
+    None,
+    Scene,
+    Canvas,
+    /// A `source.graphic` source.
+    Graphic,
+};
 
 struct ActionDef {
     std::string id;

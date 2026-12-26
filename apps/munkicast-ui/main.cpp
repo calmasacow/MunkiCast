@@ -8,6 +8,7 @@
 #include "document.hpp"
 #include "edit.hpp"
 #include "graphics.hpp"
+#include "onair.hpp"
 #include "media.hpp"
 #include "lcomp/composite.hpp"
 #include "ldoc/json.hpp"
@@ -67,6 +68,8 @@
 #include <QtWebEngineQuick/qquickwebengineprofile.h>
 #include <QtWebEngineQuick/qtwebenginequickglobal.h>
 #include <algorithm>
+#include <memory>
+#include <numbers>
 #include <arpa/inet.h>
 #include <cmath>
 #include <cstdio>
@@ -201,6 +204,9 @@ int main(int argc, char** argv) {
     const QCommandLineOption subdocument_check_opt{QStringLiteral("check-subdocuments"),
         QStringLiteral("With --check, run the timeline and graphic undo isolation checks.")};
     parser.addOption(subdocument_check_opt);
+    const QCommandLineOption graphics_check_opt{QStringLiteral("check-graphics"),
+        QStringLiteral("With --check, run the graphics stage, handle and export checks.")};
+    parser.addOption(graphics_check_opt);
     const QCommandLineOption panels_check_opt{QStringLiteral("check-panels"),
         QStringLiteral("With --check, exercise panel loading and collection switches.")};
     parser.addOption(panels_check_opt);
@@ -255,6 +261,9 @@ int main(int argc, char** argv) {
         "preferences.json");
     munkicast::ui::Preview::configure(MUNKICAST_RENDER_EXE);
     munkicast::ui::Shortcuts::configure(config_dir() / "bindings.toml");
+    munkicast::ui::Graphics::configure(
+        (check ? std::filesystem::path(checkPreferences.path().toStdString()) : config_dir()) /
+        "graphic-templates");
     // Free space is measured where recordings would land, which is beside the project. With no
     // project open there is nothing to measure against yet, so it falls back to the home
     // directory rather than reporting the build tree's filesystem.
@@ -375,6 +384,21 @@ int main(int argc, char** argv) {
                          preview.publish(document.projectForBindings());
                          follow_live();
                      });
+    // Playing a graphic, and saving a new version of one, change what the renderer has to do and
+    // nothing in the document.
+    auto* on_air = engine.singletonInstance<munkicast::ui::OnAir*>("MunkiCast", "OnAir");
+    auto* graphics_tab = engine.singletonInstance<munkicast::ui::Graphics*>("MunkiCast", "Graphics");
+    if (on_air && graphics_tab) {
+        const auto republish = [&preview, &document, follow_live] {
+            preview.publish(document.projectForBindings());
+            follow_live();
+        };
+        QObject::connect(on_air, &munkicast::ui::OnAir::commanded, &app, republish);
+        QObject::connect(on_air, &munkicast::ui::OnAir::notice, &app, say);
+        QObject::connect(graphics_tab, &munkicast::ui::Graphics::published, &app, republish);
+        QObject::connect(graphics_tab, &munkicast::ui::Graphics::published, on_air,
+                         &munkicast::ui::OnAir::changed);
+    }
     preview.publish(document.projectForBindings());
     // Nothing is saved while recording or streaming (or about to); a save asked for meanwhile
     // runs once both have stopped.
@@ -410,6 +434,7 @@ int main(int argc, char** argv) {
         (check ? std::filesystem::path(checkPreferences.path().toStdString()) : config_dir()) / "mcp.json",
         {{"document", &document}, {"workspace", &workspace}, {"preview", &preview},
          {"preferences", preferences}, {"shortcuts", &shortcuts}, {"cache", cache},
+         {"graphics", graphics_tab}, {"onair", on_air},
          {"theme", &theme}, {"connectors", document.connectors()}, {"websocket", websocket},
          {"telemetry", engine.singletonInstance<munkicast::ui::Telemetry*>("MunkiCast", "Telemetry")}});
     if (!mcp->error().isEmpty()) say(mcp->error());
@@ -783,6 +808,762 @@ int main(int argc, char** argv) {
             mcp->apply(false, port, mcp->token());
             std::fprintf(stderr, "%s\n", rc == 0 ? "native MCP check passed" : "NATIVE MCP CHECK FAILED");
             return rc;
+        }
+
+        if (parser.isSet(graphics_check_opt)) {
+            auto* graphics = engine.singletonInstance<munkicast::ui::Graphics*>(
+                "MunkiCast", "Graphics");
+            const auto wait_until = [](const auto& ready, int timeout_ms = 15000) {
+                QElapsedTimer timer;
+                timer.start();
+                while (!ready() && timer.elapsed() < timeout_ms) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QThread::msleep(5);
+                }
+                return ready();
+            };
+            const auto finish = [&rc] {
+                std::fprintf(stderr, rc ? "GRAPHICS CHECK FAILED\n" : "GRAPHICS CHECK OK\n");
+                return rc;
+            };
+
+            QTemporaryDir home;
+            report(document.createProject(home.path() + QStringLiteral("/Graphics"),
+                                          QStringLiteral("Graphics")) &&
+                       document.createCollection(QStringLiteral("Graphics Check")),
+                   "a project can be created for the check");
+            const auto id = lc::Ulid::parse(
+                graphics->createGraphic(QStringLiteral("Stage Check")).toStdString());
+            report(id.has_value(), "a graphic can be made");
+            for (int i = 0; i < workspace.workspacesModel()->rowCount(); ++i) {
+                if (workspace.activeWorkspaceName() != QLatin1String("Graphics"))
+                    workspace.selectWorkspace(i);
+            }
+            if (rc)
+                return finish();
+
+            // A turned box and a line of text that would end a <script> if it were not escaped:
+            // turning and text are the two things the old stage drew differently from the page.
+            const auto last_layer = [&] {
+                return graphics->frame().back().toMap().value(QStringLiteral("id")).toString();
+            };
+            graphics->addLayer(QStringLiteral("rect"));
+            const QString rect = last_layer();
+            graphics->addLayer(QStringLiteral("text"));
+            graphics->selectLayer(last_layer());
+            graphics->setLayerProperty(QStringLiteral("text"),
+                                       QStringLiteral("</script><b>Ada & Co"));
+            graphics->moveSelectedLayer(200, 120);
+            graphics->selectLayer(rect);
+            const auto channel = [&](ldoc::ChannelId which, double value) {
+                ldoc::Channel c;
+                c.constant = value;
+                report(graphics->workbench().graphic(*id)
+                           ->run(ldoc::SetChannel{*lc::Ulid::parse(rect.toStdString()), which, c})
+                           .has_value(), "the check can place its box");
+            };
+            channel(ldoc::ChannelId::Rotation, 30);
+            channel(ldoc::ChannelId::Width, 600);
+            channel(ldoc::ChannelId::Height, 200);
+            graphics->moveSelectedLayer(700, 500);
+            graphics->endGesture();
+
+            const auto one = [&](const char* name) -> QQuickItem* {
+                const auto found = collect(window->contentItem(), QLatin1String(name));
+                return found.isEmpty() ? nullptr : found.front();
+            };
+            QQuickItem *stage = nullptr, *box = nullptr;
+            report(wait_until([&] {
+                stage = one("graphicsStageView");
+                box = one("graphicsSelection");
+                return stage && box && stage->property("loaded").toBool() && stage->width() > 100;
+            }), "the stage loads the page graphics are drawn by");
+            if (rc)
+                return finish();
+
+            const auto layer = [&] {
+                for (const QVariant& l : graphics->frame())
+                    if (l.toMap().value(QStringLiteral("id")).toString() == rect)
+                        return l.toMap();
+                return QVariantMap{};
+            };
+            const auto num = [&](const char* key) {
+                return layer().value(QLatin1String(key)).toDouble();
+            };
+            const double zoom = stage->width() / 1920.0;
+            const auto on_stage = [&](double x, double y) {
+                return stage->mapToScene(QPointF{x * zoom, y * zoom});
+            };
+            Qt::KeyboardModifiers held = Qt::NoModifier;
+            const auto mouse = [&](QEvent::Type type, QPointF at) {
+                QMouseEvent e{type, at, window->mapToGlobal(at),
+                              type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                              type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                              held};
+                QCoreApplication::sendEvent(window, &e);
+                QCoreApplication::processEvents();
+            };
+            const auto drag = [&](QPointF from, QPointF by) {
+                mouse(QEvent::MouseButtonPress, from);
+                for (int i = 1; i <= 10; ++i)
+                    mouse(QEvent::MouseMove, from + by * i / 10.0);
+                mouse(QEvent::MouseButtonRelease, from + by);
+            };
+            const auto near = [](double a, double b, double within) {
+                return std::abs(a - b) <= within;
+            };
+
+            auto* preferences = engine.singletonInstance<munkicast::ui::Preferences*>(
+                "MunkiCast", "Preferences");
+            report(preferences && preferences->snapGraphics(), "snapping starts on");
+            if (rc)
+                return finish();
+            // Off for these: they measure the pointer, and a line in reach would move the answer.
+            preferences->setSnapGraphics(false);
+
+            // A drag has to follow the pointer the whole way, not just for its first step.
+            drag(on_stage(1000, 600), QPointF{100 * zoom, 0});
+            report(near(num("x"), 800, 2) && near(num("y"), 500, 0.01),
+                   "a layer follows a whole drag");
+            drag(on_stage(1100, 600), QPointF{0, 60 * zoom});
+            report(near(num("x"), 800, 2) && near(num("y"), 560, 2), "and a second one");
+            graphics->undo();
+            report(near(num("x"), 800, 2) && near(num("y"), 500, 0.01),
+                   "undo takes back one drag, not both");
+            graphics->undo();
+            report(near(num("x"), 700, 0.01), "and then the other");
+            mouse(QEvent::MouseButtonPress, on_stage(1000, 600));
+            mouse(QEvent::MouseButtonRelease, on_stage(1000, 600));
+            report(near(num("x"), 700, 0.01), "a click selects without moving");
+
+            // The corner opposite the one being pulled stays where it is, turned or not.
+            const auto corner = [&](double sx, double sy) {
+                const double a = num("rotation") * std::numbers::pi / 180;
+                const double x = sx * num("width") / 2, y = sy * num("height") / 2;
+                return QPointF{num("x") + num("width") / 2 + x * std::cos(a) - y * std::sin(a),
+                               num("y") + num("height") / 2 + x * std::sin(a) + y * std::cos(a)};
+            };
+            const QPointF fixed = corner(-1, -1), pulled = corner(1, 1);
+            drag(on_stage(pulled.x(), pulled.y()), QPointF{60 * zoom, 60 * zoom});
+            report(num("width") > 640 && near(corner(-1, -1).x(), fixed.x(), 0.01) &&
+                       near(corner(-1, -1).y(), fixed.y(), 0.01) &&
+                       near(corner(1, 1).x(), pulled.x() + 60, 3),
+                   "a corner resizes a turned layer about the opposite corner");
+            mouse(QEvent::MouseButtonPress, on_stage(30, 30));
+            mouse(QEvent::MouseButtonRelease, on_stage(30, 30));
+            report(graphics->selectedLayer().isEmpty(), "a click on nothing deselects");
+            graphics->selectLayer(rect);
+
+            // The handles are placed by C++ and the picture by the page. Ask the page.
+            // Answers come back as the title, numbered so an earlier one is never taken for this.
+            int asked = 0;
+            const auto ask = [&](QQuickItem* view, const QString& script) {
+                const QString tag = QStringLiteral("answer %1: ").arg(++asked);
+                const QString body = QStringLiteral(
+                    "requestAnimationFrame(() => requestAnimationFrame(() => {"
+                    "document.title = '%1' + (%2); }))").arg(tag, script);
+                const QString quoted = QString::fromUtf8(
+                    QJsonDocument(QJsonArray{body}).toJson(QJsonDocument::Compact));
+                QQmlExpression run(qmlContext(view), view,
+                                   QStringLiteral("runJavaScript(%1[0])").arg(quoted));
+                run.evaluate();
+                if (run.hasError())
+                    std::fprintf(stderr, "  .. %s\n", qPrintable(run.error().toString()));
+                wait_until([&] { return view->property("title").toString().startsWith(tag); });
+                return view->property("title").toString().sliced(
+                    std::min(tag.size(), view->property("title").toString().size()));
+            };
+            const auto rects = ask(stage, QStringLiteral(
+                "(r => [r.left, r.top, r.width, r.height].join())"
+                "(document.querySelector('.rect').getBoundingClientRect())")).split(u',');
+            const QRectF bounds = box->mapRectToItem(stage, box->boundingRect());
+            report(rects.size() == 4 && near(rects[0].toDouble(), bounds.x(), 1) &&
+                       near(rects[1].toDouble(), bounds.y(), 1) &&
+                       near(rects[2].toDouble(), bounds.width(), 1) &&
+                       near(rects[3].toDouble(), bounds.height(), 1),
+                   "the handles sit on the layer the page drew");
+            report(ask(stage, QStringLiteral("document.querySelector('.text').textContent")) ==
+                       QLatin1String("</script><b>Ada & Co"),
+                   "text reaches the page as text");
+
+            // And the exported file, opened on its own, is the same picture.
+            const QString page = graphics->exportHtml();
+            QQmlComponent component(&engine);
+            component.setData("import QtWebEngine\nWebEngineView { backgroundColor: \"transparent\" }",
+                              QUrl{});
+            std::unique_ptr<QObject> made{component.create()};
+            auto* exported = qobject_cast<QQuickItem*>(made.get());
+            report(exported && !page.isEmpty(), "the exported page can be opened");
+            if (rc)
+                return finish();
+            exported->setParentItem(window->contentItem());
+            // It lies over the panels, and would take the clicks meant for them.
+            exported->setEnabled(false);
+            exported->setSize(stage->size());
+            exported->setProperty("url", QUrl::fromLocalFile(page));
+            report(wait_until([&] {
+                return exported->property("title").toString() == QLatin1String("Stage Check");
+            }), "the exported page loads");
+            ask(exported, QStringLiteral("(seek(0), 1)"));
+            const auto picture = [&](QQuickItem* view) {
+                const auto grab = view->grabToImage();
+                bool done = false;
+                QObject::connect(grab.get(), &QQuickItemGrabResult::ready, &app,
+                                 [&done] { done = true; });
+                wait_until([&] { return done; });
+                return grab->image().convertToFormat(QImage::Format_RGBA8888);
+            };
+            const QImage on_the_stage = picture(stage), on_air = picture(exported);
+            int drawn = 0, different = 0;
+            for (int y = 0; y < on_the_stage.height(); ++y) {
+                for (int x = 0; x < on_the_stage.width(); ++x) {
+                    drawn += on_the_stage.pixelColor(x, y).alpha() > 0;
+                    different += !on_air.valid(x, y) ||
+                                 on_the_stage.pixel(x, y) != on_air.pixel(x, y);
+                }
+            }
+            std::fprintf(stderr, "  .. %dx%d, %d pixels drawn, %d differ\n",
+                         on_the_stage.width(), on_the_stage.height(), drawn, different);
+            report(drawn > 1000 && different == 0,
+                   "the stage and the exported page are the same picture");
+            const auto shot = [&](const QString& name) {
+                if (!parser.isSet(shot_opt))
+                    return;
+                QDir().mkpath(parser.value(shot_opt));
+                exported->setVisible(false);
+                QElapsedTimer settle;
+                settle.start();
+                wait_until([&] { return settle.elapsed() > 300; });
+                window->grabWindow().save(parser.value(shot_opt) + u'/' + name +
+                                          QStringLiteral(".png"));
+                exported->setVisible(true);
+            };
+            shot(QStringLiteral("graphics"));
+
+            // ---- lining things up ----
+            {
+                const auto click = [&](QQuickItem* item) {
+                    const QPointF at = item->mapToScene(item->boundingRect().center());
+                    mouse(QEvent::MouseButtonPress, at);
+                    mouse(QEvent::MouseButtonRelease, at);
+                };
+                const auto guides = [&] {
+                    QList<QQuickItem*> out;
+                    for (QQuickItem* g : collect(window->contentItem(),
+                                                 QLatin1String("graphicsGuide")))
+                        if (g->isVisible())
+                            out << g;
+                    return out;
+                };
+                /// The selected layer at the playhead.
+                const auto now = [&](const char* key) {
+                    for (const QVariant& l : graphics->frame())
+                        if (l.toMap().value(QStringLiteral("selected")).toBool())
+                            return l.toMap().value(QLatin1String(key)).toDouble();
+                    return std::nan("");
+                };
+                const auto place = [&](double x, double y) {
+                    graphics->setChannelValue(QStringLiteral("x"), x);
+                    graphics->setChannelValue(QStringLiteral("y"), y);
+                    graphics->endGesture();
+                };
+                auto* snap = one("graphicsSnap");
+                // Found in no particular order; wanted as they are read, from the top.
+                auto buttons = collect(window->contentItem(), QLatin1String("graphicsAlign"));
+                std::ranges::sort(buttons, {}, [](QQuickItem* b) {
+                    return b->mapToScene(QPointF{0, 0}).y();
+                });
+                report(snap && buttons.size() == 6, "the tools have a snap switch and six align buttons");
+                if (rc)
+                    return finish();
+                click(snap);
+                report(preferences->snapGraphics(), "the switch turns snapping on");
+
+                auto* tools = one("graphicsTools");
+                auto* divider = one("graphicsToolsDivider");
+                auto* first = one("graphicsFirstTool");
+                report(tools && divider && first, "the tools have a divider");
+                if (rc)
+                    return finish();
+                const auto top = [](QQuickItem* i) { return i->mapToScene(QPointF{0, 0}).y(); };
+                report(!tools->property("lying").toBool() && top(first) < top(divider) &&
+                           top(divider) < top(snap),
+                       "standing, the alignment tools are below the divider");
+                const double was = top(divider), below = top(snap);
+                drag(divider->mapToScene(divider->boundingRect().center()), QPointF{0, 40});
+                report(near(top(divider), was + 40, 1) && near(top(snap), below + 40, 1),
+                       "dragging the divider moves what is below it");
+                report(near(preferences->graphicsToolsSplit(),
+                            (divider->y() + 3) / tools->height(), 0.01),
+                       "and where it was left is remembered");
+                drag(divider->mapToScene(divider->boundingRect().center()), QPointF{0, 5000});
+                report(tools->height() - divider->y() >= 30, "neither side can be closed altogether");
+                preferences->setGraphicsToolsSplit(0.55);
+
+                graphics->addLayer(QStringLiteral("rect"));
+                graphics->selectLayer(last_layer());
+                graphics->setChannelValue(QStringLiteral("width"), 200);
+                graphics->setChannelValue(QStringLiteral("height"), 100);
+
+                // Eight pixels short of the middle, which is inside the reach at this size.
+                place(300, 850);
+                const QPointF from = on_stage(400, 900), to = on_stage(952, 900);
+                mouse(QEvent::MouseButtonPress, from);
+                for (int i = 1; i <= 10; ++i)
+                    mouse(QEvent::MouseMove, from + (to - from) * i / 10.0);
+                report(near(now("x"), 860, 0.01), "a layer dragged near the middle snaps to it");
+                report(std::ranges::any_of(guides(), [&](QQuickItem* g) {
+                           return near(g->mapToItem(stage, QPointF{0, 0}).x(), 960 * zoom, 1) &&
+                                  g->width() == 1 && g->height() > 100;
+                       }), "and a guide shows what it lined up with");
+                shot(QStringLiteral("snapping"));
+                mouse(QEvent::MouseButtonRelease, to);
+                report(guides().isEmpty(), "the guides go when the drag ends");
+                graphics->undo();
+                report(near(now("x"), 300, 0.01), "a snapped drag is one undo step");
+
+                // The text starts at 200.
+                drag(on_stage(400, 900), QPointF{-94 * zoom, 0});
+                report(near(now("x"), 200, 0.01), "a layer snaps to the edge of another one");
+
+                place(300, 850);
+                held = Qt::ControlModifier;
+                drag(on_stage(400, 900), QPointF{552 * zoom, 0});
+                held = Qt::NoModifier;
+                report(near(now("x"), 852, 2) && !near(now("x"), 860, 1),
+                       "holding Control drags freely");
+
+                place(1500, 850);
+                drag(on_stage(1700, 950), QPointF{212 * zoom, 0});
+                report(near(now("x"), 1500, 0.01) && near(now("width"), 420, 0.01),
+                       "a corner snaps to the edge of the graphic");
+                graphics->setChannelValue(QStringLiteral("width"), 200);
+                graphics->setChannelValue(QStringLiteral("height"), 100);
+
+                click(snap);
+                place(300, 850);
+                drag(on_stage(400, 900), QPointF{552 * zoom, 0});
+                report(!preferences->snapGraphics() && near(now("x"), 852, 2) &&
+                           !near(now("x"), 860, 1), "switched off, nothing snaps");
+                click(snap);
+
+                const double want[] = {0, 860, 1720, 0, 490, 980};
+                for (int i = 0; i < 6; ++i) {
+                    place(300, 850);
+                    click(buttons[i]);
+                    report(near(now(i < 3 ? "x" : "y"), want[i], 0.01) &&
+                               near(now(i < 3 ? "y" : "x"), i < 3 ? 850 : 300, 0.01),
+                           qPrintable(QStringLiteral("align button %1 moves the layer where it says")
+                                          .arg(i + 1)));
+                    graphics->undo();
+                    report(near(now("x"), 300, 0.01) && near(now("y"), 850, 0.01),
+                           "and undo puts it back");
+                }
+
+                // A turned layer goes by what is seen of it, not by its unturned box.
+                place(300, 850);
+                graphics->setChannelValue(QStringLiteral("rotation"), 90);
+                click(buttons[0]);
+                report(near(now("x"), -50, 0.01), "a turned layer aligns by its visible edge");
+
+                graphics->setLayerProperty(QStringLiteral("locked"), true);
+                click(buttons[2]);
+                report(near(now("x"), -50, 0.01), "a locked layer stays put");
+                graphics->setLayerProperty(QStringLiteral("locked"), false);
+                graphics->removeSelectedLayer();
+
+                // ---- several at once ----
+                const auto of = [&](const QString& id, const char* key) {
+                    for (const QVariant& l : graphics->frame())
+                        if (l.toMap().value(QStringLiteral("id")).toString() == id)
+                            return l.toMap().value(QLatin1String(key)).toDouble();
+                    return std::nan("");
+                };
+                // Out of the way of the box drawn below.
+                QStringList others;
+                for (const QVariant& l : graphics->frame())
+                    others << l.toMap().value(QStringLiteral("id")).toString();
+                const auto lock = [&](bool on) {
+                    for (const QString& other : others) {
+                        graphics->selectLayer(other);
+                        graphics->setLayerProperty(QStringLiteral("locked"), on);
+                    }
+                    graphics->selectLayer({});
+                };
+                lock(true);
+                const double boxes[3][4] = {
+                    {100, 200, 200, 100}, {500, 350, 300, 60}, {900, 700, 100, 100}};
+                QStringList three;
+                for (const auto& b : boxes) {
+                    graphics->addLayer(QStringLiteral("rect"));
+                    three << last_layer();
+                    graphics->setChannelValue(QStringLiteral("width"), b[2]);
+                    graphics->setChannelValue(QStringLiteral("height"), b[3]);
+                    place(b[0], b[1]);
+                }
+                const auto tap = [&](QPointF at, Qt::KeyboardModifiers with = Qt::NoModifier) {
+                    held = with;
+                    mouse(QEvent::MouseButtonPress, at);
+                    mouse(QEvent::MouseButtonRelease, at);
+                    held = Qt::NoModifier;
+                };
+                const auto middle = [&](int i) {
+                    return on_stage(of(three[i], "x") + boxes[i][2] / 2,
+                                    of(three[i], "y") + boxes[i][3] / 2);
+                };
+                const auto at_home = [&] {
+                    for (int i = 0; i < 3; ++i)
+                        if (!near(of(three[i], "x"), boxes[i][0], 0.01) ||
+                            !near(of(three[i], "y"), boxes[i][1], 0.01))
+                            return false;
+                    return true;
+                };
+                tap(middle(0));
+                tap(middle(1), Qt::ControlModifier);
+                report(graphics->selectedLayers() == three.first(2), "Control and a click adds a layer");
+                tap(middle(2), Qt::ShiftModifier);
+                report(graphics->selectedLayers() == three && at_home(),
+                       "and so does Shift, and neither moves one");
+                shot(QStringLiteral("several"));
+
+                const double lined[6][3] = {{100, 100, 100}, {450, 400, 500}, {800, 700, 900},
+                                            {200, 200, 200}, {450, 470, 450}, {700, 740, 700}};
+                for (int b = 0; b < 6; ++b) {
+                    click(buttons[b]);
+                    bool right = true;
+                    for (int i = 0; i < 3; ++i)
+                        right &= near(of(three[i], b < 3 ? "x" : "y"), lined[b][i], 0.01) &&
+                                 near(of(three[i], b < 3 ? "y" : "x"), boxes[i][b < 3 ? 1 : 0], 0.01);
+                    report(right, qPrintable(QStringLiteral(
+                        "align button %1 lines several up with each other").arg(b + 1)));
+                    graphics->undo();
+                    report(at_home() && graphics->selectedLayers() == three,
+                           "and one undo puts them all back, still selected");
+                }
+
+                preferences->setSnapGraphics(false);
+                drag(middle(1), QPointF{50 * zoom, 90 * zoom});
+                bool together = true;
+                for (int i = 0; i < 3; ++i)
+                    together &= near(of(three[i], "x") - boxes[i][0], 50, 2) &&
+                                near(of(three[i], "y") - boxes[i][1], 90, 2);
+                report(together && graphics->selectedLayers() == three,
+                       "dragging one of them moves them all");
+                graphics->undo();
+                report(at_home(), "in one undo step");
+                preferences->setSnapGraphics(true);
+
+                tap(middle(1), Qt::ControlModifier);
+                report(graphics->selectedLayers() == QStringList{three[0], three[2]},
+                       "Control and a click takes one out again");
+                tap(middle(0));
+                report(graphics->selectedLayers() == QStringList{three[0]},
+                       "a plain click on one of them leaves just that one");
+                drag(on_stage(40, 180), QPointF{600 * zoom, 260 * zoom});
+                report(graphics->selectedLayers() == three.first(2),
+                       "a box drawn on the stage selects what it touches");
+
+                if (auto* rows = one("graphicsTimelineSurface")) {
+                    const auto line = [&](int i) {
+                        return rows->mapToScene(QPointF{60, 22 * (i + 0.5)});
+                    };
+                    tap(line(0));
+                    tap(line(2), Qt::ShiftModifier);
+                    report(graphics->selectedLayers() == three, "Shift takes a run of timeline layers");
+                    tap(line(1), Qt::ControlModifier);
+                    report(graphics->selectedLayers() == QStringList{three[0], three[2]},
+                           "and Control one at a time");
+                }
+
+                graphics->selectLayers(three);
+                const auto count = graphics->frame().size();
+                graphics->duplicateSelectedLayer();
+                report(graphics->frame().size() == count + 3 && graphics->selectedLayers().size() == 3 &&
+                           graphics->selectedLayers() != three, "several are duplicated at once");
+                graphics->removeSelectedLayer();
+                report(graphics->frame().size() == count, "and removed at once");
+                graphics->undo();
+                report(graphics->frame().size() == count + 3, "in one step");
+                graphics->undo();
+                graphics->selectLayers(three);
+                graphics->removeSelectedLayer();
+                lock(false);
+                graphics->selectLayer(rect);
+            }
+
+            // ---- the timeline ----
+            const auto details = [&](const QString& layer) {
+                for (const QVariant& l :
+                     graphics->graphic().value(QStringLiteral("layers")).toList())
+                    if (l.toMap().value(QStringLiteral("id")).toString() == layer)
+                        return l.toMap();
+                return QVariantMap{};
+            };
+            const auto keys = [&] {
+                QStringList out;
+                for (const QVariant& k : details(rect).value(QStringLiteral("channels")).toMap()
+                         .value(QStringLiteral("x")).toMap()
+                         .value(QStringLiteral("keys")).toList())
+                    out << k.toMap().value(QStringLiteral("at")).toString();
+                return out.join(u',');
+            };
+            graphics->selectLayer(rect);
+            graphics->setPlayhead(0);
+            graphics->setKeyframe(QStringLiteral("x"), true);
+            graphics->setPlayhead(30);
+            graphics->setKeyframe(QStringLiteral("x"), true);
+            QQuickItem* lanes = nullptr;
+            report(wait_until([&] { return (lanes = one("graphicsTimelineSurface")) != nullptr; }),
+                   "the timeline is there");
+            if (!lanes)
+                return finish();
+            auto* timeline = lanes->parentItem()->parentItem()->parentItem();
+            const auto lane_x = [&](int frame) {
+                QVariant x;
+                QMetaObject::invokeMethod(timeline, "xOf", Q_RETURN_ARG(QVariant, x),
+                                          Q_ARG(QVariant, frame));
+                return x.toDouble();
+            };
+            // The box is under the text, so its row is the second one down.
+            const auto on_lane = [&](int frame) {
+                return lanes->mapToScene(QPointF{lane_x(frame), 33});
+            };
+            drag(on_lane(30), on_lane(50) - on_lane(30));
+            report(keys() == QLatin1String("0,50"), qPrintable(
+                QStringLiteral("a keyframe follows a whole drag: %1").arg(keys())));
+            graphics->undo();
+            report(keys() == QLatin1String("0,30"), "and one undo puts it back");
+            report(!graphics->moveKeyframe(rect, QString{}, 30, 0) &&
+                       keys() == QLatin1String("0,30"),
+                   "a keyframe never lands on another");
+            graphics->setKeyframeEase(rect, QStringLiteral("x"), 0, QStringLiteral("hold"));
+            graphics->setPlayhead(0);
+            graphics->setChannelValue(QStringLiteral("x"), 100);
+            graphics->setPlayhead(29);
+            report(near(num("x"), 100, 0.01), "a held key holds until the next one");
+            graphics->setLayerSpan(rect, 20, 60, true);
+            report(keys() == QLatin1String("20,50"), "moving a bar takes its keyframes along");
+            graphics->setPlayhead(10);
+            report(!layer().value(QStringLiteral("visible")).toBool(),
+                   "a layer is off before its bar begins");
+            graphics->undo();
+            graphics->setPlayout(80, 40);
+            report(graphics->graphic().value(QStringLiteral("stop")).toInt() == 80 &&
+                       graphics->graphic().value(QStringLiteral("loop")).toInt() == 40,
+                   "a hold and a loop can be set");
+            graphics->setFormat(1920, 1080, 29.97, 60);
+            report(graphics->graphic().value(QStringLiteral("stop")).toInt() == 60 &&
+                       near(graphics->graphic().value(QStringLiteral("fps")).toDouble(), 29.97, 0.001),
+                   "a shorter graphic holds on its last frame");
+            graphics->undo();
+
+            // ---- every template, on the stage and in the page made from it ----
+            const auto open_page = [&](const QString& file, const QString& title) {
+                exported->setProperty("url", QUrl(QStringLiteral("about:blank")));
+                wait_until([&] { return exported->property("title").toString() != title; });
+                exported->setProperty("url", QUrl::fromLocalFile(file));
+                return wait_until([&] { return exported->property("title").toString() == title; });
+            };
+            const auto starters = graphics->templates();
+            report(starters.size() == 6, "the templates are in the build");
+            for (const QVariant& t : starters) {
+                const QString name = t.toMap().value(QStringLiteral("name")).toString();
+                const bool made_it =
+                    !graphics->createFromTemplate(t.toMap().value(QStringLiteral("id")).toString())
+                         .isEmpty();
+                report(made_it, qPrintable(QStringLiteral("'%1' opens").arg(name)));
+                if (!made_it)
+                    continue;
+                const QString file = graphics->exportAs(QStringLiteral("html"));
+                report(!file.isEmpty() && open_page(file, name),
+                       qPrintable(QStringLiteral("'%1' exports").arg(name)));
+                report(ask(exported, QStringLiteral("graphicState().errors.join() || 'none'")) ==
+                           QLatin1String("none"),
+                       "and runs without a complaint");
+                const int hold = graphics->graphic().value(QStringLiteral("stop")).toInt();
+                if (graphics->script().isEmpty()) {
+                    for (const int at : {hold / 5, hold}) {
+                        graphics->setPlayhead(at);
+                        ask(exported, QStringLiteral("(seek(%1), 1)").arg(at));
+                        ask(stage, QStringLiteral("1"));
+                        const QImage a = picture(stage), b = picture(exported);
+                        int ink = 0, off = 0;
+                        for (int y = 0; y < a.height(); ++y)
+                            for (int x = 0; x < a.width(); ++x) {
+                                ink += a.pixelColor(x, y).alpha() > 0;
+                                off += !b.valid(x, y) || a.pixel(x, y) != b.pixel(x, y);
+                            }
+                        report((at != hold || ink > 300) && off == 0,
+                               qPrintable(QStringLiteral("frame %1: %2 pixels drawn, %3 differ")
+                                              .arg(at).arg(ink).arg(off)));
+                    }
+                }
+                graphics->setPlayhead(hold);
+                shot(name);
+            }
+
+            // ---- a script, nested graphics and fields: the last template is the weather one ----
+            const QString said = QStringLiteral(
+                "[...document.querySelectorAll('.text')].map(e => e.textContent).join('|')");
+            graphics->setTestValue(QStringLiteral("_day2Name"), QStringLiteral("Tuesday"));
+            graphics->setTestValue(QStringLiteral("_day2Day"), QStringLiteral("31"));
+            graphics->selectLayer(graphics->frame().front().toMap()
+                                      .value(QStringLiteral("id")).toString());
+            shot(QStringLiteral("properties"));
+            workspace.activate(QStringLiteral("graphics-data"));
+            graphics->rehearsalCommand(QStringLiteral("play"));
+            const QString rehearsed = ask(stage, said);
+            report(graphics->rehearsing() && rehearsed.contains(QLatin1String("Tuesday")) &&
+                       rehearsed.contains(QStringLiteral("31°")) &&
+                       rehearsed.contains(QLatin1String("Friday")),
+                   "rehearsing runs the script on the graphics inside");
+            shot(QStringLiteral("rehearsing"));
+            if (auto* tabs = one("graphicsDataTabs"); parser.isSet(shot_opt) && tabs) {
+                tabs->setProperty("current", 1);
+                shot(QStringLiteral("fields"));
+                tabs->setProperty("current", 2);
+                shot(QStringLiteral("script"));
+                workspace.activate(QStringLiteral("graphics-library"));
+                shot(QStringLiteral("library"));
+            }
+            graphics->rehearse(false);
+            graphics->setScript(QStringLiteral("this is not ( a script"));
+            graphics->rehearsalCommand(QStringLiteral("play"));
+            report(wait_until([&] { return !graphics->problems().isEmpty(); }),
+                   "a broken script is reported");
+            graphics->undo();
+            report(!graphics->rehearsing(), "an edit goes back to editing");
+
+            for (const char* format : {"casparcg", "spx", "ograf"}) {
+                const QString file = graphics->exportAs(QLatin1String(format));
+                report(QFileInfo(file).size() > 100,
+                       qPrintable(QStringLiteral("%1 is written").arg(QLatin1String(format))));
+                if (QLatin1String(format) == QLatin1String("ograf"))
+                    continue;
+                report(open_page(file, QStringLiteral("Weather Three Day")), "and opens");
+                const QString data =
+                    QLatin1String(format) == QLatin1String("casparcg")
+                        ? QStringLiteral("<templateData><componentData id=\"_day1Name\"><data "
+                                         "id=\"text\" value=\"Monday &amp; on\"/>"
+                                         "</componentData></templateData>")
+                        : QStringLiteral("{\"_day1Name\":\"Monday & on\"}");
+                const QString quoted = QString::fromUtf8(
+                    QJsonDocument(QJsonArray{data}).toJson(QJsonDocument::Compact));
+                report(ask(exported, QStringLiteral("(update(%1[0]), play(), %2)").arg(quoted, said))
+                           .contains(QLatin1String("Monday & on")),
+                       "and takes its data the way that system sends it");
+            }
+            graphics->saveAsTemplate();
+            report(graphics->templates().size() == 7, "a graphic can be kept as a template");
+
+            // ---- on the show, from the Live panel's Play to the program picture ----
+            auto* air = munkicast::ui::OnAir::instance();
+            graphics->createFromTemplate(QStringLiteral(
+                ":/graphics/data/graphic-templates/Full Screen Title.json"));
+            graphics->save();
+            document.addScene(QStringLiteral("Show"));
+            document.activateScene(QString::fromStdString(
+                document.projectForBindings().scenes.back().id.to_string()));
+            air->addToScene(graphics->graphic().value(QStringLiteral("id")).toString());
+            report(air->graphics().size() == 1, "a graphic can be added to a scene");
+            if (rc)
+                return finish();
+            const auto live = [&] { return air->graphics().front().toMap(); };
+            const QString source = live().value(QStringLiteral("id")).toString();
+            for (int i = 0; i < workspace.workspacesModel()->rowCount(); ++i)
+                if (workspace.activeWorkspaceName() != QLatin1String("Live"))
+                    workspace.selectWorkspace(i);
+            workspace.openPanel(QStringLiteral("graphics-live"));
+            // How bright the middle of the program is: the title's backdrop, or black.
+            const auto program = [&] {
+                for (QQuickItem* item :
+                     collect(window->contentItem(), QStringLiteral("programFrame"))) {
+                    if (!item->isVisible() || item->width() < 40)
+                        continue;
+                    const QImage grab = window->grabWindow();
+                    const double dpr = window->devicePixelRatio();
+                    const QPointF at = item->mapToScene(
+                        QPointF{item->width() * 0.25, item->height() * 0.8}) * dpr;
+                    if (grab.valid(at.toPoint()))
+                        return qBlue(grab.pixel(at.toPoint()));
+                }
+                return -1;
+            };
+            shot(QStringLiteral("live"));
+            workspace.activate(QStringLiteral("program"));
+            report(wait_until([&] { return program() == 0; }), "nothing shows before Play");
+            air->setField(source, QStringLiteral("title"), QStringLiteral("Tonight"));
+            report(live().value(QStringLiteral("pending")).toBool(), "typing waits for Update");
+            air->play(source);
+            report(live().value(QStringLiteral("onAir")).toBool() &&
+                       !live().value(QStringLiteral("pending")).toBool(),
+                   "Play sends what was typed");
+            report(wait_until([&] { return program() > 40; }),
+                   qPrintable(QStringLiteral("Play puts it in the program: %1").arg(program())));
+            shot(QStringLiteral("on air"));
+            report(document.projectForBindings().sources.back().settings.contains("fields") &&
+                       !document.projectForBindings().sources.back().settings.contains(
+                           "live.command"),
+                   "the words are saved with the show and Play is not");
+            air->stop(source);
+            report(wait_until([&] { return program() == 0; }), "Stop takes it off");
+            graphics->removeGraphic();
+            report(!timeline->property("ready").toBool() &&
+                       timeline->property("duration").toInt() == 0,
+                   "removing the open graphic empties the timeline");
+
+            // ---- the tools along the top ----
+            // Last, because moving a panel makes it, and maybe its neighbours, anew.
+            for (int i = 0; i < workspace.workspacesModel()->rowCount(); ++i)
+                if (workspace.activeWorkspaceName() != QLatin1String("Graphics"))
+                    workspace.selectWorkspace(i);
+            graphics->createGraphic(QStringLiteral("Along The Top"));
+            graphics->addLayer(QStringLiteral("rect"));
+            graphics->selectLayer(last_layer());
+            workspace.focusPanel(QStringLiteral("graphics-tools"));
+            workspace.movePanelToEdge(QStringLiteral("up"));
+            // As thin as it goes, which is how a toolbar along the top is wanted.
+            for (int i = 0; i < workspace.dividersModel()->rowCount(); ++i) {
+                const QVariantMap d = workspace.dividerAt(i);
+                if (d.value(QStringLiteral("horizontal")).toBool() ||
+                    d.value(QStringLiteral("w")).toDouble() < window->width() * 0.9)
+                    continue;
+                const double x = d.value(QStringLiteral("x")).toDouble() + 40;
+                const double y = d.value(QStringLiteral("y")).toDouble() + 1;
+                if (workspace.beginDividerDrag(x, y)) {
+                    workspace.dragDividerTo(x, 0);
+                    workspace.endDividerDrag();
+                }
+                break;
+            }
+            const auto lying = [&]() -> QQuickItem* {
+                auto* tools = one("graphicsTools");
+                return tools && tools->property("lying").toBool() ? tools : nullptr;
+            };
+            report(wait_until([&] { return lying() && lying()->width() > 600 && lying()->height() < 40; }),
+                   "docked along the top, the tools lie down");
+            if (rc)
+                return finish();
+            {
+                auto row = collect(lying(), QLatin1String("graphicsAlign"));
+                row << one("graphicsSnap") << one("graphicsFirstTool");
+                std::ranges::sort(row, {}, [](QQuickItem* b) {
+                    return b->mapToScene(QPointF{0, 0}).x();
+                });
+                report(row.size() == 8 && row[0]->objectName() == QLatin1String("graphicsFirstTool") &&
+                           row[1]->objectName() == QLatin1String("graphicsSnap") &&
+                           std::ranges::all_of(row, [&](QQuickItem* b) {
+                               return near(b->mapToScene(QPointF{0, 0}).y(),
+                                           row[0]->mapToScene(QPointF{0, 0}).y(), 1);
+                           }), "and run in one row");
+                const QPointF at = row[2]->mapToScene(row[2]->boundingRect().center());
+                mouse(QEvent::MouseButtonPress, at);
+                mouse(QEvent::MouseButtonRelease, at);
+                report(near(graphics->frame().back().toMap().value(QStringLiteral("x")).toDouble(),
+                            0, 0.01), "where they still work");
+                shot(QStringLiteral("tools along the top"));
+            }
+            return finish();
         }
 
         if (parser.isSet(subdocument_check_opt)) {

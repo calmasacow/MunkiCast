@@ -694,7 +694,8 @@ const ldoc::Scene* program_scene(const ldoc::Project& project, const ldoc::Id& c
 /// recompositing a still picture for ever.
 bool is_live_source(std::string_view type) {
     return type == "source.screen" || type == "source.window" || type == "source.game" || type == "source.v4l2" ||
-           type == "source.browser" || type == "source.media" || type == "source.text" ||
+           type == "source.browser" || type == "source.graphic" || type == "source.media" ||
+           type == "source.text" ||
            type == "source.slideshow" || type == "source.playlist" ||
            type == "source.audio-input" || type == "source.audio-output" || type == "source.blackmagic";
 }
@@ -774,7 +775,7 @@ bool unfiltered_natural_size(const ldoc::Project& project, const ldoc::Canvas& c
             return width > 0 && height > 0;
         }
         if (src->type == "source.media" ||
-            src->type == "source.slideshow" || src->type == "source.playlist" || src->type == "source.browser" || src->type == "source.blackmagic") {
+            src->type == "source.slideshow" || src->type == "source.playlist" || src->type == "source.browser" || src->type == "source.graphic" || src->type == "source.blackmagic") {
             width = number_setting(src->settings, "width").value_or(1920);
             height = number_setting(src->settings, "height").value_or(1080);
             return width > 0 && height > 0 && width <= 4096 && height <= 4096;
@@ -2245,6 +2246,16 @@ constexpr FieldSpec kBrowser[] = {
          "enabled, its audio uses a private sound-server output and enters the mixer.", "note"},
 };
 
+constexpr FieldSpec kGraphic[] = {
+    {"graphic", "Graphic", "choice"},
+    {"", "Made on the Graphics tab. It is off air until it is played from the Graphics Live panel, "
+         "a shortcut, or by the setting below.", "note"},
+    {"autoPlay", "Play whenever the scene is shown", "bool", "", false},
+    {"width", "Width", "int", "", false, 1920, "", "px"},
+    {"height", "Height", "int", "", false, 1080, "", "px"},
+    {"fps", "Frame rate", "int", "", false, 60, "", "fps"},
+};
+
 constexpr FieldSpec kClone[] = {
     {"target", "Clone source", "choice"},
     {"audio", "Audio", "bool", "", false},
@@ -2410,6 +2421,7 @@ std::span<const FieldSpec> schema_for(std::string_view type) {
     if (type == "source.v4l2")         return kCamera;
     if (type == "source.blackmagic")   return kBlackmagic;
     if (type == "source.browser")      return kBrowser;
+    if (type == "source.graphic")      return kGraphic;
     if (type == "source.audio-input")  return kAudioInput;
     if (type == "source.audio-output") return kAudioOutput;
     // A type this build does not know -- a project from a later one. No fields rather than a
@@ -2517,6 +2529,7 @@ QVariantList Document::sourceTypes() const {
         {"source.v4l2", "Video Capture", "\u25C9"},
         {"source.blackmagic", "Blackmagic Device", "\u25C9"},
         {"source.browser", "Browser", "\u25CD"},
+        {"source.graphic", "Graphic", "\u25C8"},
         {"source.audio-input", "Audio Input", "\u266A"},
         {"source.audio-output", "Audio Output", "\u266B"},
     };
@@ -2820,6 +2833,15 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
             for (const auto& scene : session_->project().scenes) {
                 options.append(id_str(scene.id));
                 labels[id_str(scene.id)] = qstr(scene.name) + QStringLiteral(" (scene)");
+            }
+            m["choiceLabels"] = labels;
+        }
+        if (type == QLatin1String("source.graphic") && std::string_view{f.key} == "graphic") {
+            QVariantMap labels{{QString{}, QStringLiteral("None")}};
+            options.append(QString{});
+            for (const ldoc::SubdocRef& graphic : session_->project().graphics) {
+                options.append(id_str(graphic.id));
+                labels[id_str(graphic.id)] = qstr(graphic.name);
             }
             m["choiceLabels"] = labels;
         }

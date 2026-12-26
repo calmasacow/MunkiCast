@@ -63,6 +63,7 @@ constexpr std::array kKnownPanels = {
     KnownPanel{"audio-mixer", "Audio Mixer"},
     KnownPanel{"controls", "Transitions"},
     KnownPanel{"countdowns", "Countdown Timers"},
+    KnownPanel{"graphics-live", "Graphics Live"},
     KnownPanel{"outputs", "Outputs"},
     KnownPanel{"canvas", "Canvas"},
     KnownPanel{"info", "Info"},

@@ -5,14 +5,25 @@
 
 #include "document.hpp"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
-#include <QTextStream>
+#include <QFileInfo>
+#include <QFontDatabase>
+#include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRectF>
+#include <QUrl>
 
 #include <ldoc/json.hpp>
 #include <ldoc/project_io.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <vector>
 
 namespace munkicast::ui {
 namespace {
@@ -63,11 +74,79 @@ QVariantMap channel_map(const ldoc::Channel& c) {
     for (const ldoc::Keyframe& k : c.keys) {
         keys.append(QVariantMap{{QStringLiteral("at"), static_cast<qlonglong>(k.at)},
                                 {QStringLiteral("value"), k.value},
-                                {QStringLiteral("ease"), k.ease}});
+                                {QStringLiteral("ease"),
+                                 QString::fromStdString(std::string{to_string(k.ease)})}});
     }
     return QVariantMap{{QStringLiteral("constant"), c.constant},
                        {QStringLiteral("animated"), c.animated()},
                        {QStringLiteral("keys"), keys}};
+}
+
+const std::pair<const char*, bool ldoc::Look::*> kLookFlags[] = {
+    {"gradient", &ldoc::Look::gradient}, {"italic", &ldoc::Look::italic},
+    {"wrap", &ldoc::Look::wrap},         {"fit", &ldoc::Look::fit},
+};
+const std::pair<const char*, std::uint32_t ldoc::Look::*> kLookColours[] = {
+    {"color2", &ldoc::Look::color2},
+    {"borderColor", &ldoc::Look::border_color},
+    {"shadowColor", &ldoc::Look::shadow_color},
+};
+const std::pair<const char*, std::string ldoc::Look::*> kLookTexts[] = {
+    {"font", &ldoc::Look::font},
+    {"align", &ldoc::Look::align},
+    {"imageFit", &ldoc::Look::image_fit},
+};
+const std::pair<const char*, double ldoc::Look::*> kLookNumbers[] = {
+    {"gradientAngle", &ldoc::Look::gradient_angle},
+    {"radius", &ldoc::Look::radius},
+    {"border", &ldoc::Look::border},
+    {"shadowOpacity", &ldoc::Look::shadow_opacity},
+    {"shadowX", &ldoc::Look::shadow_x},
+    {"shadowY", &ldoc::Look::shadow_y},
+    {"shadowBlur", &ldoc::Look::shadow_blur},
+    {"blur", &ldoc::Look::blur},
+    {"letterSpacing", &ldoc::Look::letter_spacing},
+    {"lineHeight", &ldoc::Look::line_height},
+};
+
+QVariantMap look_map(const ldoc::Look& look) {
+    QVariantMap m{{"weight", look.weight}};
+    for (const auto& [name, field] : kLookFlags)
+        m.insert(QLatin1String(name), look.*field);
+    for (const auto& [name, field] : kLookColours)
+        m.insert(QLatin1String(name), hex(look.*field));
+    for (const auto& [name, field] : kLookTexts)
+        m.insert(QLatin1String(name), QString::fromStdString(look.*field));
+    for (const auto& [name, field] : kLookNumbers)
+        m.insert(QLatin1String(name), look.*field);
+    return m;
+}
+
+bool set_look(ldoc::Look& look, const QString& key, const QVariant& value) {
+    const auto set = [&](const auto& table, const auto& convert) {
+        for (const auto& [name, field] : table)
+            if (key == QLatin1String(name)) {
+                look.*field = convert();
+                return true;
+            }
+        return false;
+    };
+    if (key == QLatin1String("weight")) {
+        look.weight = std::clamp(value.toInt(), 100, 900);
+        return true;
+    }
+    return set(kLookFlags, [&] { return value.toBool(); }) ||
+           set(kLookColours,
+               [&] { return value.toString().mid(1).toUInt(nullptr, 16) & 0xFFFFFFU; }) ||
+           set(kLookTexts, [&] { return value.toString().toStdString(); }) ||
+           set(kLookNumbers, [&] { return value.toDouble(); });
+}
+
+std::filesystem::path g_templates;
+const QString kBuiltIn = QStringLiteral(":/graphics/data/graphic-templates");
+
+QString quoted(const QString& text) {
+    return QString::fromUtf8(QJsonDocument(QJsonArray{text}).toJson(QJsonDocument::Compact));
 }
 
 } // namespace
@@ -84,6 +163,8 @@ Graphics* Graphics::create(QQmlEngine* engine, QJSEngine*) {
             // A QML singleton is created the first time something asks for it, which may be
             // long after the project was opened. Seeding it here is what stops it starting
             // with no project in a session that already has one.
+            connect(g->document_, &Document::saving, g, &Graphics::saveAll);
+            connect(qApp, &QCoreApplication::aboutToQuit, g, &Graphics::saveAll);
             const QString open = g->document_->projectDirectory();
             if (!open.isEmpty())
                 g->setProject(std::filesystem::path{open.toStdString()});
@@ -92,7 +173,15 @@ Graphics* Graphics::create(QQmlEngine* engine, QJSEngine*) {
     return g;
 }
 
-Graphics::Graphics(QObject* parent) : QObject(parent) {}
+Graphics::Graphics(QObject* parent) : QObject(parent) {
+    connect(this, &Graphics::changed, this, &Graphics::frameChanged);
+    connect(this, &Graphics::changed, this, &Graphics::playheadChanged);
+    connect(this, &Graphics::changed, this, &Graphics::fieldsChanged);
+    // An edit is made to the graphic, not to the performance of it: the stage goes back to it.
+    connect(this, &Graphics::changed, this, [this] { rehearse(false); });
+}
+
+void Graphics::configure(std::filesystem::path templates) { g_templates = std::move(templates); }
 
 ldoc::GraphicHistory* Graphics::history() {
     return open_.is_nil() ? nullptr : bench_.graphic(open_);
@@ -124,6 +213,8 @@ QVariantMap Graphics::graphic() const {
             {QStringLiteral("kind"), QString::fromStdString(std::string{to_string(l.kind)})},
             {QStringLiteral("visible"), l.visible},
             {QStringLiteral("locked"), l.locked},
+            {QStringLiteral("in"), static_cast<qlonglong>(l.in)},
+            {QStringLiteral("out"), static_cast<qlonglong>(l.out.value_or(-1))},
             {QStringLiteral("channels"), channels},
         });
     }
@@ -136,6 +227,8 @@ QVariantMap Graphics::graphic() const {
         {QStringLiteral("height"), g.height},
         {QStringLiteral("duration"), static_cast<qlonglong>(g.duration)},
         {QStringLiteral("playhead"), static_cast<qlonglong>(g.playhead)},
+        {QStringLiteral("stop"), static_cast<qlonglong>(g.stop.value_or(-1))},
+        {QStringLiteral("loop"), static_cast<qlonglong>(g.loop.value_or(-1))},
         {QStringLiteral("layers"), layers},
     };
 }
@@ -156,7 +249,7 @@ QVariantList Graphics::frame() const {
             {QStringLiteral("id"), to_qt(l.id)},
             {QStringLiteral("name"), QString::fromStdString(l.name)},
             {QStringLiteral("kind"), QString::fromStdString(std::string{to_string(l.kind)})},
-            {QStringLiteral("visible"), l.visible},
+            {QStringLiteral("visible"), l.visible && at >= l.in && (!l.out || at < *l.out)},
             {QStringLiteral("locked"), l.locked},
             {QStringLiteral("x"), l.x.value_at(at)},
             {QStringLiteral("y"), l.y.value_at(at)},
@@ -170,9 +263,59 @@ QVariantList Graphics::frame() const {
             {QStringLiteral("fontSize"), l.font_size},
             {QStringLiteral("source"), QString::fromStdString(l.source)},
             {QStringLiteral("selected"), l.id == selected_layer_},
+            {QStringLiteral("chosen"),
+             l.id == selected_layer_ || std::ranges::contains(also_selected_, l.id)},
         });
     }
     return out;
+}
+
+QString Graphics::stagePage() const {
+    return graphic_page(QStringLiteral("Stage"), {});
+}
+
+std::optional<ldoc::Graphic> Graphics::find(const ldoc::Id& id) const {
+    if (const ldoc::GraphicHistory* h = bench_.graphic(id))
+        return h->document();
+    auto loaded = ldoc::load_graphic(dir_, id);
+    return loaded ? std::optional{std::move(*loaded)} : std::nullopt;
+}
+
+GraphicBundle Graphics::bundle(const ldoc::Graphic& root) const {
+    return bundle_graphic(root, [this](const ldoc::Id& id) { return find(id); });
+}
+
+QString Graphics::stageScript() const {
+    const ldoc::GraphicHistory* h = history();
+    if (!h)
+        return {};
+    GraphicBundle all = bundle(h->document());
+    all.root.fonts.clear();
+    for (auto& [id, g] : all.nested)
+        g.fonts.clear();
+    return QStringLiteral("showGraphic(%1);").arg(show_arguments(all, h->document().playhead));
+}
+
+QString Graphics::stageFonts() const {
+    const ldoc::GraphicHistory* h = history();
+    if (!h)
+        return {};
+    GraphicBundle all = bundle(h->document());
+    if (all.root.fonts.empty() &&
+        std::ranges::all_of(all.nested, [](const auto& n) { return n.second.fonts.empty(); }))
+        return {};
+    embed_files(all, false);
+    QJsonArray fonts;
+    for (const ldoc::GraphicFont& f : all.root.fonts)
+        fonts.append(QJsonObject{{"family", QString::fromStdString(f.family)},
+                                 {"file", QString::fromStdString(f.file)}});
+    return QStringLiteral("loadGraphicFonts(%1);")
+        .arg(QString::fromUtf8(QJsonDocument(fonts).toJson(QJsonDocument::Compact)));
+}
+
+int Graphics::playhead() const {
+    const ldoc::GraphicHistory* h = history();
+    return h ? static_cast<int>(h->document().playhead) : 0;
 }
 
 QStringList Graphics::dataFields() const {
@@ -197,6 +340,22 @@ QVariantList Graphics::graphics() const {
     return rows;
 }
 
+std::vector<const ldoc::Layer*> Graphics::all_selected() const {
+    std::vector<const ldoc::Layer*> out;
+    if (const ldoc::GraphicHistory* h = history())
+        for (const ldoc::Layer& l : h->document().layers)
+            if (l.id == selected_layer_ || std::ranges::contains(also_selected_, l.id))
+                out.push_back(&l);
+    return out;
+}
+
+QStringList Graphics::selectedLayers() const {
+    QStringList out;
+    for (const ldoc::Layer* l : all_selected())
+        out << to_qt(l->id);
+    return out;
+}
+
 QString Graphics::selectedLayer() const {
     return to_qt(selected_layer_);
 }
@@ -218,6 +377,9 @@ QVariantMap Graphics::selectedLayerDetails() const {
         {QStringLiteral("text"), QString::fromStdString(l->text)},
         {QStringLiteral("dataField"), QString::fromStdString(l->data_field)},
         {QStringLiteral("fontSize"), l->font_size},
+        {QStringLiteral("source"), QString::fromStdString(l->source)},
+        {QStringLiteral("mask"), to_qt(l->mask)},
+        {QStringLiteral("look"), look_map(l->look)},
         {QStringLiteral("channels"), channels},
     };
 }
@@ -238,46 +400,135 @@ bool Graphics::dirty() const {
 }
 
 void Graphics::setProject(const std::filesystem::path& dir) {
+    saveAll();
+    rehearse(false);
     bench_.clear();
     open_ = {};
     selected_layer_ = {};
+    also_selected_.clear();
     dir_ = dir;
+    // A project from another machine, or from a build with an older renderer.
+    write_pages();
     emit changed();
     emit listChanged();
     emit selectionChanged();
 }
 
-QString Graphics::createGraphic(const QString& name) {
+QString Graphics::adopt(GraphicBundle bundle) {
     if (dir_.empty()) {
         emit notice(tr("Open a project before making a graphic."));
         return {};
     }
-
-    ldoc::Graphic g;
-    g.id = ldoc::Id::generate();
-    g.name = name.isEmpty() ? tr("Graphic").toStdString() : name.toStdString();
-
-    if (const auto r = ldoc::save_graphic(dir_, g, 0); !r) {
-        emit notice(tr("The graphic could not be written: %1")
-                        .arg(QString::fromStdString(r.error())));
-        return {};
+    // New ids throughout: the same template used twice is two graphics.
+    std::map<std::string, ldoc::Id> renamed;
+    for (const auto& [id, g] : bundle.nested)
+        renamed.emplace(id.to_string(), ldoc::Id::generate());
+    std::vector<ldoc::Graphic> all;
+    for (auto& [id, g] : bundle.nested) {
+        g.id = renamed.at(id.to_string());
+        all.push_back(std::move(g));
     }
+    bundle.root.id = ldoc::Id::generate();
+    all.push_back(std::move(bundle.root));
 
-    ldoc::SubdocRef ref;
-    ref.id = g.id;
-    ref.name = g.name;
-    if (document_)
-        document_->runCommand(
-            ldoc::AddGraphicRef{ref, document_->projectForBindings().graphics.size()});
+    for (ldoc::Graphic& g : all) {
+        for (ldoc::Layer& l : g.layers)
+            if (const auto it = renamed.find(l.source);
+                l.kind == ldoc::LayerKind::Composition && it != renamed.end())
+                l.source = it->second.to_string();
+        if (const auto r = ldoc::save_graphic(dir_, g, 0); !r) {
+            emit notice(tr("The graphic could not be written: %1")
+                            .arg(QString::fromStdString(r.error())));
+            return {};
+        }
+    }
+    if (document_) {
+        std::vector<ldoc::Command> commands;
+        std::size_t at = document_->projectForBindings().graphics.size();
+        for (const ldoc::Graphic& g : all) {
+            ldoc::SubdocRef ref;
+            ref.id = g.id;
+            ref.name = g.name;
+            commands.push_back(ldoc::AddGraphicRef{std::move(ref), at++});
+        }
+        document_->runCommand(commands.size() == 1
+                                  ? commands.front()
+                                  : ldoc::make_batch(std::move(commands),
+                                                     "Add '" + all.back().name + "'"));
+    }
+    write_pages();
+    const QString id = to_qt(all.back().id);
+    openGraphic(id);
+    return id;
+}
 
-    const ldoc::Id id = g.id;
-    bench_.open_graphic(std::move(g));
-    open_ = id;
+QString Graphics::createGraphic(const QString& name) {
+    ldoc::Graphic g;
+    g.name = name.isEmpty() ? tr("Graphic").toStdString() : name.toStdString();
+    return adopt({std::move(g), {}});
+}
+
+QString Graphics::duplicateGraphic() {
+    const ldoc::GraphicHistory* h = history();
+    if (!h)
+        return {};
+    // What it plays is shared with the original, not copied.
+    ldoc::Graphic g = h->document();
+    g.name = tr("%1 copy").arg(QString::fromStdString(g.name)).toStdString();
+    return adopt({std::move(g), {}});
+}
+
+void Graphics::renameGraphic(const QString& name) {
+    if (!history() || name.trimmed().isEmpty())
+        return;
+    if (run(ldoc::SetGraphicName{name.trimmed().toStdString()}) && document_)
+        document_->runCommand(ldoc::RenameGraphicRef{open_, name.trimmed().toStdString()});
+    emit listChanged();
+}
+
+void Graphics::removeGraphic() {
+    ldoc::GraphicHistory* h = history();
+    if (!h || !document_)
+        return;
+    write(*h);
+    const ldoc::Id gone = open_;
+    rehearse(false);
+    open_ = {};
     selected_layer_ = {};
+    also_selected_.clear();
+    bench_.close_graphic(gone);
+    document_->runCommand(ldoc::RemoveGraphicRef{gone});
     emit changed();
     emit listChanged();
     emit selectionChanged();
-    return to_qt(id);
+}
+
+void Graphics::setFormat(int width, int height, double fps, int duration) {
+    const ldoc::GraphicHistory* h = history();
+    if (!h)
+        return;
+    const ldoc::Graphic& g = h->document();
+    ldoc::Fps rate = g.fps;
+    if (std::abs(fps - g.fps.hz()) > 0.005) {
+        // 29.97 and its relations are fractions, and rounding them drifts a frame a minute.
+        const double whole = std::round(fps);
+        rate = std::abs(fps - whole) < 0.005
+                   ? ldoc::Fps{static_cast<std::int32_t>(whole), 1}
+                   : ldoc::Fps{static_cast<std::int32_t>(std::ceil(fps)) * 1000, 1001};
+    }
+    duration = std::max(1, duration);
+    std::vector<ldoc::GraphicCommand> commands;
+    // Shortened past where it holds, it holds on its last frame.
+    if (g.stop && *g.stop > duration)
+        commands.push_back(ldoc::SetGraphicPlayout{
+            duration, g.loop && *g.loop < duration ? g.loop : std::nullopt});
+    else if (g.loop && *g.loop >= duration)
+        commands.push_back(ldoc::SetGraphicPlayout{g.stop, std::nullopt});
+    commands.push_back(
+        ldoc::SetGraphicFormat{rate, std::max(1, width), std::max(1, height), duration});
+    run(ldoc::make_graphic_batch(std::move(commands), "Change the graphic's format"));
+    if (playhead() > duration)
+        setPlayhead(duration);
 }
 
 void Graphics::openGraphic(const QString& id) {
@@ -293,38 +544,103 @@ void Graphics::openGraphic(const QString& id) {
         }
         bench_.open_graphic(std::move(*loaded));
     }
+    if (open_ != wanted) {
+        rehearse(false);
+        test_values_.clear();
+    }
     open_ = wanted;
     selected_layer_ = {};
+    also_selected_.clear();
+    for (const ldoc::GraphicFont& f : history()->document().fonts)
+        QFontDatabase::addApplicationFont(QString::fromStdString(f.file));
     emit changed();
     emit listChanged();
     emit selectionChanged();
+}
+
+bool Graphics::write(ldoc::GraphicHistory& h) {
+    if (const auto r = ldoc::save_graphic(dir_, h.document(), 0); !r) {
+        emit notice(tr("The graphic could not be saved: %1")
+                        .arg(QString::fromStdString(r.error())));
+        return false;
+    }
+    h.note_saved();
+    return true;
 }
 
 void Graphics::save() {
     ldoc::GraphicHistory* h = history();
     if (!h || dir_.empty())
         return;
-    if (const auto r = ldoc::save_graphic(dir_, h->document(), 0); !r) {
-        emit notice(tr("The graphic could not be saved: %1")
-                        .arg(QString::fromStdString(r.error())));
-        return;
-    }
-    h->note_saved();
+    if (write(*h))
+        write_pages();
     emit changed();
 }
 
-void Graphics::run(const ldoc::GraphicCommand& command, const QString& gesture) {
+void Graphics::saveAll() {
+    if (dir_.empty())
+        return;
+    bool wrote = false;
+    for (const ldoc::Id& id : bench_.open_graphics())
+        if (ldoc::GraphicHistory* h = bench_.graphic(id); h && h->dirty())
+            wrote = write(*h) || wrote;
+    if (!wrote)
+        return;
+    write_pages();
+    emit changed();
+}
+
+void Graphics::write_pages() {
+    if (dir_.empty() || !document_)
+        return;
+    // From the files and not from what is being edited: unsaved work does not go on air.
+    const auto saved = [this](const ldoc::Id& id) -> std::optional<ldoc::Graphic> {
+        auto loaded = ldoc::load_graphic(dir_, id);
+        return loaded ? std::optional{std::move(*loaded)} : std::nullopt;
+    };
+    bool wrote = false;
+    for (const ldoc::SubdocRef& ref : document_->projectForBindings().graphics) {
+        auto root = saved(ref.id);
+        if (!root)
+            continue;
+        // Where the editor was looking is no reason for a source to load its page again.
+        root->playhead = 0;
+        GraphicBundle all = bundle_graphic(std::move(*root), saved);
+        for (auto& [id, g] : all.nested)
+            g.playhead = 0;
+        embed_files(all, false);
+        const QByteArray page =
+            graphic_page(QString::fromStdString(all.root.name),
+                         QStringLiteral("openGraphic(%1);").arg(open_arguments(all)))
+                .toUtf8();
+        const QString path = QString::fromStdString(air_page_path(dir_, ref.id).string());
+        QFile old(path);
+        if (page.isEmpty() || (old.open(QIODevice::ReadOnly) && old.readAll() == page))
+            continue;
+        old.close();
+        QDir().mkpath(QFileInfo(path).path());
+        if (write_whole(path, page))
+            wrote = true;
+        else
+            emit notice(tr("The page could not be written to %1.").arg(path));
+    }
+    if (wrote)
+        emit published();
+}
+
+bool Graphics::run(const ldoc::GraphicCommand& command, const QString& gesture) {
     ldoc::GraphicHistory* h = history();
     if (!h)
-        return;
+        return false;
     const auto applied = gesture.isEmpty() ? h->run(command)
                                            : h->run(command, gesture.toStdString());
     if (!applied) {
         emit notice(QString::fromStdString(applied.error()));
-        return;
+        return false;
     }
     emit changed();
     emit selectionChanged();
+    return true;
 }
 
 void Graphics::undo() {
@@ -363,7 +679,8 @@ void Graphics::setPlayhead(int frame) {
     // Not a command, for the same reason the timeline's playhead is not one.
     const_cast<ldoc::Graphic&>(h->document()).playhead =
         std::clamp<ldoc::Frame>(frame, 0, h->document().duration);
-    emit changed();
+    emit playheadChanged();
+    emit frameChanged();
 }
 
 void Graphics::addLayer(const QString& kind) {
@@ -374,9 +691,13 @@ void Graphics::addLayer(const QString& kind) {
 
     ldoc::Layer l;
     l.id = ldoc::Id::generate();
-    l.kind = kind == QLatin1String("text")   ? ldoc::LayerKind::Text
-             : kind == QLatin1String("image") ? ldoc::LayerKind::Image
-                                              : ldoc::LayerKind::Rect;
+    if (kind == QLatin1String("image")) {
+        emit notice(tr("Choose a picture, or drop one on the stage."));
+        return;
+    }
+    l.kind = kind == QLatin1String("text")      ? ldoc::LayerKind::Text
+             : kind == QLatin1String("ellipse") ? ldoc::LayerKind::Ellipse
+                                                : ldoc::LayerKind::Rect;
     l.name = QStringLiteral("%1 %2")
                  .arg(kind.isEmpty() ? QStringLiteral("Layer") : kind)
                  .arg(g.layers.size() + 1)
@@ -396,75 +717,282 @@ void Graphics::addLayer(const QString& kind) {
         l.color = 0x1D4E89;
     }
 
-    // An image layer with no file would be refused by `apply`, so it is not offered until
-    // there is a picture to give it.
-    if (l.kind == ldoc::LayerKind::Image) {
-        emit notice(tr("Add an image layer by dropping a picture on the stage."));
+    insert_layer(std::move(l));
+}
+
+void Graphics::insert_layer(ldoc::Layer l) {
+    const ldoc::Id id = l.id;
+    if (run(ldoc::AddLayer{std::move(l), history()->document().layers.size()}))
+        selectLayer(to_qt(id));
+}
+
+void Graphics::addImage(const QString& path) {
+    const ldoc::GraphicHistory* h = history();
+    const QString file = path.startsWith(QLatin1String("file:")) ? QUrl(path).toLocalFile() : path;
+    if (!h || file.isEmpty())
+        return;
+    if (!QFileInfo(file).isFile()) {
+        emit notice(tr("There is no picture at %1.").arg(file));
         return;
     }
-    run(ldoc::AddLayer{std::move(l), g.layers.size()});
+    const ldoc::Graphic& g = h->document();
+    ldoc::Layer l;
+    l.id = ldoc::Id::generate();
+    l.kind = ldoc::LayerKind::Image;
+    l.name = QFileInfo(file).completeBaseName().toStdString();
+    l.source = QFileInfo(file).absoluteFilePath().toStdString();
+    l.opacity.constant = 1.0;
+    // Its own size, or as much of it as fits.
+    QSizeF size = QImageReader(file).size();
+    if (size.isEmpty())
+        size = {g.width * 0.25, g.width * 0.25};
+    if (size.width() > g.width || size.height() > g.height)
+        size.scale(g.width, g.height, Qt::KeepAspectRatio);
+    l.width.constant = std::round(size.width());
+    l.height.constant = std::round(size.height());
+    l.x.constant = std::round((g.width - size.width()) / 2);
+    l.y.constant = std::round((g.height - size.height()) / 2);
+    insert_layer(std::move(l));
+}
+
+QVariantList Graphics::compositionChoices() const {
+    QVariantList out;
+    if (!history() || !document_)
+        return out;
+    const auto look = [this](const ldoc::Id& id) { return find(id); };
+    for (const ldoc::SubdocRef& ref : document_->projectForBindings().graphics)
+        if (!would_nest_itself(open_, ref.id, look))
+            out.append(QVariantMap{{"id", to_qt(ref.id)},
+                                   {"name", QString::fromStdString(ref.name)}});
+    return out;
+}
+
+void Graphics::addComposition(const QString& graphicId) {
+    const ldoc::Id id = from_qt(graphicId);
+    if (!history() || id.is_nil())
+        return;
+    const auto inner = find(id);
+    if (!inner)
+        return;
+    if (would_nest_itself(open_, id, [this](const ldoc::Id& i) { return find(i); })) {
+        emit notice(tr("'%1' already plays this graphic, so it cannot play inside it.")
+                        .arg(QString::fromStdString(inner->name)));
+        return;
+    }
+    ldoc::Layer l;
+    l.id = ldoc::Id::generate();
+    l.kind = ldoc::LayerKind::Composition;
+    l.name = inner->name;
+    l.source = id.to_string();
+    l.width.constant = inner->width;
+    l.height.constant = inner->height;
+    l.opacity.constant = 1.0;
+    insert_layer(std::move(l));
+}
+
+void Graphics::duplicateSelectedLayer() {
+    std::vector<ldoc::GraphicCommand> commands;
+    QStringList copies;
+    for (const ldoc::Layer* l : all_selected()) {
+        ldoc::Layer copy = *l;
+        copy.id = ldoc::Id::generate();
+        copy.name += " copy";
+        copy.locked = false;
+        copies << to_qt(copy.id);
+        commands.push_back(
+            ldoc::AddLayer{std::move(copy), history()->document().layers.size() + commands.size()});
+    }
+    if (!commands.empty() && run(ldoc::make_graphic_batch(std::move(commands), "Duplicate")))
+        selectLayers(copies);
+}
+
+void Graphics::reorderLayer(const QString& id, int index) {
+    const ldoc::GraphicHistory* h = history();
+    if (!h || h->document().layers.empty())
+        return;
+    const auto& layers = h->document().layers;
+    const auto at = std::ranges::find(layers, from_qt(id), &ldoc::Layer::id);
+    const auto to = std::clamp<std::ptrdiff_t>(index, 0, std::ssize(layers) - 1);
+    if (at != layers.end() && at - layers.begin() != to)
+        run(ldoc::MoveLayer{at->id, static_cast<std::size_t>(to)});
 }
 
 void Graphics::removeSelectedLayer() {
-    if (selected_layer_.is_nil())
+    const auto gone = all_selected();
+    if (gone.empty())
         return;
-    run(ldoc::RemoveLayer{selected_layer_});
+    // Whatever they masked is shown whole again, in the same step.
+    std::vector<ldoc::GraphicCommand> commands;
+    for (const ldoc::Layer& l : history()->document().layers)
+        if (std::ranges::contains(gone, l.mask, &ldoc::Layer::id))
+            commands.push_back(ldoc::SetLayer{l.id, l.name, l.visible, l.locked, l.color, l.text,
+                                              l.data_field, l.font_size, l.source, l.look, {}});
+    for (const ldoc::Layer* l : gone)
+        commands.push_back(ldoc::RemoveLayer{l->id});
+    if (!run(ldoc::make_graphic_batch(std::move(commands), "Remove layer")))
+        return;
     selected_layer_ = {};
+    also_selected_.clear();
     emit selectionChanged();
 }
 
 void Graphics::selectLayer(const QString& id) {
-    selected_layer_ = from_qt(id);
+    selectLayers({id});
+}
+
+void Graphics::selectLayers(const QStringList& ids) {
+    also_selected_.clear();
+    for (const QString& id : ids)
+        also_selected_.push_back(from_qt(id));
+    selected_layer_ = {};
+    if (!also_selected_.empty()) {
+        selected_layer_ = also_selected_.back();
+        also_selected_.pop_back();
+    }
     emit selectionChanged();
     emit changed();
 }
 
-void Graphics::moveSelectedLayer(double x, double y) {
+void Graphics::toggleLayer(const QString& id) {
+    QStringList ids = selectedLayers();
+    // The leading one last, where `selectLayers` looks for it.
+    if (ids.removeOne(selectedLayer()))
+        ids << selectedLayer();
+    if (!ids.removeOne(id))
+        ids << id;
+    selectLayers(ids);
+}
+
+void Graphics::leadWith(const QString& id) {
+    QStringList ids = selectedLayers();
+    if (ids.removeOne(id))
+        selectLayers(ids << id);
+}
+
+namespace {
+
+/// Give one channel of a layer this value at a frame, if it does not have it already.
+void change_at(std::vector<ldoc::GraphicCommand>& commands, const ldoc::Layer& l,
+               ldoc::ChannelId which, double value, ldoc::Frame at) {
+    const ldoc::Channel& current = *channel_of(l, which);
+    // A drag straight across changes x and not y. Writing y anyway would put a keyframe on
+    // a channel nobody touched.
+    if (current.value_at(at) == value)
+        return;
+    // A layer with keyframes changes at the playhead rather than in its constant, because
+    // the curve would go on overriding the constant and the drag would appear to do nothing.
+    ldoc::Channel next = current;
+    if (next.keys.empty()) {
+        next.constant = value;
+    } else {
+        const auto key = std::ranges::find(next.keys, at, &ldoc::Keyframe::at);
+        if (key != next.keys.end()) {
+            key->value = value;
+        } else {
+            const auto after = std::ranges::upper_bound(next.keys, at, {}, &ldoc::Keyframe::at);
+            next.keys.insert(after, ldoc::Keyframe{at, value, true});
+        }
+    }
+    commands.push_back(ldoc::SetChannel{l.id, which, std::move(next)});
+}
+
+/// The upright box around a layer, which for a turned one is bigger than the layer.
+QRectF bounds_at(const ldoc::Layer& l, ldoc::Frame at) {
+    const double width = l.width.value_at(at), height = l.height.value_at(at);
+    const double turn = l.rotation.value_at(at) * std::numbers::pi / 180;
+    const double c = std::abs(std::cos(turn)), s = std::abs(std::sin(turn));
+    const double w = width * c + height * s, h = width * s + height * c;
+    return {l.x.value_at(at) + (width - w) / 2, l.y.value_at(at) + (height - h) / 2, w, h};
+}
+
+} // namespace
+
+void Graphics::setAtPlayhead(
+    std::initializer_list<std::pair<ldoc::ChannelId, double>> values,
+    const QString& description, const QString& gesture) {
     const ldoc::Layer* l = selected();
     if (!l)
         return;
-    const ldoc::GraphicHistory* h = history();
-    const ldoc::Frame at = h->document().playhead;
+    std::vector<ldoc::GraphicCommand> commands;
+    for (const auto& [which, value] : values)
+        change_at(commands, *l, which, value, history()->document().playhead);
+    if (!commands.empty())
+        run(ldoc::make_graphic_batch(std::move(commands), description.toStdString()), gesture);
+}
 
-    // Dragging a layer that has keyframes moves the key at the playhead rather than the
-    // constant, because otherwise the drag would appear to do nothing: the curve would go on
-    // overriding the value being changed.
-    auto set = [&](ldoc::ChannelId which, const ldoc::Channel& current, double value) {
-        ldoc::Channel next = current;
-        if (next.keys.empty()) {
-            next.constant = value;
-        } else {
-            const auto key = std::ranges::find(next.keys, at, &ldoc::Keyframe::at);
-            if (key != next.keys.end()) {
-                key->value = value;
-            } else {
-                const auto after = std::ranges::upper_bound(next.keys, at, {},
-                                                            &ldoc::Keyframe::at);
-                next.keys.insert(after, ldoc::Keyframe{at, value, true});
-            }
+void Graphics::setChannelValue(const QString& channel, double value) {
+    for (const auto& [name, which] : kChannels)
+        if (channel == QLatin1String(name)) {
+            if (which == ldoc::ChannelId::Width || which == ldoc::ChannelId::Height)
+                value = std::max(1.0, value);
+            setAtPlayhead({{which, value}}, tr("Change %1").arg(channel), {});
         }
-        return ldoc::SetChannel{selected_layer_, which, std::move(next)};
-    };
+}
 
-    run(ldoc::make_graphic_batch({set(ldoc::ChannelId::X, l->x, x),
-                            set(ldoc::ChannelId::Y, l->y, y)},
-                           tr("Move '%1'").arg(QString::fromStdString(l->name)).toStdString()),
+void Graphics::moveSelectedLayer(double x, double y) {
+    const ldoc::Layer* lead = selected();
+    if (!lead)
+        return;
+    const ldoc::Frame at = history()->document().playhead;
+    const double dx = x - lead->x.value_at(at), dy = y - lead->y.value_at(at);
+    const auto layers = all_selected();
+    std::vector<ldoc::GraphicCommand> commands;
+    for (const ldoc::Layer* l : layers) {
+        if (l != lead && l->locked)
+            continue;
+        change_at(commands, *l, ldoc::ChannelId::X, l == lead ? x : l->x.value_at(at) + dx, at);
+        change_at(commands, *l, ldoc::ChannelId::Y, l == lead ? y : l->y.value_at(at) + dy, at);
+    }
+    if (commands.empty())
+        return;
+    const QString what = layers.size() > 1 ? tr("Move %1 layers").arg(layers.size())
+                                           : tr("Move '%1'").arg(QString::fromStdString(lead->name));
+    run(ldoc::make_graphic_batch(std::move(commands), what.toStdString()),
         QStringLiteral("layer.move:%1").arg(to_qt(selected_layer_)));
 }
 
-void Graphics::resizeSelectedLayer(double width, double height) {
-    const ldoc::Layer* l = selected();
-    if (!l)
+void Graphics::alignSelectedLayers(bool across, int side) {
+    const auto layers = all_selected();
+    if (layers.empty())
         return;
-    ldoc::Channel w = l->width;
-    ldoc::Channel hgt = l->height;
-    w.constant = std::max(1.0, width);
-    hgt.constant = std::max(1.0, height);
-    run(ldoc::make_graphic_batch(
-            {ldoc::SetChannel{selected_layer_, ldoc::ChannelId::Width, std::move(w)},
-             ldoc::SetChannel{selected_layer_, ldoc::ChannelId::Height, std::move(hgt)}},
-            tr("Resize '%1'").arg(QString::fromStdString(l->name)).toStdString()),
-        QStringLiteral("layer.resize:%1").arg(to_qt(selected_layer_)));
+    const ldoc::Graphic& g = history()->document();
+    const ldoc::Frame at = g.playhead;
+    QRectF whole{0, 0, static_cast<double>(g.width), static_cast<double>(g.height)};
+    if (layers.size() > 1) {
+        whole = bounds_at(*layers.front(), at);
+        for (const ldoc::Layer* l : layers)
+            whole |= bounds_at(*l, at);
+    }
+    const double share = (std::clamp(side, -1, 1) + 1) / 2.0;
+    std::vector<ldoc::GraphicCommand> commands;
+    for (const ldoc::Layer* l : layers) {
+        if (l->locked)
+            continue;
+        // As far as what is seen of it has to go, so has the layer.
+        const QRectF b = bounds_at(*l, at);
+        if (across)
+            change_at(commands, *l, ldoc::ChannelId::X,
+                      l->x.value_at(at) - b.x() + whole.x() + (whole.width() - b.width()) * share,
+                      at);
+        else
+            change_at(commands, *l, ldoc::ChannelId::Y,
+                      l->y.value_at(at) - b.y() + whole.y() + (whole.height() - b.height()) * share,
+                      at);
+    }
+    endGesture();
+    if (!commands.empty())
+        run(ldoc::make_graphic_batch(std::move(commands), tr("Align").toStdString()));
+}
+
+void Graphics::resizeSelectedLayer(double x, double y, double width, double height) {
+    if (const ldoc::Layer* l = selected()) {
+        setAtPlayhead({{ldoc::ChannelId::X, x},
+                       {ldoc::ChannelId::Y, y},
+                       {ldoc::ChannelId::Width, std::max(1.0, width)},
+                       {ldoc::ChannelId::Height, std::max(1.0, height)}},
+                      tr("Resize '%1'").arg(QString::fromStdString(l->name)),
+                      QStringLiteral("layer.resize:%1").arg(to_qt(selected_layer_)));
+    }
 }
 
 void Graphics::setLayerProperty(const QString& key, const QVariant& value) {
@@ -474,7 +1002,8 @@ void Graphics::setLayerProperty(const QString& key, const QVariant& value) {
     // SetLayer carries the whole value, so every field has to be filled from the current one or
     // the ones not being edited would be reset.
     ldoc::SetLayer edit{l->id,    l->name,       l->visible,     l->locked,
-                        l->color, l->text,       l->data_field,  l->font_size};
+                        l->color, l->text,       l->data_field,  l->font_size,
+                        l->source, l->look,      l->mask};
 
     if (key == QLatin1String("name"))
         edit.name = value.toString().toStdString();
@@ -490,7 +1019,11 @@ void Graphics::setLayerProperty(const QString& key, const QVariant& value) {
         edit.locked = value.toBool();
     else if (key == QLatin1String("color"))
         edit.color = value.toString().mid(1).toUInt(nullptr, 16) & 0xFFFFFF;
-    else
+    else if (key == QLatin1String("source"))
+        edit.source = value.toString().toStdString();
+    else if (key == QLatin1String("mask"))
+        edit.mask = from_qt(value.toString());
+    else if (!set_look(edit.look, key, value))
         return;
 
     run(edit);
@@ -548,145 +1081,356 @@ void Graphics::setKeyframe(const QString& channel, bool on) {
     }
 }
 
-QString Graphics::exportHtml() {
+// ---- the timeline ----------------------------------------------------------------------------
+
+void Graphics::edit_channels(const ldoc::Layer& layer, const QString& channel,
+                             const std::function<bool(ldoc::Channel&)>& edit,
+                             const QString& description, const QString& gesture) {
+    std::vector<ldoc::GraphicCommand> commands;
+    for (const auto& [name, which] : kChannels) {
+        if (!channel.isEmpty() && channel != QLatin1String(name))
+            continue;
+        ldoc::Channel next = *channel_of(layer, which);
+        if (edit(next))
+            commands.push_back(ldoc::SetChannel{layer.id, which, std::move(next)});
+    }
+    if (!commands.empty())
+        run(ldoc::make_graphic_batch(std::move(commands), description.toStdString()), gesture);
+}
+
+bool Graphics::moveKeyframe(const QString& layer, const QString& channel, int from, int to) {
+    const ldoc::GraphicHistory* h = history();
+    const ldoc::Layer* l = h ? h->document().layer(from_qt(layer)) : nullptr;
+    if (!l || l->locked || from == to)
+        return false;
+    to = std::clamp(to, 0, static_cast<int>(h->document().duration));
+    // Two keys cannot share a frame, and landing on one must not erase it: the drag passes over.
+    for (const auto& [name, which] : kChannels) {
+        const ldoc::Channel& c = *channel_of(*l, which);
+        const auto at = [&c](int f) {
+            return std::ranges::contains(c.keys, ldoc::Frame{f}, &ldoc::Keyframe::at);
+        };
+        if ((channel.isEmpty() || channel == QLatin1String(name)) && at(from) && at(to))
+            return false;
+    }
+    edit_channels(*l, channel, [&](ldoc::Channel& c) {
+        const auto key = std::ranges::find(c.keys, ldoc::Frame{from}, &ldoc::Keyframe::at);
+        if (key == c.keys.end())
+            return false;
+        key->at = to;
+        std::ranges::sort(c.keys, {}, &ldoc::Keyframe::at);
+        return true;
+    }, tr("Move keyframe"), QStringLiteral("key.move:%1:%2").arg(layer, channel));
+    return true;
+}
+
+void Graphics::removeKeyframe(const QString& layer, const QString& channel, int at) {
+    const ldoc::GraphicHistory* h = history();
+    const ldoc::Layer* l = h ? h->document().layer(from_qt(layer)) : nullptr;
+    if (!l)
+        return;
+    edit_channels(*l, channel, [at](ldoc::Channel& c) {
+        const auto key = std::ranges::find(c.keys, ldoc::Frame{at}, &ldoc::Keyframe::at);
+        if (key == c.keys.end())
+            return false;
+        // The last one leaves the layer where it was, as unkeying from the footer does.
+        if (c.keys.size() == 1)
+            c.constant = key->value;
+        c.keys.erase(key);
+        return true;
+    }, tr("Remove keyframe"));
+}
+
+void Graphics::setKeyframeEase(const QString& layer, const QString& channel, int at,
+                               const QString& ease) {
+    const ldoc::GraphicHistory* h = history();
+    const ldoc::Layer* l = h ? h->document().layer(from_qt(layer)) : nullptr;
+    const auto curve = ldoc::ease_from_string(ease.toStdString());
+    if (!l || !curve)
+        return;
+    edit_channels(*l, channel, [&](ldoc::Channel& c) {
+        const auto key = std::ranges::find(c.keys, ldoc::Frame{at}, &ldoc::Keyframe::at);
+        if (key == c.keys.end() || key->ease == *curve)
+            return false;
+        key->ease = *curve;
+        return true;
+    }, tr("Change easing"));
+}
+
+void Graphics::setLayerSpan(const QString& layer, int in, int out, bool withKeys) {
+    const ldoc::GraphicHistory* h = history();
+    const ldoc::Layer* l = h ? h->document().layer(from_qt(layer)) : nullptr;
+    if (!l)
+        return;
+    in = std::max(0, in);
+    ldoc::Frame shift = withKeys ? in - l->in : 0;
+    for (const auto& [name, which] : kChannels)
+        if (const auto& keys = channel_of(*l, which)->keys; !keys.empty())
+            shift = std::max(shift, -keys.front().at);
+    if (withKeys) {
+        // A key already at zero stops the whole layer, rather than the bar sliding off its keys.
+        in = static_cast<int>(l->in + shift);
+        if (out >= 0 && l->out)
+            out = static_cast<int>(*l->out + shift);
+    }
+    std::vector<ldoc::GraphicCommand> commands;
+    commands.push_back(ldoc::SetLayerSpan{
+        l->id, in, out < 0 ? std::nullopt
+                           : std::optional<ldoc::Frame>{std::max(out, in + 1)}});
+    if (withKeys && shift != 0)
+        for (const auto& [name, which] : kChannels) {
+            ldoc::Channel next = *channel_of(*l, which);
+            if (next.keys.empty())
+                continue;
+            for (ldoc::Keyframe& k : next.keys)
+                k.at += shift;
+            commands.push_back(ldoc::SetChannel{l->id, which, std::move(next)});
+        }
+    run(ldoc::make_graphic_batch(std::move(commands), "Retime '" + l->name + "'"),
+        QStringLiteral("layer.span:%1").arg(layer));
+}
+
+void Graphics::setPlayout(int stop, int loop) {
+    const auto frame = [](int f) {
+        return f < 0 ? std::nullopt : std::optional<ldoc::Frame>{f};
+    };
+    run(ldoc::SetGraphicPlayout{frame(stop), frame(loop)}, QStringLiteral("graphic.playout"));
+}
+
+// ---- fields, script and rehearsal ------------------------------------------------------------
+
+QVariantList Graphics::fields() const {
+    QVariantList out;
+    const ldoc::GraphicHistory* h = history();
+    if (!h)
+        return out;
+    const ldoc::Graphic& g = h->document();
+    const auto add = [&](const ldoc::GraphicField& f, bool declared) {
+        const QString key = QString::fromStdString(f.key);
+        QStringList options;
+        for (const std::string& option : f.options)
+            options << QString::fromStdString(option);
+        const QString value = QString::fromStdString(f.value);
+        out.append(QVariantMap{{"key", key},
+                               {"label", QString::fromStdString(f.label)},
+                               {"type", QString::fromStdString(f.type)},
+                               {"value", value},
+                               {"options", options},
+                               {"declared", declared},
+                               {"test", test_values_.value(key, value)}});
+    };
+    for (const ldoc::GraphicField& f : g.fields)
+        add(f, true);
+    for (const std::string& key : g.data_fields())
+        if (!std::ranges::contains(g.fields, key, &ldoc::GraphicField::key)) {
+            const auto l = std::ranges::find(g.layers, key, &ldoc::Layer::data_field);
+            add({key, {}, l->kind == ldoc::LayerKind::Image ? "image" : "text", l->text, {}},
+                false);
+        }
+    return out;
+}
+
+QString Graphics::script() const {
+    const ldoc::GraphicHistory* h = history();
+    return h ? QString::fromStdString(h->document().script) : QString{};
+}
+
+void Graphics::setFields(const QVariantList& fields) {
+    const ldoc::GraphicHistory* h = history();
+    if (!h)
+        return;
+    ldoc::SetGraphicData data{{}, h->document().script, h->document().fonts};
+    for (const QVariant& v : fields) {
+        const QVariantMap m = v.toMap();
+        ldoc::GraphicField f;
+        f.key = m.value("key").toString().trimmed().toStdString();
+        f.label = m.value("label").toString().toStdString();
+        const QString type = m.value("type", "text").toString();
+        f.type = type.toStdString();
+        f.value = m.value("value").toString().toStdString();
+        for (const QString& option : m.value("options").toStringList())
+            if (!option.trimmed().isEmpty())
+                f.options.push_back(option.trimmed().toStdString());
+        data.fields.push_back(std::move(f));
+    }
+    run(std::move(data));
+}
+
+void Graphics::setScript(const QString& script) {
+    const ldoc::GraphicHistory* h = history();
+    if (h && script.toStdString() != h->document().script)
+        run(ldoc::SetGraphicData{h->document().fields, script.toStdString(),
+                                 h->document().fonts});
+}
+
+QStringList Graphics::fontFamilies() const {
+    QStringList out;
+    if (const ldoc::GraphicHistory* h = history())
+        for (const ldoc::GraphicFont& f : h->document().fonts)
+            out << QString::fromStdString(f.family);
+    out.sort();
+    static const QStringList installed = QFontDatabase::families();
+    for (const QString& family : installed)
+        if (!out.contains(family))
+            out << family;
+    return out;
+}
+
+QString Graphics::addFont(const QString& path) {
+    const ldoc::GraphicHistory* h = history();
+    if (!h || path.isEmpty())
+        return {};
+    const int id = QFontDatabase::addApplicationFont(path);
+    const QStringList families = QFontDatabase::applicationFontFamilies(id);
+    if (id < 0 || families.isEmpty()) {
+        emit notice(tr("%1 is not a font this machine can read.").arg(path));
+        return {};
+    }
+    const std::string family = families.front().toStdString();
+    auto fonts = h->document().fonts;
+    if (!std::ranges::contains(fonts, ldoc::GraphicFont{family, path.toStdString()})) {
+        fonts.push_back({family, path.toStdString()});
+        run(ldoc::SetGraphicData{h->document().fields, h->document().script, std::move(fonts)});
+    }
+    return families.front();
+}
+
+QString Graphics::values_json() const {
+    QJsonObject values;
+    for (const QVariant& v : fields()) {
+        const QVariantMap f = v.toMap();
+        values[f.value("key").toString()] = f.value("test").toString();
+    }
+    return QString::fromUtf8(QJsonDocument(values).toJson(QJsonDocument::Compact));
+}
+
+void Graphics::rehearse(bool on) {
+    on = on && hasGraphic();
+    if (rehearsing_ == on)
+        return;
+    rehearsing_ = on;
+    problems_.clear();
+    emit rehearsingChanged();
+    emit problemsChanged();
+    if (on) {
+        GraphicBundle all = bundle(history()->document());
+        for (auto& [id, g] : all.nested)
+            g.fonts.clear();
+        all.root.fonts.clear();
+        emit stageCommand(QStringLiteral("openGraphic(%1, %2);")
+                              .arg(open_arguments(all), values_json()));
+    } else {
+        emit stageCommand(stageScript());
+    }
+}
+
+void Graphics::rehearsalCommand(const QString& command) {
+    if (!rehearsing_)
+        rehearse(true);
+    if (!rehearsing_)
+        return;
+    if (command != QLatin1String("stop"))
+        emit stageCommand(QStringLiteral("setFields(%1);").arg(values_json()));
+    if (command == QLatin1String("play"))
+        emit stageCommand(QStringLiteral("play();"));
+    else if (command == QLatin1String("stop"))
+        emit stageCommand(QStringLiteral("stop();"));
+}
+
+void Graphics::setTestValue(const QString& key, const QString& value) {
+    test_values_.insert(key, value);
+    emit fieldsChanged();
+}
+
+void Graphics::reportProblems(const QStringList& problems) {
+    if (problems == problems_)
+        return;
+    problems_ = problems;
+    emit problemsChanged();
+}
+
+// ---- templates and export --------------------------------------------------------------------
+
+QVariantList Graphics::templates() const {
+    QVariantList out;
+    const auto list = [&out](const QString& folder, bool mine) {
+        for (const QFileInfo& file :
+             QDir(folder).entryInfoList({QStringLiteral("*.json")}, QDir::Files, QDir::Name))
+            out.append(QVariantMap{{"id", file.filePath()},
+                                   {"name", file.completeBaseName()},
+                                   {"mine", mine}});
+    };
+    list(kBuiltIn, false);
+    if (!g_templates.empty())
+        list(QString::fromStdString(g_templates.string()), true);
+    return out;
+}
+
+QString Graphics::createFromTemplate(const QString& id) {
+    QFile file(id);
+    if (!std::ranges::any_of(templates(), [&](const QVariant& t) {
+            return t.toMap().value("id").toString() == id;
+        }) || !file.open(QIODevice::ReadOnly)) {
+        emit notice(tr("That template is no longer there."));
+        return {};
+    }
+    auto bundle = bundle_from_json(file.readAll());
+    if (!bundle) {
+        emit notice(bundle.error());
+        return {};
+    }
+    return adopt(std::move(*bundle));
+}
+
+void Graphics::saveAsTemplate() {
+    const ldoc::GraphicHistory* h = history();
+    if (!h || g_templates.empty())
+        return;
+    GraphicBundle all = bundle(h->document());
+    // Its pictures and fonts go with it: a template is used in projects that never had them.
+    if (const QStringList missing = embed_files(all, true); !missing.isEmpty()) {
+        emit notice(tr("These files are missing: %1").arg(missing.join(QStringLiteral(", "))));
+        return;
+    }
+    QString name = QString::fromStdString(all.root.name);
+    name.replace(QLatin1Char('/'), QLatin1Char('-'));
+    const QDir dir(QString::fromStdString(g_templates.string()));
+    QDir().mkpath(dir.path());
+    // Never over one already kept.
+    QString path = dir.filePath(name + QStringLiteral(".json"));
+    for (int i = 2; QFile::exists(path); ++i)
+        path = dir.filePath(QStringLiteral("%1 %2.json").arg(name).arg(i));
+    if (!write_whole(path, bundle_to_json(all))) {
+        emit notice(tr("The template could not be written to %1.").arg(path));
+        return;
+    }
+    emit notice(tr("Saved '%1' as a template.").arg(name));
+    emit templatesChanged();
+}
+
+void Graphics::removeTemplate(const QString& id) {
+    const auto all = templates();
+    if (std::ranges::any_of(all, [&](const QVariant& t) {
+            return t.toMap().value("id").toString() == id && t.toMap().value("mine").toBool();
+        }) && QFile::moveToTrash(id))
+        emit templatesChanged();
+}
+
+QString Graphics::exportAs(const QString& format) {
     const ldoc::GraphicHistory* h = history();
     if (!h || dir_.empty())
         return {};
-    const ldoc::Graphic& g = h->document();
-
-    const QString folder = QString::fromStdString((dir_ / "Graphics").string());
-    QDir().mkpath(folder);
-    const QString path = QDir(folder).filePath(
-        QString::fromStdString(g.id.to_string()) + QStringLiteral(".html"));
-
-    // The document, as JSON, inside a page that plays it.
-    //
-    // The whole graphic is embedded rather than fetched, so the page is one file: a browser
-    // source points at it and nothing else has to be served. The player below is the same
-    // interpolation `Channel::value_at` does, which is why the preview on the stage and the
-    // picture on air agree.
-    const QString json = QString::fromStdString(ldoc::graphic_to_json(g, 0));
-
-    QString page;
-    QTextStream out(&page);
-    out << "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n";
-    out << "<title>" << QString::fromStdString(g.name).toHtmlEscaped() << "</title>\n";
-    out << "<style>\n";
-    out << "  html,body{margin:0;padding:0;background:transparent;overflow:hidden}\n";
-    out << "  #stage{position:relative;width:" << g.width << "px;height:" << g.height
-        << "px;transform-origin:top left}\n";
-    out << "  .layer{position:absolute;will-change:transform,opacity}\n";
-    out << "  .text{white-space:pre;font-family:sans-serif;line-height:1}\n";
-    out << "  img.layer{object-fit:contain}\n";
-    out << "</style>\n</head>\n<body>\n<div id=\"stage\"></div>\n<script>\n";
-    out << "const DOC = " << json << ";\n";
-    out << R"JS(
-// The show's data, set by the playout system. `window.setFields({name: "..."})` replaces the
-// authored placeholder text of any layer bound to that field -- which is what makes this a
-// template rather than a finished picture.
-let FIELDS = {};
-window.setFields = function (fields) {
-  FIELDS = Object.assign({}, FIELDS, fields || {});
-  draw(playhead);
-};
-
-const stage = document.getElementById('stage');
-const fps = DOC.fps && DOC.fps.den ? DOC.fps.num / DOC.fps.den : 30;
-
-// Scaled to the window, so one page plays at whatever size the browser source is given.
-function fit() {
-  const sx = window.innerWidth / DOC.width;
-  const sy = window.innerHeight / DOC.height;
-  const s = Math.min(sx, sy);
-  stage.style.transform = 'scale(' + s + ')';
-  stage.style.left = ((window.innerWidth - DOC.width * s) / 2) + 'px';
-  stage.style.top = ((window.innerHeight - DOC.height * s) / 2) + 'px';
-}
-window.addEventListener('resize', fit);
-
-// The same curve the editor draws: held at the ends, smoothstep between eased keys.
-function valueAt(channel, at) {
-  const keys = channel.keys || [];
-  if (keys.length === 0) return channel.constant || 0;
-  if (at <= keys[0].at) return keys[0].value;
-  if (at >= keys[keys.length - 1].at) return keys[keys.length - 1].value;
-  let i = 0;
-  while (i < keys.length - 1 && keys[i + 1].at <= at) i++;
-  const a = keys[i], b = keys[i + 1];
-  const span = b.at - a.at;
-  if (span <= 0) return b.value;
-  let t = (at - a.at) / span;
-  if (a.ease) t = t * t * (3 - 2 * t);
-  return a.value + (b.value - a.value) * t;
-}
-
-const nodes = (DOC.layers || []).map(function (layer) {
-  const el = layer.kind === 'image' ? document.createElement('img')
-                                    : document.createElement('div');
-  el.className = 'layer' + (layer.kind === 'text' ? ' text' : '');
-  if (layer.kind === 'image') el.src = layer.source;
-  stage.appendChild(el);
-  return { layer: layer, el: el };
-});
-
-function draw(frame) {
-  for (const node of nodes) {
-    const l = node.layer, el = node.el;
-    const w = valueAt(l.width, frame), h = valueAt(l.height, frame);
-    el.style.left = valueAt(l.x, frame) + 'px';
-    el.style.top = valueAt(l.y, frame) + 'px';
-    el.style.width = w + 'px';
-    el.style.height = h + 'px';
-    el.style.opacity = l.visible === false ? 0 : Math.max(0, Math.min(1, valueAt(l.opacity, frame)));
-    el.style.transform = 'rotate(' + valueAt(l.rotation, frame) + 'deg)';
-    const colour = '#' + ('000000' + (l.color || 0).toString(16)).slice(-6);
-    if (l.kind === 'text') {
-      el.style.color = colour;
-      el.style.fontSize = (l.font_size || 48) + 'px';
-      // The bound field when the show has supplied one, the authored text otherwise -- so the
-      // page previews with real-looking content and plays with the real thing.
-      const bound = l.data_field && Object.prototype.hasOwnProperty.call(FIELDS, l.data_field);
-      el.textContent = bound ? FIELDS[l.data_field] : (l.text || '');
-    } else if (l.kind === 'rect') {
-      el.style.background = colour;
-    }
-  }
-}
-
-// Playback. `window.play()` from the start, `window.stop()` to hold the last frame; a browser
-// source that just loads the page plays it once, which is what a lower third does.
-let playhead = 0, startedAt = 0, running = false;
-function tick(now) {
-  if (!running) return;
-  playhead = Math.min(DOC.duration, Math.round((now - startedAt) / 1000 * fps));
-  draw(playhead);
-  if (playhead < DOC.duration) requestAnimationFrame(tick);
-  else running = false;
-}
-window.play = function () {
-  running = true;
-  startedAt = performance.now();
-  requestAnimationFrame(tick);
-};
-window.stop = function () { running = false; };
-window.seek = function (frame) { playhead = frame; draw(frame); };
-
-fit();
-draw(0);
-window.play();
-)JS";
-    out << "\n</script>\n</body>\n</html>\n";
-    out.flush();
-
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        emit notice(tr("The page could not be written to %1.").arg(path));
+    const auto path = export_graphic(
+        bundle(h->document()), format,
+        QString::fromStdString((dir_ / "Exports" / "Graphics").string()));
+    if (!path) {
+        emit notice(tr("Not exported. %1").arg(path.error()));
         return {};
     }
-    file.write(page.toUtf8());
-    file.close();
-    emit notice(tr("Exported %1").arg(path));
-    return path;
+    emit notice(tr("Exported %1").arg(*path));
+    return *path;
 }
+
+QString Graphics::exportHtml() { return exportAs(QStringLiteral("html")); }
 
 } // namespace munkicast::ui

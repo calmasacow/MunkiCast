@@ -11,6 +11,8 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 
+#include <algorithm>
+
 namespace munkicast::ui {
 namespace {
 QString g_path;
@@ -20,6 +22,8 @@ int g_gpu_budget_mib = 0;
 QString g_cache_dir;
 bool g_caching_enabled = false;
 bool g_show_output_missed_frames = false;
+bool g_snap_graphics = true;
+double g_graphics_tools_split = 0.55;
 
 QString default_cache_dir() {
     const auto base = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
@@ -56,7 +60,9 @@ bool save() {
                                          {"gpuBudgetMib", g_gpu_budget_mib},
                                          {"cacheDir", g_cache_dir},
                                          {"cachingEnabled", g_caching_enabled},
-                                         {"showOutputMissedFrames", g_show_output_missed_frames}})
+                                         {"showOutputMissedFrames", g_show_output_missed_frames},
+                                         {"snapGraphics", g_snap_graphics},
+                                         {"graphicsToolsSplit", g_graphics_tools_split}})
                    .toJson());
     return file.commit();
 }
@@ -65,6 +71,8 @@ bool save() {
 void Preferences::configure(std::filesystem::path path) {
     g_path = QString::fromStdString(path.string());
     g_show_output_missed_frames = false;
+    g_snap_graphics = true;
+    g_graphics_tools_split = 0.55;
     QFile file(g_path);
     if (file.open(QIODevice::ReadOnly) && file.size() <= 64 * 1024) {
         const auto json = QJsonDocument::fromJson(file.readAll()).object();
@@ -74,6 +82,9 @@ void Preferences::configure(std::filesystem::path path) {
         g_cache_dir = valid_cache_dir(dir) ? dir : QString{};
         g_caching_enabled = json.value("cachingEnabled").toBool(false);
         g_show_output_missed_frames = json.value("showOutputMissedFrames").toBool(false);
+        g_snap_graphics = json.value("snapGraphics").toBool(true);
+        g_graphics_tools_split =
+            std::clamp(json.value("graphicsToolsSplit").toDouble(0.55), 0.0, 1.0);
     }
     export_budget();
 }
@@ -143,6 +154,37 @@ bool Preferences::setShowOutputMissedFrames(bool on) {
     g_show_output_missed_frames = on;
     if (!save()) {
         g_show_output_missed_frames = !on;
+        return false;
+    }
+    emit changed();
+    return true;
+}
+
+bool Preferences::snapGraphics() const { return g_snap_graphics; }
+
+bool Preferences::setSnapGraphics(bool on) {
+    if (on == g_snap_graphics)
+        return true;
+    g_snap_graphics = on;
+    if (!save()) {
+        g_snap_graphics = !on;
+        return false;
+    }
+    emit changed();
+    return true;
+}
+
+double Preferences::graphicsToolsSplit() const { return g_graphics_tools_split; }
+
+bool Preferences::setGraphicsToolsSplit(double share) {
+    if (!(share >= 0.0 && share <= 1.0))
+        return false;
+    if (share == g_graphics_tools_split)
+        return true;
+    const double previous = g_graphics_tools_split;
+    g_graphics_tools_split = share;
+    if (!save()) {
+        g_graphics_tools_split = previous;
         return false;
     }
     emit changed();

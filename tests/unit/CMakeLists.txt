@@ -31,6 +31,7 @@ target_link_libraries(test_source_worker PRIVATE Qt6::Gui)
 target_sources(test_source_worker PRIVATE ../../apps/munkicast-render/source_worker.cpp)
 target_compile_definitions(test_source_worker PRIVATE
     MUNKICAST_SOURCE_EXE="$<TARGET_FILE:munkicast-source>"
+    MUNKICAST_GRAPHICS_RUNTIME="${PROJECT_SOURCE_DIR}/apps/munkicast-ui/data/graphics-runtime.js"
     MUNKICAST_IMAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/images")
 add_dependencies(test_source_worker munkicast-source)
 munkicast_unit_test(test_command          munkicast::ldoc)

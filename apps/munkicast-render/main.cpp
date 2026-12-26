@@ -8,6 +8,8 @@
 #include <lcomp/countdown.hpp>
 #include "lipc/fd.hpp"
 #include "source_worker.hpp"
+
+#include <lcomp/graphic_source.hpp>
 #include "audio_sources.hpp"
 #include "recorder.hpp"
 #include "projectors.hpp"
@@ -487,7 +489,10 @@ class Renderer {
     static bool retained_media(const ldoc::Source& source) {
         const auto it = source.settings.find("closeWhenInactive");
         const auto* close = it == source.settings.end() ? nullptr : std::get_if<bool>(&it->second);
+        // A graphic keeps its worker while another scene is up, so coming back finds it on air
+        // or off as the operator left it rather than starting a browser again.
         return (source.type == "source.media" || source.type == "source.playlist" ||
+                source.type == "source.graphic" ||
                 (source.type == "source.text" && lcomp::timer_flag(source.settings, "countdown.enabled"))) &&
                !(close && *close);
     }
@@ -496,9 +501,14 @@ class Renderer {
         const auto id = source.id.to_string();
         auto existing = workers_.find(id);
         if (existing != workers_.end() &&
-            (existing->second->source.settings != source.settings || existing->second->source.type != source.type)) {
-            worker_held_.erase(id);
-            workers_.erase(existing);
+            existing->second->source != source) {
+            if (lcomp::same_worker(existing->second->source, source)) {
+                existing->second->source = source;
+                existing->second->worker->set_source(source);
+            } else {
+                worker_held_.erase(id);
+                workers_.erase(existing);
+            }
         }
         if (!workers_.contains(id)) {
             auto session = std::make_unique<WorkerSession>();
@@ -661,7 +671,7 @@ class Renderer {
     }
     lcomp::CapturedPicture source_frame(const ldoc::Source& source, bool gpu) {
         if (source.type == "source.text" || source.type == "source.media" ||
-            source.type == "source.slideshow" || source.type == "source.playlist" || source.type == "source.browser" || source.type == "source.blackmagic")
+            source.type == "source.slideshow" || source.type == "source.playlist" || source.type == "source.browser" || source.type == "source.graphic" || source.type == "source.blackmagic")
             return worker_frame(source);
         if (source.type != "source.v4l2") {
             const bool window = source.type == "source.window" || source.type == "source.game";

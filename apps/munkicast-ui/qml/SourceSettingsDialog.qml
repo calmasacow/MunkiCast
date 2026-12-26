@@ -422,7 +422,7 @@ Item {
                           ? (still.status === Image.Error
                              ? qsTr("could not read that image")
                              : qsTr("reading the image"))
-                          : ["source.v4l2", "source.text", "source.media", "source.slideshow", "source.playlist", "source.browser", "source.blackmagic"].includes(dialog.typeId)
+                          : ["source.v4l2", "source.text", "source.media", "source.slideshow", "source.playlist", "source.browser", "source.graphic", "source.blackmagic"].includes(dialog.typeId)
                             ? qsTr("Source appears in Program after applying these settings")
                             : qsTr("no pipeline attached")
                     font.pixelSize: 11

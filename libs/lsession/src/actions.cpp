@@ -147,6 +147,14 @@ const std::vector<ActionDef>& catalogue() {
          ArgumentKind::None, ""},
         {"output.save-replay", "Save Replay", "Outputs", Scope::Global, ArgumentKind::None, ""},
 
+        // --- graphics on air, global scope ------------------------------------------------
+        {"graphic.play", "Play Graphic", "Graphics", Scope::Global, ArgumentKind::Graphic, ""},
+        {"graphic.stop", "Stop Graphic", "Graphics", Scope::Global, ArgumentKind::Graphic, ""},
+        {"graphic.toggle", "Play/Stop Graphic", "Graphics", Scope::Global, ArgumentKind::Graphic,
+         ""},
+        {"graphic.clear-all", "Clear All Graphics", "Graphics", Scope::Global,
+         ArgumentKind::None, ""},
+
         // --- the safe state, global scope (ADR-0025) --------------------------------------
         //
         // The panic button is the trigger that will actually get used: someone walks in, a
@@ -251,6 +259,14 @@ Resolved resolve(const ActionRef& ref, const ldoc::Project& project) {
                         {}};
     }
 
+    // Playing a graphic is not an edit: the project is the same before and after, and undo
+    // should not put one back on air. The shell sends it to the renderer.
+    if (ref.action.starts_with("graphic.")) {
+        if (ref.argument && !project.source(*ref.argument))
+            return Resolved{Outcome::Unknown, std::nullopt, "that graphic no longer exists"};
+        return Resolved{Outcome::NotYetAvailable, std::nullopt, "graphics are played by the shell"};
+    }
+
     // Workspace actions do not touch the document at all -- the layout is not part of it
     // (ADR-0021) -- so they resolve to nothing here and are performed by the shell.
     if (ref.action.starts_with("workspace."))
@@ -275,6 +291,11 @@ std::vector<ActionRef> available_actions(const ldoc::Project& project) {
             for (const ldoc::Canvas& c : project.canvases)
                 out.push_back(ActionRef{def.id, c.id});
             break;
+        case ArgumentKind::Graphic:
+            for (const ldoc::Source& s : project.sources)
+                if (s.type == "source.graphic")
+                    out.push_back(ActionRef{def.id, s.id});
+            break;
         }
     }
     return out;
@@ -290,6 +311,8 @@ std::string describe(const ActionRef& ref, const ldoc::Project& project) {
         return std::format("{}: {}", def->title, s->name);
     if (const ldoc::Canvas* c = project.canvas(*ref.argument))
         return std::format("{}: {}", def->title, c->name);
+    if (const ldoc::Source* s = project.source(*ref.argument))
+        return std::format("{}: {}", def->title, s->name);
     return std::format("{}: (missing)", def->title);
 }
 

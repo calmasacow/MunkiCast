@@ -182,6 +182,21 @@ LTEST_CASE(the_table_lists_one_row_per_scene_for_parameterised_actions) {
              std::string("Switch to Scene: (missing)"));
 }
 
+LTEST_CASE(each_graphic_on_the_show_can_be_given_its_own_key) {
+    ldoc::Project p = show();
+    ldoc::Source graphic;
+    graphic.id = Id::generate();
+    graphic.name = "Lower Third";
+    graphic.type = "source.graphic";
+    p.sources.push_back(graphic);
+    const ActionRef play{"graphic.play", graphic.id};
+    const auto actions = available_actions(p);
+    CHECK_EQ(std::ranges::count(actions, "graphic.play", &ActionRef::action), 1);
+    CHECK_EQ(describe(play, p), std::string("Play Graphic: Lower Third"));
+    // Not a command: undo must never put a graphic back on air.
+    CHECK(!resolve(play, p).command.has_value());
+}
+
 LTEST_CASE(bindings_start_at_the_defaults_and_remember_only_what_changed) {
     // So that a release which changes a default changes it for everyone who never touched that
     // binding, and leaves alone everyone who did.

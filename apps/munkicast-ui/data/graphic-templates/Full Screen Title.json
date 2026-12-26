@@ -1,0 +1,440 @@
+{
+ "format": "munkicast.graphic-template",
+ "graphic": {
+  "format": "munkicast.graphic",
+  "schema_version": 8,
+  "generation": 0,
+  "id": "0100000000000000000000000T",
+  "name": "Full Screen Title",
+  "fps": {
+   "num": 60,
+   "den": 1
+  },
+  "width": 1920,
+  "height": 1080,
+  "duration": 165,
+  "playhead": 120,
+  "layers": [
+   {
+    "id": "0100000000000000000000000N",
+    "name": "Background",
+    "kind": "rect",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 0.0
+    },
+    "y": {
+     "constant": 0.0
+    },
+    "width": {
+     "constant": 1920.0
+    },
+    "height": {
+     "constant": 1080.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 0.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 0.0,
+       "ease": true
+      },
+      {
+       "at": 30,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 130,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 160,
+       "value": 0.0,
+       "ease": true
+      }
+     ]
+    },
+    "color": 991271,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": "",
+    "look": {
+     "gradient": true,
+     "color2": 2904932,
+     "gradient_angle": 135.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 400,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": false,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000P",
+    "name": "Glow",
+    "kind": "ellipse",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 1100.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 1100.0,
+       "ease": true
+      },
+      {
+       "at": 160,
+       "value": 1000.0,
+       "ease": true
+      }
+     ]
+    },
+    "y": {
+     "constant": -200.0
+    },
+    "width": {
+     "constant": 900.0
+    },
+    "height": {
+     "constant": 900.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 0.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 0.0,
+       "ease": true
+      },
+      {
+       "at": 60,
+       "value": 0.35,
+       "ease": true
+      },
+      {
+       "at": 130,
+       "value": 0.35,
+       "ease": true
+      },
+      {
+       "at": 156,
+       "value": 0.0,
+       "ease": true
+      }
+     ]
+    },
+    "color": 5219271,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 120.0,
+     "font": "",
+     "weight": 400,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": false,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000Q",
+    "name": "Title",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 200.0
+    },
+    "y": {
+     "constant": 500.0,
+     "keys": [
+      {
+       "at": 12,
+       "value": 500.0,
+       "ease": "out"
+      },
+      {
+       "at": 52,
+       "value": 430.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 1520.0
+    },
+    "height": {
+     "constant": 130.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 0.0,
+     "keys": [
+      {
+       "at": 12,
+       "value": 0.0,
+       "ease": true
+      },
+      {
+       "at": 44,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 126,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 150,
+       "value": 0.0,
+       "ease": true
+      }
+     ]
+    },
+    "color": 16777215,
+    "text": "Main title",
+    "data_field": "title",
+    "font_size": 112.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.45,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 8.0,
+     "shadow_blur": 24.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 800,
+     "italic": false,
+     "align": "center",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000R",
+    "name": "Rule",
+    "kind": "rect",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 960.0,
+     "keys": [
+      {
+       "at": 24,
+       "value": 960.0,
+       "ease": "out"
+      },
+      {
+       "at": 60,
+       "value": 760.0,
+       "ease": true
+      }
+     ]
+    },
+    "y": {
+     "constant": 580.0
+    },
+    "width": {
+     "constant": 0.0,
+     "keys": [
+      {
+       "at": 24,
+       "value": 0.0,
+       "ease": "out"
+      },
+      {
+       "at": 60,
+       "value": 400.0,
+       "ease": true
+      }
+     ]
+    },
+    "height": {
+     "constant": 6.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0,
+     "keys": [
+      {
+       "at": 126,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 146,
+       "value": 0.0,
+       "ease": true
+      }
+     ]
+    },
+    "color": 15902017,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": ""
+   },
+   {
+    "id": "0100000000000000000000000S",
+    "name": "Subtitle",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 200.0
+    },
+    "y": {
+     "constant": 650.0,
+     "keys": [
+      {
+       "at": 24,
+       "value": 650.0,
+       "ease": "out"
+      },
+      {
+       "at": 64,
+       "value": 610.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 1520.0
+    },
+    "height": {
+     "constant": 60.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 0.0,
+     "keys": [
+      {
+       "at": 24,
+       "value": 0.0,
+       "ease": true
+      },
+      {
+       "at": 56,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 122,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 146,
+       "value": 0.0,
+       "ease": true
+      }
+     ]
+    },
+    "color": 14149358,
+    "text": "Subtitle",
+    "data_field": "subtitle",
+    "font_size": 44.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 400,
+     "italic": false,
+     "align": "center",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   }
+  ],
+  "stop": 120,
+  "fields": [
+   {
+    "key": "title",
+    "label": "Title",
+    "type": "text",
+    "value": "Main title",
+    "options": []
+   },
+   {
+    "key": "subtitle",
+    "label": "Subtitle",
+    "type": "text",
+    "value": "Subtitle",
+    "options": []
+   }
+  ]
+ },
+ "nested": []
+}

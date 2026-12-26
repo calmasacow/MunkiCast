@@ -68,6 +68,8 @@ Item {
                 return mixerComponent;
             case "countdowns":
                 return countdownsComponent;
+            case "graphics-live":
+                return graphicsLiveComponent;
             case "controls":
                 return controlsComponent;
             case "outputs":
@@ -123,6 +125,11 @@ Item {
                 return null;
             }
         }
+    }
+
+    Component {
+        id: graphicsLiveComponent
+        GraphicsLivePanel {}
     }
 
     Component {

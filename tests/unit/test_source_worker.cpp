@@ -8,12 +8,20 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
 #include <fstream>
 #include <lcomp/countdown.hpp>
+#include <lcomp/graphic_source.hpp>
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <lcomp/text_metrics.hpp>
 #include <mutex>
+#include <sys/resource.h>
+#include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -74,6 +82,112 @@ LTEST_CASE(text_worker_publishes_real_glyphs_with_transparency) {
     }
     CHECK(ink);
     CHECK(clear);
+}
+
+/// How many different pictures a second a full-size graphic reaches the renderer at.
+///
+/// A measurement, not a pass mark: it depends on the machine and what else it is doing, so it
+/// runs only when asked for. `MUNKICAST_BENCHMARK=1 test_source_worker`.
+LTEST_CASE(graphics_frame_rate_through_the_worker) {
+    if (!std::getenv("MUNKICAST_BENCHMARK"))
+        return;
+    std::ifstream file(MUNKICAST_GRAPHICS_RUNTIME);
+    const std::string runtime{std::istreambuf_iterator<char>(file), {}};
+    REQUIRE(!runtime.empty());
+
+    const auto still = [](double v) { return std::format(R"({{"constant":{}}})", v); };
+    const auto moving = [](double from, double to) {
+        return std::format(R"({{"keys":[{{"at":0,"value":{}}},{{"at":1200,"value":{}}}]}})", from,
+                           to);
+    };
+    const auto layer = [&](int id, const char* kind, std::string x, double y, double w, double h,
+                           int color) {
+        return std::format(R"({{"id":"{}","kind":"{}","x":{},"y":{},"width":{},"height":{},)"
+                           R"("rotation":{},"opacity":{},"color":{},"text":"Ada Lovelace",)"
+                           R"("font_size":64}})",
+                           id, kind, x, still(y), still(w), still(h), still(0), still(0.9), color);
+    };
+    struct Case {
+        const char* name;
+        std::string layers;
+    };
+    const Case cases[] = {
+        {"lower third", layer(1, "rect", moving(0, 1100), 780, 800, 160, 0x1D4E89) + "," +
+                            layer(2, "text", moving(40, 1140), 800, 700, 100, 0xFFFFFF)},
+        {"full screen", layer(1, "rect", moving(-1000, 0), 0, 1700, 1080, 0x1D4E89) + "," +
+                            layer(2, "text", moving(40, 1140), 500, 700, 100, 0xFFFFFF)},
+    };
+    for (const Case& c : cases) {
+        const auto page = std::filesystem::temp_directory_path() /
+                          std::format("munkicast-graphic-{}.html", ::getpid());
+        std::ofstream(page) << "<!doctype html><style>html,body{margin:0;overflow:hidden;"
+                               "background:transparent}#stage{position:absolute;transform-origin:"
+                               "top left}.layer{position:absolute;left:0;top:0;will-change:"
+                               "transform,opacity}.text{display:flex;align-items:center}</style>"
+                               "<div id=stage></div><script>"
+                            << runtime
+                            << R"(showGraphic({"width":1920,"height":1080,"duration":1200,)"
+                               R"("fps":{"num":60,"den":1},"layers":[)"
+                            << c.layers << "]},0);play();</script>";
+        auto src = source("source.browser");
+        src.settings["url"] = "file://" + page.string();
+        src.settings["width"] = std::int64_t{1920};
+        src.settings["height"] = std::int64_t{1080};
+        src.settings["fps"] = std::int64_t{60};
+
+        using Clock = std::chrono::steady_clock;
+        std::mutex mu;
+        std::vector<Clock::time_point> changed;
+        std::uint64_t last = 0;
+        rusage before{}, after{};
+        ::getrusage(RUSAGE_CHILDREN, &before);
+        const auto began = Clock::now();
+        {
+            SourceWorker worker(src, [&](auto frame) {
+                if (!frame)
+                    return;
+                // Every 64th row is plenty to see a layer move, and costs the transport little.
+                std::uint64_t sum = 1469598103934665603ULL;
+                const auto bytes = frame->bytes();
+                for (std::size_t row = 0; row < bytes.size(); row += std::size_t{1920} * 4 * 64)
+                    for (std::size_t i = row; i < std::min(row + 1920 * 4, bytes.size()); i += 4)
+                        sum = (sum ^ (bytes[i] + 256U * bytes[i + 3])) * 1099511628211ULL;
+                std::lock_guard lock(mu);
+                if (sum != last)
+                    changed.push_back(Clock::now());
+                last = sum;
+            });
+            std::this_thread::sleep_for(std::chrono::seconds(10));
+        }
+        ::getrusage(RUSAGE_CHILDREN, &after);
+        std::filesystem::remove(page);
+        // Start-up is not what is being measured: skip the first two seconds of pictures.
+        std::erase_if(changed, [first = changed.empty() ? began : changed.front()](auto at) {
+            return at < first + std::chrono::seconds(2);
+        });
+        REQUIRE(changed.size() > 2);
+        std::vector<double> gaps;
+        for (std::size_t i = 1; i < changed.size(); ++i)
+            gaps.push_back(std::chrono::duration<double, std::milli>(changed[i] - changed[i - 1])
+                               .count());
+        std::ranges::sort(gaps);
+        const double seconds =
+            std::chrono::duration<double>(changed.back() - changed.front()).count();
+        const auto cpu = [](const rusage& r) {
+            return static_cast<double>(r.ru_utime.tv_sec + r.ru_stime.tv_sec) +
+                   static_cast<double>(r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1e6;
+        };
+        std::fprintf(stderr,
+                     "  .. %s: %.1f pictures/s over %.1f s; gap median %.1f, worst %.1f ms; "
+                     "%.1f%% held past a frame; %.2f cores\n",
+                     c.name, static_cast<double>(gaps.size()) / seconds, seconds, gaps[gaps.size() / 2],
+                     gaps.back(),
+                     100.0 * static_cast<double>(std::ranges::count_if(
+                                 gaps, [](double ms) { return ms > 25; })) /
+                         static_cast<double>(gaps.size()),
+                     (cpu(after) - cpu(before)) /
+                         std::chrono::duration<double>(Clock::now() - began).count());
+    }
 }
 
 /// A QFontMetrics needs a QGuiApplication, and this suite is a plain console binary. One is
@@ -469,6 +583,121 @@ LTEST_CASE(browser_worker_obeys_background_transparency_and_preserves_content_al
         CHECK(std::abs(int(pixels[translucent + 3]) - (transparent ? 128 : 255)) <= 1);
         CHECK(std::abs(int(pixels[translucent + 2]) - (transparent ? 255 : 128)) <= 2);
     }
+}
+
+/// A graphic on air: played, corrected, saved again and stopped, by one worker and one page.
+LTEST_CASE(a_graphic_plays_updates_and_stops_without_its_worker_starting_again) {
+    std::ifstream file(MUNKICAST_GRAPHICS_RUNTIME);
+    const std::string runtime{std::istreambuf_iterator<char>(file), {}};
+    REQUIRE(!runtime.empty());
+
+    // A box over the left half that fades in, holds, and fades out; and one over the right half
+    // that the graphic's own script shows when it is told to.
+    const auto write = [&](const std::filesystem::path& page, int color) {
+        const auto box = [](const char* name, int x, int c, bool fades) {
+            return std::format(
+                R"({{"id":"{0}","name":"{0}","kind":"rect","visible":{3},"x":{{"constant":{1}}},)"
+                R"("y":{{"constant":0}},"width":{{"constant":32}},"height":{{"constant":32}},)"
+                R"("rotation":{{"constant":0}},"color":{2},"opacity":{4}}})",
+                name, x, c, fades,
+                fades ? R"({"constant":1,"keys":[{"at":0,"value":0},{"at":6,"value":1},)"
+                        R"({"at":12,"value":1},{"at":18,"value":0}]})"
+                      : R"({"constant":1})");
+        };
+        std::ofstream out(page);
+        out << "<!DOCTYPE html><meta charset=utf-8><style>html,body{margin:0;background:transparent}"
+               "</style><body><div id=stage></div><script>"
+            << runtime << "</script><script>openGraphic("
+            << std::format(
+                   R"({{"id":"g","fps":{{"num":60,"den":1}},"width":64,"height":32,"duration":18,)"
+                   R"("stop":9,"layers":[{},{}],"fields":[{{"key":"side","type":"text","value":""}}],)"
+                   R"("script":"loopic.useOnUpdate('side', (k, v) => {{)"
+                   R"( this.findElementByKey('extra').layer.isVisible = v === 'on'; }});"}}, {{}})",
+                   box("main", 0, color, true), box("extra", 32, 0x0000FF, false))
+            << ");</script>";
+    };
+    const auto page = std::filesystem::temp_directory_path() /
+                      std::format("munkicast-graphic-{}.html", ::getpid());
+    write(page, 0xFF0000);
+
+    auto src = source("source.graphic");
+    src.settings["graphic"] = std::string("g");
+    src.settings["page"] = page.string();
+    src.settings["fps"] = std::int64_t{60};
+    src.settings["autoPlay"] = false;
+
+    std::mutex mu;
+    std::condition_variable news;
+    std::array<int, 4> left{}, right{};
+    bool any = false, lost = false;
+    {
+        SourceWorker worker(src, [&](auto frame) {
+            std::lock_guard lock(mu);
+            lost = lost || (any && !frame);
+            if (frame && frame->bytes().size() == 64 * 32 * 4) {
+                any = true;
+                for (int c = 0; c < 4; ++c) {
+                    left[c] = frame->bytes()[(16 * 64 + 16) * 4 + c];
+                    right[c] = frame->bytes()[(16 * 64 + 48) * 4 + c];
+                }
+            }
+            news.notify_all();
+        });
+        const auto becomes = [&](const auto& what) {
+            std::unique_lock lock(mu);
+            return news.wait_for(lock, std::chrono::seconds(8), what);
+        };
+        std::int64_t serial = 0;
+        const auto tell = [&](const char* command) {
+            src.settings["live.command"] = std::string(command);
+            src.settings["live.serial"] = ++serial;
+            CHECK(lcomp::same_worker(src, src));
+            worker.set_source(src);
+        };
+        const auto put = [&](const char* key, ldoc::ParamValue value) {
+            auto next = src;
+            next.settings[key] = std::move(value);
+            CHECK(lcomp::same_worker(src, next));
+            src = next;
+            worker.set_source(src);
+        };
+
+        CHECK_MSG(becomes([&] { return any && left[3] == 0; }), "nothing shows before Play");
+        tell("play");
+        CHECK_MSG(becomes([&] { return left[3] == 255 && left[0] == 255; }), "Play brings it on");
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        CHECK_MSG(becomes([&] { return left[3] == 255; }), "and it holds");
+
+        put("fields", std::string(R"({"side":"on"})"));
+        CHECK_MSG(becomes([&] { return right[3] == 255 && right[2] == 255; }),
+                  "Update reaches the script while it holds");
+        CHECK_MSG(left[3] == 255, "without the graphic starting again");
+
+        // Saved again while it is up: the version on air stays, and the next Play has the new one.
+        write(page, 0x00FF00);
+        put("live.revision", std::int64_t{1});
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        {
+            std::lock_guard lock(mu);
+            CHECK_MSG(left[0] == 255 && left[3] == 255, "a save does not change what is on air");
+        }
+        tell("stop");
+        CHECK_MSG(becomes([&] { return left[3] == 0 && right[3] == 0; }), "Stop takes it off");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        tell("play");
+        CHECK_MSG(becomes([&] { return left[3] == 255 && left[1] == 255 && left[0] == 0; }),
+                  "the next Play has the saved version");
+        CHECK_MSG(becomes([&] { return right[3] == 255; }), "with the values it was given");
+        tell("clear");
+        CHECK_MSG(becomes([&] { return left[3] == 0; }), "Clear takes it off at once");
+
+        auto other = src;
+        other.settings["width"] = std::int64_t{128};
+        CHECK_MSG(!lcomp::same_worker(src, other), "another size does need another worker");
+        std::lock_guard lock(mu);
+        CHECK_MSG(!lost, "the one worker lasted throughout");
+    }
+    std::filesystem::remove(page);
 }
 
 LTEST_CASE(unavailable_blackmagic_worker_exits_without_inventing_frames) {

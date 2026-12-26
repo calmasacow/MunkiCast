@@ -114,6 +114,10 @@ std::string_view to_string(LayerKind k) {
         return "text";
     case LayerKind::Image:
         return "image";
+    case LayerKind::Ellipse:
+        return "ellipse";
+    case LayerKind::Composition:
+        return "composition";
     }
     return "rect";
 }
@@ -125,7 +129,49 @@ std::optional<LayerKind> layer_kind_from_string(std::string_view s) {
         return LayerKind::Text;
     if (s == "image")
         return LayerKind::Image;
+    if (s == "ellipse")
+        return LayerKind::Ellipse;
+    if (s == "composition")
+        return LayerKind::Composition;
     return std::nullopt;
+}
+
+namespace {
+constexpr std::pair<Ease::Curve, std::string_view> kEases[] = {
+    {Ease::Linear, "linear"}, {Ease::Smooth, "smooth"}, {Ease::In, "in"},
+    {Ease::Out, "out"},       {Ease::Hold, "hold"},     {Ease::Back, "back"},
+};
+} // namespace
+
+std::string_view to_string(Ease e) {
+    const auto it = std::ranges::find(kEases, e.curve, [](const auto& p) { return p.first; });
+    return it == std::end(kEases) ? "smooth" : it->second;
+}
+
+std::optional<Ease> ease_from_string(std::string_view s) {
+    const auto it = std::ranges::find(kEases, s, [](const auto& p) { return p.second; });
+    return it == std::end(kEases) ? std::nullopt : std::optional<Ease>{it->first};
+}
+
+// Must match `shape` in graphics-runtime.js, which draws what the handles are placed over.
+double Ease::shape(double t) const {
+    switch (curve) {
+    case Linear:
+        return t;
+    case Smooth:
+        return t * t * (3.0 - 2.0 * t);
+    case In:
+        return t * t * t;
+    case Out:
+        return 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+    case Hold:
+        return 0.0;
+    case Back: {
+        const double u = t - 1.0;
+        return 1.0 + 2.70158 * u * u * u + 1.70158 * u * u;
+    }
+    }
+    return t;
 }
 
 // ---- Track -----------------------------------------------------------------------------------
@@ -259,10 +305,8 @@ double Channel::value_at(Frame at) const {
     if (span <= 0)
         return b.value;
 
-    double t = static_cast<double>(at - a.at) / static_cast<double>(span);
     // Ease belongs to the segment it opens, so a designer sets it on the key they are leaving.
-    if (a.ease)
-        t = t * t * (3.0 - 2.0 * t); // smoothstep
+    const double t = a.ease.shape(static_cast<double>(at - a.at) / static_cast<double>(span));
     return a.value + (b.value - a.value) * t;
 }
 
@@ -280,6 +324,8 @@ Layer* Graphic::layer(const Id& wanted) {
 
 std::vector<std::string> Graphic::data_fields() const {
     std::set<std::string> unique;
+    for (const GraphicField& f : fields)
+        unique.insert(f.key);
     for (const Layer& l : layers) {
         if (!l.data_field.empty())
             unique.insert(l.data_field);
@@ -297,6 +343,17 @@ std::optional<std::string> Graphic::validate() const {
         return std::format("graphic '{}' has no duration", name);
     if (playhead < 0)
         return std::format("graphic '{}' has a negative playhead", name);
+    if (stop && (*stop < 0 || *stop > duration))
+        return std::format("graphic '{}' stops outside its own length", name);
+    if (loop && (*loop < 0 || *loop >= stop.value_or(duration)))
+        return std::format("graphic '{}' loops from after the frame it holds on", name);
+    std::set<std::string> keys;
+    for (const GraphicField& f : fields) {
+        if (f.key.empty())
+            return std::format("graphic '{}' has a field with no name", name);
+        if (!keys.insert(f.key).second)
+            return std::format("graphic '{}' has two fields called '{}'", name, f.key);
+    }
 
     std::set<Id> ids;
     for (const Layer& l : layers) {
@@ -304,6 +361,12 @@ std::optional<std::string> Graphic::validate() const {
             return std::format("graphic '{}' has two layers with the same id", name);
         if (l.kind == LayerKind::Image && l.source.empty())
             return std::format("image layer '{}' names no picture", l.name);
+        if (l.kind == LayerKind::Composition && l.source.empty())
+            return std::format("layer '{}' names no graphic to play", l.name);
+        if (l.in < 0 || (l.out && *l.out <= l.in))
+            return std::format("layer '{}' ends before it begins", l.name);
+        if (l.mask == l.id && !l.mask.is_nil())
+            return std::format("layer '{}' is masked by itself", l.name);
 
         const std::pair<const Channel*, const char*> channels[] = {
             {&l.x, "x"},   {&l.y, "y"},

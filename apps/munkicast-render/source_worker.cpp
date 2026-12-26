@@ -55,8 +55,8 @@ struct PreloadSlot {
 SourceWorker::SourceWorker(const ldoc::Source& source, Callback callback,
                            std::function<void(std::span<const float>)> audio, bool initial_active)
     : active_(initial_active), priority_(reserve_priority(source, initial_active)),
-      thread_([this, source, callback = std::move(callback),
-               audio = std::move(audio)](std::stop_token stop) {
+      thread_([this, source = source, callback = std::move(callback),
+               audio = std::move(audio)](std::stop_token stop) mutable {
           PriorityReady priority{priority_};
           while (!stop.stop_requested()) {
               pid_t child = -1;
@@ -76,6 +76,10 @@ SourceWorker::SourceWorker(const ldoc::Source& source, Callback callback,
                   auto hello = link.take_hello(5000);
                   if (!hello)
                       throw std::runtime_error(hello.error());
+                  // Kept across a restart of the child: a browser that died on air comes back
+                  // with the fields it had.
+                  if (auto next = take_source())
+                      source = std::move(*next);
                   auto project = ldoc::make_default_project("Source worker");
                   project.sources = {source};
                   bool active = active_.load();
@@ -136,7 +140,12 @@ SourceWorker::SourceWorker(const ldoc::Source& source, Callback callback,
                               callback({});
                       }
                       if (value.kind == lcomp::PreviewEvent::Kind::Ack) {
-                          next_refresh = std::max(next_refresh + std::chrono::milliseconds(16),
+                          // A page paints at 60 Hz. Asking for its pictures at nearly the same
+                          // rate loses one whenever two land between questions.
+                          const bool web = source.type == "source.browser" ||
+                                           source.type == "source.graphic";
+                          next_refresh = std::max(next_refresh +
+                                                      std::chrono::milliseconds(web ? 4 : 16),
                                                   std::chrono::steady_clock::now());
                           std::this_thread::sleep_until(next_refresh);
                           const bool next_active = active_.load();
@@ -153,11 +162,16 @@ SourceWorker::SourceWorker(const ldoc::Source& source, Callback callback,
                                   preload_until =
                                       std::chrono::steady_clock::now() + std::chrono::seconds(5);
                           }
+                          auto next_source = take_source();
+                          if (next_source) {
+                              source = *next_source;
+                              project.sources.front() = std::move(*next_source);
+                          }
                           project.sources.front().settings["worker.allowPlayer"] = allow_player;
                           project.sources.front().settings["worker.active"] = next_active;
                           const auto next_restart = restart_.load();
                           project.sources.front().settings["worker.restart"] = next_restart;
-                          auto refresh = next_active == active && next_restart == restart &&
+                          auto refresh = !next_source && next_active == active && next_restart == restart &&
                                                  old_allow_player == allow_player
                                              ? link.refresh()
                                              : link.send_project(project);

@@ -987,7 +987,8 @@ void paint_node(const ldoc::Project& project, const ldoc::Node& node, double par
             if (target.frames && *target.frames &&
                 (src->type == "source.text" || src->type == "source.media" ||
                  src->type == "source.playlist" || src->type == "source.slideshow" ||
-                 src->type == "source.browser" || src->type == "source.blackmagic"))
+                 src->type == "source.browser" || src->type == "source.graphic" ||
+                 src->type == "source.blackmagic"))
                 (*target.frames)(*src);
             refuse(target.picture, node, GapReason::UnsupportedEffect);
             return;
@@ -999,7 +1000,7 @@ void paint_node(const ldoc::Project& project, const ldoc::Node& node, double par
         if (src->type == "source.screen" || src->type == "source.v4l2" ||
             src->type == "source.window" || src->type == "source.game" ||
             src->type == "source.text" || src->type == "source.media" ||
-            src->type == "source.slideshow" || src->type == "source.playlist" || src->type == "source.browser" || src->type == "source.blackmagic") {
+            src->type == "source.slideshow" || src->type == "source.playlist" || src->type == "source.browser" || src->type == "source.graphic" || src->type == "source.blackmagic") {
             paint_screen(*src, node, opacity, target);
             return;
         }

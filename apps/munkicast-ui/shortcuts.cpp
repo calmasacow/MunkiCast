@@ -6,6 +6,7 @@
 #include "document.hpp"
 #include "edit.hpp"
 #include "graphics.hpp"
+#include "onair.hpp"
 #include "preview.hpp"
 #include "workspace.hpp"
 
@@ -25,7 +26,7 @@ QString qstr(const std::string& s) { return QString::fromStdString(s); }
 /// Performed by the shell before `resolve`. `resolve` still says these are not available,
 /// because they are not document commands; the table should not claim nothing does them.
 bool shell_performs(const std::string& action) {
-    if (action.starts_with("transform."))
+    if (action.starts_with("transform.") || action.starts_with("graphic."))
         return true;
     return action == "output.save-replay" || action == "output.toggle-replay-buffer" || action == "edit.copy" || action == "edit.paste" || action == "edit.group" ||
            action == "edit.ungroup" || action == "edit.select-all" || action == "layer.delete" ||
@@ -212,6 +213,24 @@ void Shortcuts::perform(const QString& ref) {
         if (parsed->action == "output.save-replay") preview->saveReplay(document_->replayPath());
         else if (preview->replayActive()) preview->stopReplay();
         else preview->startReplay();
+        return;
+    }
+
+    if (parsed->action.starts_with("graphic.")) {
+        auto* engine = qmlEngine(this);
+        auto* air = engine ? engine->singletonInstance<OnAir*>("MunkiCast", "OnAir") : nullptr;
+        if (!air)
+            return;
+        const QString id =
+            parsed->argument ? qstr(parsed->argument->to_string()) : QString{};
+        if (parsed->action == "graphic.play")
+            air->play(id);
+        else if (parsed->action == "graphic.stop")
+            air->stop(id);
+        else if (parsed->action == "graphic.toggle")
+            air->toggle(id);
+        else if (parsed->action == "graphic.clear-all")
+            air->clearAll();
         return;
     }
 

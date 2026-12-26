@@ -6,9 +6,11 @@
 #include <QApplication>
 #include <QAudioBuffer>
 #include <QAudioBufferOutput>
+#include <QChronoTimer>
 #include <QElapsedTimer>
 #include <QDateTime>
 #include <lcomp/countdown.hpp>
+#include <lcomp/graphic_source.hpp>
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetrics>
@@ -64,11 +66,110 @@ class Content : public QObject {
     std::uint64_t generation_ = 0;
     std::unique_ptr<QVideoSink> video_;
     QTimer slides_;
-    QTimer web_frames_;
+    /// A picture is taken when the page paints one, not by a clock of our own. Two clocks at
+    /// the same rate drift against each other: at 62.5 Hz a 60 Hz page was shown twice every 24
+    /// frames, and at exactly 60 a quarter of its frames were missed whenever the two met.
+    /// The timer only holds back a page that paints faster than its source is set to.
+    QChronoTimer web_frames_;
+    std::chrono::steady_clock::time_point web_due_{};
+    /// Once in a while whatever happens, so a paint nobody told us about is not lost for good.
+    QTimer web_idle_;
+    bool web_ready_ = false, web_grabbing_ = false;
+
+    void take_web_picture() {
+        if (!web_ || !web_ready_)
+            return;
+        web_grabbing_ = true;
+        publish(web_->grab().toImage());
+        web_grabbing_ = false;
+    }
+
+    std::chrono::nanoseconds web_period() const {
+        return std::chrono::nanoseconds{std::chrono::seconds{1}} /
+               std::clamp(number("fps", 30), 1, 60);
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::ChildAdded) {
+            auto* child = static_cast<QChildEvent*>(event)->child();
+            child->installEventFilter(this);
+        } else if (event->type() == QEvent::Paint && web_ready_ && !web_grabbing_ &&
+                   !web_frames_.isActive()) {
+            // Not from inside the paint: `grab` paints the same widget again.
+            const auto now = std::chrono::steady_clock::now();
+            // A page at the source's own rate arrives a little early as often as a little late.
+            const auto wait = web_due_ - now - web_period() / 4;
+            web_frames_.setInterval(std::max(wait, std::chrono::steady_clock::duration{}));
+            web_frames_.start();
+        }
+        return QObject::eventFilter(watched, event);
+    }
     std::unique_ptr<QWebEngineView> web_;
     QStringList files_;
     qsizetype index_ = 0;
     bool valid_ = false;
+    /// A graphic's settings that reach the page while it plays, and what has been done about
+    /// them. See `lcomp::kLiveGraphicKeys`.
+    ldoc::ParamMap live_;
+    bool reload_when_clear_ = false;
+
+    static std::string live_text(const ldoc::ParamMap& live, const char* key) {
+        const auto it = live.find(key);
+        const auto* value = it == live.end() ? nullptr : std::get_if<std::string>(&it->second);
+        return value ? *value : std::string{};
+    }
+
+    void run_in_page(const QString& script) {
+        if (web_ && web_ready_)
+            web_->page()->runJavaScript(script);
+    }
+
+    void send_fields() {
+        // Parsed and written again, so that what reaches the page as code is JSON and nothing
+        // else, whatever the project file held.
+        const auto values =
+            QJsonDocument::fromJson(QByteArray::fromStdString(live_text(live_, "fields")));
+        if (values.isObject())
+            run_in_page(QStringLiteral("setFields(%1)")
+                            .arg(QString::fromUtf8(values.toJson(QJsonDocument::Compact))));
+    }
+
+    void send_command(const std::string& command) {
+        if (command == "play")
+            run_in_page(QStringLiteral("play()"));
+        else if (command == "stop")
+            run_in_page(QStringLiteral("stop()"));
+        else if (command == "clear")
+            run_in_page(QStringLiteral("remove()"));
+    }
+
+    void apply_live(ldoc::ParamMap live, bool activated, bool deactivated) {
+        const auto old = std::exchange(live_, std::move(live));
+        if (live_text(old, "fields") != live_text(live_, "fields"))
+            send_fields();
+        if (lcomp::timer_number(old, "live.serial") != lcomp::timer_number(live_, "live.serial"))
+            send_command(live_text(live_, "live.command"));
+        else if (lcomp::timer_flag(live_, "autoPlay") && (activated || deactivated))
+            send_command(activated ? "play" : "clear");
+        if (lcomp::timer_number(old, "live.revision") !=
+            lcomp::timer_number(live_, "live.revision"))
+            reload_when_clear_ = true;
+    }
+
+    /// Off air is when nobody sees a page start again. On air, the version that was played goes
+    /// on playing.
+    void reload_if_clear() {
+        if (!reload_when_clear_ || !web_ || !web_ready_)
+            return;
+        web_->page()->runJavaScript(
+            QStringLiteral("graphicState().mode"), [this, generation = generation_](const QVariant& mode) {
+                if (generation != generation_ || !reload_when_clear_ ||
+                    mode.toString() != QLatin1String("idle"))
+                    return;
+                reload_when_clear_ = false;
+                web_->reload();
+            });
+    }
 
     void append_audio(std::span<const float> samples) {
         std::lock_guard lock(audio_mu_);
@@ -325,6 +426,19 @@ class Content : public QObject {
     std::atomic<bool> dirty{true};
 
     Content() {
+        web_frames_.setTimerType(Qt::PreciseTimer);
+        web_frames_.setSingleShot(true);
+        connect(&web_frames_, &QChronoTimer::timeout, this, [this] {
+            const auto now = std::chrono::steady_clock::now();
+            web_due_ = std::max(web_due_ + web_period(), now);
+            take_web_picture();
+        });
+        web_idle_.setInterval(250);
+        connect(&web_idle_, &QTimer::timeout, this, [this] {
+            reload_if_clear();
+            if (std::chrono::steady_clock::now() - web_due_ > std::chrono::milliseconds(200))
+                take_web_picture();
+        });
         connect(&countdown_timer_, &QTimer::timeout, this, [this] { draw_text(); });
         connect(&slides_, &QTimer::timeout, this, [this] {
             if (files_.empty())
@@ -473,9 +587,13 @@ class Content : public QObject {
             if (const auto* value = std::get_if<bool>(&it->second)) active = *value;
             source.settings.erase(it);
         }
+        auto live = lcomp::take_live_settings(source.type, source.settings);
         if (source_.id == source.id && source_.type == source.type &&
             source_.settings == source.settings) {
+            const bool was_active = active_;
             activate(active);
+            if (source.type == "source.graphic")
+                apply_live(std::move(live), active && !was_active, !active && was_active);
             if (waiting_for_player_ && allow_player_) play_file();
             if (restarted) {
                 media_position_clock_.start();
@@ -497,6 +615,8 @@ class Content : public QObject {
         decklink_.reset();
         ++generation_;
         web_frames_.stop();
+        web_idle_.stop();
+        web_ready_ = false;
         web_.reset();
         browser_audio_.reset();
         browser_sink_.reset();
@@ -507,6 +627,8 @@ class Content : public QObject {
             audio_pending_.clear();
         }
         source_ = source;
+        live_ = std::move(live);
+        reload_when_clear_ = false;
         size_ = QSize(number("width", 1920), number("height", 1080));
         if (size_.width() < 1 || size_.height() < 1 || size_.width() > 4096 ||
             size_.height() > 4096)
@@ -536,8 +658,12 @@ class Content : public QObject {
                 [this](std::span<const float> pcm) { append_audio(pcm); }, error);
             if (!decklink_)
                 throw std::runtime_error(error);
-        } else if (source.type == "source.browser") {
-            const QUrl url(QString::fromStdString(text("url")));
+        } else if (source.type == "source.browser" || source.type == "source.graphic") {
+            const bool graphic = source.type == "source.graphic";
+            if (graphic && text("page").empty())
+                return; // Nothing chosen yet. A gap, not a fault.
+            const QUrl url = graphic ? QUrl::fromLocalFile(QString::fromStdString(text("page")))
+                                     : QUrl(QString::fromStdString(text("url")));
             if (!url.isValid() ||
                 (url.scheme() != "https" && url.scheme() != "http" && url.scheme() != "file"))
                 throw std::runtime_error("browser URL must use http, https or file");
@@ -571,15 +697,27 @@ class Content : public QObject {
                                   .arg(QString::fromUtf8(quoted)));
             web_->page()->scripts().insert(css);
             connect(web_.get(), &QWebEngineView::loadFinished, this, [this](bool ok) {
-                if (ok)
-                    web_frames_.start(1000 / std::clamp(number("fps", 30), 1, 60));
-                else {
+                web_ready_ = ok;
+                if (ok) {
+                    if (source_.type == "source.graphic") {
+                        send_fields();
+                        // A worker started, or started again, while the graphic is meant to be
+                        // on air has to put it there.
+                        if (live_text(live_, "live.command") == "play" ||
+                            (live_text(live_, "live.command").empty() && active_ &&
+                             lcomp::timer_flag(live_, "autoPlay")))
+                            send_command("play");
+                    }
+                    web_idle_.start();
+                } else {
                     web_frames_.stop();
+                    web_idle_.stop();
                     publish({});
                 }
             });
-            connect(&web_frames_, &QTimer::timeout, web_.get(),
-                    [this] { publish(web_->grab().toImage()); });
+            web_->installEventFilter(this);
+            for (auto* child : web_->findChildren<QWidget*>())
+                child->installEventFilter(this);
             web_->show();
             web_->load(url);
         } else if (source.type == "source.slideshow") {

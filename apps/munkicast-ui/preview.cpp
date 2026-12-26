@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "preview.hpp"
+
+#include "onair.hpp"
 #include <cmath>
 
 #include "assetcache.hpp"
@@ -794,6 +796,10 @@ void Preview::publish(const ldoc::Project& project) {
     // and are resolved there too.
     for (auto& [name, spot] : spots_)
         stage_spot(project, spot);
+    // The page a graphic plays from and what the operator has asked of it. Neither is the
+    // project's: the one moves with the folder and the other is not an edit.
+    if (const auto* air = OnAir::instance())
+        air->decorate(link_->pending.sources);
     link_->refresh_only = false;
     link_->have_pending = true;
     if (!project.canvases.empty())

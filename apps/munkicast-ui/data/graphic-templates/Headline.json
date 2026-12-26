@@ -1,0 +1,326 @@
+{
+ "format": "munkicast.graphic-template",
+ "graphic": {
+  "format": "munkicast.graphic",
+  "schema_version": 8,
+  "generation": 0,
+  "id": "0100000000000000000000000B",
+  "name": "Headline",
+  "fps": {
+   "num": 60,
+   "den": 1
+  },
+  "width": 1920,
+  "height": 1080,
+  "duration": 150,
+  "playhead": 110,
+  "layers": [
+   {
+    "id": "01000000000000000000000007",
+    "name": "Strap",
+    "kind": "rect",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 0.0
+    },
+    "y": {
+     "constant": 1080.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 1080.0,
+       "ease": "out"
+      },
+      {
+       "at": 30,
+       "value": 900.0,
+       "ease": true
+      },
+      {
+       "at": 120,
+       "value": 900.0,
+       "ease": "in"
+      },
+      {
+       "at": 146,
+       "value": 1080.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 1920.0
+    },
+    "height": {
+     "constant": 110.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 1053980,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": ""
+   },
+   {
+    "id": "01000000000000000000000008",
+    "name": "Tag",
+    "kind": "rect",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 0.0
+    },
+    "y": {
+     "constant": 1080.0,
+     "keys": [
+      {
+       "at": 6,
+       "value": 1080.0,
+       "ease": "out"
+      },
+      {
+       "at": 34,
+       "value": 900.0,
+       "ease": true
+      },
+      {
+       "at": 114,
+       "value": 900.0,
+       "ease": "in"
+      },
+      {
+       "at": 140,
+       "value": 1080.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 320.0
+    },
+    "height": {
+     "constant": 110.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 12986408,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": ""
+   },
+   {
+    "id": "01000000000000000000000009",
+    "name": "Label",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 30.0
+    },
+    "y": {
+     "constant": 1080.0,
+     "keys": [
+      {
+       "at": 6,
+       "value": 1080.0,
+       "ease": "out"
+      },
+      {
+       "at": 34,
+       "value": 900.0,
+       "ease": true
+      },
+      {
+       "at": 114,
+       "value": 900.0,
+       "ease": "in"
+      },
+      {
+       "at": 140,
+       "value": 1080.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 260.0
+    },
+    "height": {
+     "constant": 110.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16777215,
+    "text": "BREAKING",
+    "data_field": "label",
+    "font_size": 40.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 800,
+     "italic": false,
+     "align": "center",
+     "letter_spacing": 2.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000A",
+    "name": "Headline",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 420.0,
+     "keys": [
+      {
+       "at": 20,
+       "value": 420.0,
+       "ease": "out"
+      },
+      {
+       "at": 52,
+       "value": 360.0,
+       "ease": true
+      },
+      {
+       "at": 112,
+       "value": 360.0,
+       "ease": true
+      }
+     ]
+    },
+    "y": {
+     "constant": 900.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 900.0,
+       "ease": true
+      },
+      {
+       "at": 114,
+       "value": 900.0,
+       "ease": "in"
+      },
+      {
+       "at": 140,
+       "value": 1080.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 1500.0
+    },
+    "height": {
+     "constant": 110.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 0.0,
+     "keys": [
+      {
+       "at": 20,
+       "value": 0.0,
+       "ease": true
+      },
+      {
+       "at": 48,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 112,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 126,
+       "value": 0.0,
+       "ease": true
+      }
+     ]
+    },
+    "color": 16777215,
+    "text": "Headline goes here",
+    "data_field": "headline",
+    "font_size": 46.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 600,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   }
+  ],
+  "stop": 110,
+  "fields": [
+   {
+    "key": "label",
+    "label": "Label",
+    "type": "text",
+    "value": "BREAKING",
+    "options": []
+   },
+   {
+    "key": "headline",
+    "label": "Headline",
+    "type": "text",
+    "value": "Headline goes here",
+    "options": []
+   }
+  ]
+ },
+ "nested": []
+}

@@ -275,23 +275,56 @@ enum class LayerKind : std::uint8_t {
     Rect,
     /// A line of text, which is what most broadcast templates are made of.
     Text,
-    /// A still, by asset id.
+    /// A still, by path.
     Image,
+    /// An ellipse of colour, filling its box.
+    Ellipse,
+    /// Another graphic of the same project, playing inside this one. `source` is its id.
+    Composition,
 };
 
 [[nodiscard]] std::string_view to_string(LayerKind k);
 [[nodiscard]] std::optional<LayerKind> layer_kind_from_string(std::string_view s);
 
+/// How a value travels from one keyframe to the next. Named curves rather than Bézier handles:
+/// they cover the overwhelming majority of broadcast motion and every renderer of a graphic can
+/// implement them exactly.
+///
+/// A class around the enum only so that `true` and `false` still mean what they meant when this
+/// was a flag -- in code, and in files already written.
+struct Ease {
+    enum Curve : std::uint8_t {
+        Linear,
+        /// Slow at both ends. What `true` has always meant.
+        Smooth,
+        In,
+        Out,
+        /// Stays, then jumps at the next key.
+        Hold,
+        /// Overshoots the next key and settles back.
+        Back,
+    };
+    Curve curve = Smooth;
+
+    constexpr Ease() = default;
+    constexpr Ease(bool on) : curve(on ? Smooth : Linear) {}
+    constexpr Ease(Curve c) : curve(c) {}
+
+    /// Where 0..1 of the way through the segment is, on this curve.
+    [[nodiscard]] double shape(double t) const;
+
+    friend bool operator==(const Ease&, const Ease&) = default;
+};
+
+[[nodiscard]] std::string_view to_string(Ease e);
+[[nodiscard]] std::optional<Ease> ease_from_string(std::string_view s);
+
 /// A property value at a point in time, in the graphic's own frames.
 struct Keyframe {
     Frame at = 0;
     double value = 0.0;
-    /// Cubic ease in/out when true, linear when false. One flag rather than full Bézier
-    /// handles: it covers the overwhelming majority of broadcast motion, and the parameter a
-    /// designer actually reaches for next is spring, not a second control point.
-    ///
-    /// ponytail: upgrade to Bézier handles when a designer asks for a curve this cannot make.
-    bool ease = true;
+    /// Belongs to the segment this key opens.
+    Ease ease = true;
 
     friend bool operator==(const Keyframe&, const Keyframe&) = default;
 };
@@ -309,6 +342,44 @@ struct Channel {
     [[nodiscard]] bool animated() const { return !keys.empty(); }
 
     friend bool operator==(const Channel&, const Channel&) = default;
+};
+
+/// How a layer is dressed: everything about its appearance that does not move.
+///
+/// Apart from `Layer` so that a plain box or line of text -- most layers -- writes none of it.
+struct Look {
+    bool gradient = false;
+    std::uint32_t color2 = 0x000000;
+    /// Degrees, as CSS counts them: 0 is upwards, 90 to the right.
+    double gradient_angle = 90.0;
+
+    double radius = 0.0;
+    double border = 0.0;
+    std::uint32_t border_color = 0xFFFFFF;
+
+    double shadow_opacity = 0.0;
+    std::uint32_t shadow_color = 0x000000;
+    double shadow_x = 0.0;
+    double shadow_y = 6.0;
+    double shadow_blur = 12.0;
+    double blur = 0.0;
+
+    /// Empty is the system's sans-serif.
+    std::string font;
+    std::int32_t weight = 400;
+    bool italic = false;
+    /// "left", "center" or "right".
+    std::string align = "left";
+    double letter_spacing = 0.0;
+    double line_height = 1.0;
+    bool wrap = false;
+    /// Shrink a line too long for its box, which is what a long name in a lower third needs.
+    bool fit = false;
+
+    /// "contain", "cover" or "fill".
+    std::string image_fit = "contain";
+
+    friend bool operator==(const Look&, const Look&) = default;
 };
 
 /// An element of a graphic, animated over time.
@@ -338,10 +409,42 @@ struct Layer {
     std::string data_field;
     double font_size = 48.0;
     /// The still this layer draws, for `LayerKind::Image`. A path, for the same reason a
-    /// clip's source is one: a graphic is copied between projects.
+    /// clip's source is one: a graphic is copied between projects. For
+    /// `LayerKind::Composition`, the id of the graphic it plays.
     std::string source;
 
+    /// The frames it is on screen for: from `in` up to, not including, `out`. No `out` is the
+    /// end of the graphic.
+    Frame in = 0;
+    std::optional<Frame> out;
+    Look look;
+    /// Shown only where this other layer's shape is. Nil for no mask.
+    Id mask;
+
     friend bool operator==(const Layer&, const Layer&) = default;
+};
+
+/// A value the show fills in.
+struct GraphicField {
+    /// What scripts, layers and playout systems call it.
+    std::string key;
+    /// What the operator reads. Empty shows the key.
+    std::string label;
+    /// "text", "number", "color", "image", "bool" or "choice".
+    std::string type = "text";
+    /// Used until the show supplies one.
+    std::string value;
+    std::vector<std::string> options;
+
+    friend bool operator==(const GraphicField&, const GraphicField&) = default;
+};
+
+/// A font file a graphic carries, so that it draws the same on a machine without it.
+struct GraphicFont {
+    std::string family;
+    std::string file;
+
+    friend bool operator==(const GraphicFont&, const GraphicFont&) = default;
 };
 
 /// A motion graphic: layers animated over a fixed duration, played out as an HTML5 overlay.
@@ -353,14 +456,23 @@ struct Graphic {
     std::int32_t height = 1080;
     /// How long the whole graphic runs. A template's in and out animations live inside this.
     Frame duration = 150;
+    /// Where Play holds until Stop is pressed; what follows is the way out. Without one the
+    /// graphic plays to its end and stays there.
+    std::optional<Frame> stop;
+    /// While holding, go round again from here instead of standing still.
+    std::optional<Frame> loop;
     /// Drawn in order, so the last layer is on top.
     std::vector<Layer> layers;
+    std::vector<GraphicField> fields;
+    /// JavaScript run once when the graphic is loaded.
+    std::string script;
+    std::vector<GraphicFont> fonts;
     Frame playhead = 0;
 
     [[nodiscard]] const Layer* layer(const Id& wanted) const;
     [[nodiscard]] Layer* layer(const Id& wanted);
-    /// Every `data_field` set on a layer, deduplicated and sorted: the fields an operator fills
-    /// in when they play this template.
+    /// Every declared field and every `data_field` set on a layer, deduplicated and sorted: what
+    /// an operator fills in when they play this template.
     [[nodiscard]] std::vector<std::string> data_fields() const;
 
     [[nodiscard]] std::optional<std::string> validate() const;

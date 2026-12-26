@@ -35,6 +35,10 @@ qt_add_executable(munkicast-ui
     edit.hpp
     graphics.cpp
     graphics.hpp
+    graphicpages.cpp
+    graphicpages.hpp
+    onair.cpp
+    onair.hpp
     countdowns.cpp
     colourdialog.cpp
     colourdialog.hpp
@@ -100,6 +104,8 @@ qt_add_qml_module(munkicast-ui
         qml/EncodeProperties.qml
         qml/GraphEdges.qml
         qml/EyeIcon.qml
+        qml/AlignIcon.qml
+        qml/MagnetIcon.qml
         qml/MixerFader.qml
         qml/NoDragScroll.qml
         qml/PasteWarning.qml
@@ -136,6 +142,9 @@ qt_add_qml_module(munkicast-ui
         qml/EditAudioPanel.qml
         qml/EditTimelinePanel.qml
         qml/GraphicsToolsPanel.qml
+        qml/GraphicsLivePanel.qml
+        qml/GraphicsTabs.qml
+        qml/GraphicsFieldRow.qml
         qml/GraphicsStagePanel.qml
         qml/GraphicsPropertiesPanel.qml
         qml/GraphicsDataPanel.qml
@@ -233,6 +242,10 @@ if(MUNKICAST_BUILD_TESTS)
         COMMAND $<TARGET_FILE:munkicast-ui> --check --check-subdocuments)
     set_tests_properties(subdocument_self_check PROPERTIES TIMEOUT 60 LABELS "needs-qt-threads"
         ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
+    # The stage against the exported page, pixel for pixel, and its handles under a real pointer.
+    add_test(NAME graphics_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-graphics)
+    set_tests_properties(graphics_self_check PROPERTIES TIMEOUT 150 LABELS "needs-qt-threads"
+        ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
     add_test(NAME studio_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-studio)
     set_tests_properties(studio_self_check PROPERTIES TIMEOUT 30 LABELS "needs-qt-threads"
         ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
@@ -287,6 +300,11 @@ target_compile_definitions(munkicast-ui PRIVATE
     MUNKICAST_REPLAY_CHECK_SCRIPT="${CMAKE_SOURCE_DIR}/tests/unit/check_replay_websocket.py")
 
 qt_add_resources(munkicast-ui remote_protocol PREFIX "/remote" FILES data/remote-protocol.json)
+# The one renderer for graphics: the stage, the exported page and playout all run it.
+qt_add_resources(munkicast-ui graphics_runtime PREFIX "/graphics" FILES data/graphics-runtime.js)
+file(GLOB graphic_templates RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS
+     "data/graphic-templates/*.json")
+qt_add_resources(munkicast-ui graphic_templates PREFIX "/graphics" FILES ${graphic_templates})
 
 # Integration checks use Node's built-in runner; C++ builds do not install npm packages.
 if(MUNKICAST_BUILD_TESTS)

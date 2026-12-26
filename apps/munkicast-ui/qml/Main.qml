@@ -45,6 +45,14 @@ Window {
     }
 
     Connections {
+        target: Graphics
+        function onNotice(text) { root.report(text); }
+    }
+    Connections {
+        target: OnAir
+        function onNotice(text) { root.report(text); }
+    }
+    Connections {
         target: Workspace
         function onNotice(text) {
             root.report(text);

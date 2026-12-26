@@ -37,6 +37,10 @@ class Preferences : public QObject {
     /// Whether prepared copies are used. Off means every source reads the path in its settings.
     Q_PROPERTY(bool cachingEnabled READ cachingEnabled NOTIFY changed)
     Q_PROPERTY(bool showOutputMissedFrames READ showOutputMissedFrames NOTIFY changed)
+    /// Whether a layer dragged on the graphics stage snaps into line with what is around it.
+    Q_PROPERTY(bool snapGraphics READ snapGraphics NOTIFY changed)
+    /// How much of the Graphics tools panel is above its divider, or left of it: 0 to 1.
+    Q_PROPERTY(double graphicsToolsSplit READ graphicsToolsSplit NOTIFY changed)
 
   public:
     /// Where preferences live. Call before the QML engine instantiates the singleton; this
@@ -59,6 +63,10 @@ class Preferences : public QObject {
     Q_INVOKABLE bool setCachingEnabled(bool on);
     [[nodiscard]] bool showOutputMissedFrames() const;
     Q_INVOKABLE bool setShowOutputMissedFrames(bool on);
+    [[nodiscard]] bool snapGraphics() const;
+    Q_INVOKABLE bool setSnapGraphics(bool on);
+    [[nodiscard]] double graphicsToolsSplit() const;
+    Q_INVOKABLE bool setGraphicsToolsSplit(double share);
 
   signals:
     void changed();

@@ -212,6 +212,9 @@ struct SetLayer {
     std::string text;
     std::string data_field;
     double font_size = 48.0;
+    std::string source;
+    Look look;
+    Id mask;
     friend bool operator==(const SetLayer&, const SetLayer&) = default;
 };
 
@@ -242,6 +245,29 @@ struct SetChannel {
     friend bool operator==(const SetChannel&, const SetChannel&) = default;
 };
 
+/// When a layer is on screen.
+struct SetLayerSpan {
+    Id layer;
+    Frame in = 0;
+    std::optional<Frame> out;
+    friend bool operator==(const SetLayerSpan&, const SetLayerSpan&) = default;
+};
+
+/// Where Play holds, and where it goes round from while holding.
+struct SetGraphicPlayout {
+    std::optional<Frame> stop;
+    std::optional<Frame> loop;
+    friend bool operator==(const SetGraphicPlayout&, const SetGraphicPlayout&) = default;
+};
+
+/// What a graphic takes from the show and what it does with it.
+struct SetGraphicData {
+    std::vector<GraphicField> fields;
+    std::string script;
+    std::vector<GraphicFont> fonts;
+    friend bool operator==(const SetGraphicData&, const SetGraphicData&) = default;
+};
+
 struct SetGraphicFormat {
     Fps fps{};
     std::int32_t width = 1920;
@@ -260,7 +286,8 @@ struct GraphicBatch {
 
 using GraphicCommand =
     std::variant<SetGraphicName, AddLayer, RemoveLayer, MoveLayer, SetLayer, SetChannel,
-                 SetGraphicFormat, GraphicBatch>;
+                 SetGraphicFormat, GraphicBatch, SetLayerSpan, SetGraphicPlayout,
+                 SetGraphicData>;
 
 struct GraphicBatchBody {
     std::vector<GraphicCommand> commands;

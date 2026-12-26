@@ -1,0 +1,251 @@
+{
+ "format": "munkicast.graphic-template",
+ "graphic": {
+  "format": "munkicast.graphic",
+  "schema_version": 8,
+  "generation": 0,
+  "id": "0100000000000000000000000Y",
+  "name": "Live Bug",
+  "fps": {
+   "num": 60,
+   "den": 1
+  },
+  "width": 1920,
+  "height": 1080,
+  "duration": 134,
+  "playhead": 90,
+  "layers": [
+   {
+    "id": "0100000000000000000000000V",
+    "name": "Plate",
+    "kind": "rect",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 1920.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 1920.0,
+       "ease": "out"
+      },
+      {
+       "at": 24,
+       "value": 1700.0,
+       "ease": true
+      },
+      {
+       "at": 110,
+       "value": 1700.0,
+       "ease": "in"
+      },
+      {
+       "at": 130,
+       "value": 1920.0,
+       "ease": true
+      }
+     ]
+    },
+    "y": {
+     "constant": 50.0
+    },
+    "width": {
+     "constant": 150.0
+    },
+    "height": {
+     "constant": 60.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 12986408,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 8.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.45,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 8.0,
+     "shadow_blur": 24.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 400,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": false,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000000W",
+    "name": "Dot",
+    "kind": "ellipse",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 1938.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 1938.0,
+       "ease": "out"
+      },
+      {
+       "at": 24,
+       "value": 1718.0,
+       "ease": true
+      },
+      {
+       "at": 110,
+       "value": 1718.0,
+       "ease": "in"
+      },
+      {
+       "at": 130,
+       "value": 1938.0,
+       "ease": true
+      }
+     ]
+    },
+    "y": {
+     "constant": 70.0
+    },
+    "width": {
+     "constant": 20.0
+    },
+    "height": {
+     "constant": 20.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0,
+     "keys": [
+      {
+       "at": 30,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 60,
+       "value": 0.2,
+       "ease": true
+      },
+      {
+       "at": 90,
+       "value": 1.0,
+       "ease": true
+      }
+     ]
+    },
+    "color": 16777215,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": ""
+   },
+   {
+    "id": "0100000000000000000000000X",
+    "name": "Text",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 1968.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 1968.0,
+       "ease": "out"
+      },
+      {
+       "at": 24,
+       "value": 1748.0,
+       "ease": true
+      },
+      {
+       "at": 110,
+       "value": 1748.0,
+       "ease": "in"
+      },
+      {
+       "at": 130,
+       "value": 1968.0,
+       "ease": true
+      }
+     ]
+    },
+    "y": {
+     "constant": 50.0
+    },
+    "width": {
+     "constant": 92.0
+    },
+    "height": {
+     "constant": 60.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16777215,
+    "text": "LIVE",
+    "data_field": "text",
+    "font_size": 34.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 800,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 2.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   }
+  ],
+  "stop": 90,
+  "loop": 30,
+  "fields": [
+   {
+    "key": "text",
+    "label": "Text",
+    "type": "text",
+    "value": "LIVE",
+    "options": []
+   }
+  ]
+ },
+ "nested": []
+}

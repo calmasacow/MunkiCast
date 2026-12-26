@@ -73,7 +73,9 @@ Constraints Constraints::studio_defaults() {
     // A single column of square tool buttons, as every editor's tool strip is. The fallback
     // minimum is for a panel with a list in it and is seven times wider than this needs, which
     // left the Graphics stage paying for empty space down its left edge.
-    cs.set("graphics-tools", PanelMin{26.0, 110.0});
+    //
+    // Nor does it need height: docked above or below the stage it lies down into a single row.
+    cs.set("graphics-tools", PanelMin{26.0, 28.0});
 
     // The timeline's scale is time, and the thing an editor needs most of is time on screen --
     // but it also carries track headers, so it cannot go below what those need to be read.

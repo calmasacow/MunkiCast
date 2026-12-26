@@ -198,6 +198,11 @@ LTEST_CASE(a_drag_is_one_undo_step_not_one_per_frame) {
     history.end_gesture();
     REQUIRE(history.run(MoveClip{f.track, f.clip_b, 210, Id{}}, gesture).has_value());
     CHECK_EQ(history.undo_depth(), std::size_t{1});
+    history.end_gesture();
+    REQUIRE(history.run(MoveClip{f.track, f.clip_b, 220, Id{}}, gesture).has_value());
+    CHECK_EQ(history.undo_depth(), std::size_t{2});
+    REQUIRE(history.undo().has_value());
+    CHECK_EQ(history.document().track(f.track)->clip(f.clip_b)->start, Frame{210});
 }
 
 LTEST_CASE(a_locked_track_refuses_every_edit_that_would_change_it) {
@@ -398,6 +403,16 @@ LTEST_CASE(every_graphic_edit_round_trips_through_undo_and_redo) {
         SetLayer{text.id, "Presenter", true, false, 0x112233, "Jane", "name", 64.0},
         SetChannel{text.id, ChannelId::X, animated},
         SetGraphicFormat{Fps{25, 1}, 1280, 720, 200},
+        SetLayerSpan{text.id, 10, 90},
+        SetGraphicPlayout{100, 60},
+        SetGraphicData{{{"name", "Name", "text", "Jane", {}}}, "loopic.useOnUpdate()", {}},
+        SetLayer{text.id, "Presenter", true, false, 0x112233, "Jane", "name", 64.0, "",
+                 [] {
+                     Look k;
+                     k.gradient = true;
+                     k.font = "Inter";
+                     return k;
+                 }()},
     };
 
     for (const GraphicCommand& edit : edits) {
@@ -786,6 +801,61 @@ LTEST_CASE(a_graphic_round_trips_through_its_own_file) {
     REQUIRE_MSG(read.has_value(), "{}", read.error());
     CHECK_EQ(read->generation, std::uint64_t{3});
     CHECK(read->document == g);
+}
+
+LTEST_CASE(a_graphic_keeps_its_timing_look_fields_and_script_in_its_file) {
+    Graphic g;
+    g.id = Id::generate();
+    g.name = "Weather";
+    g.stop = 90;
+    g.loop = 60;
+    g.script = "loopic.useOnUpdate('a', () => {});\n// </script>";
+    g.fields = {{"wind", "Wind", "number", "", {}}, {"icon", "Icon", "choice", "sunny",
+                                                     {"sunny", "cloudy"}}};
+    g.fonts = {{"Inter", "/fonts/inter.ttf"}};
+
+    Layer shape;
+    shape.id = Id::generate();
+    shape.name = "Shape";
+    shape.kind = LayerKind::Ellipse;
+    for (const Ease e : {Ease{false}, Ease{true}, Ease{Ease::In}, Ease{Ease::Out},
+                         Ease{Ease::Hold}, Ease{Ease::Back}})
+        shape.x.keys.push_back(Keyframe{static_cast<Frame>(shape.x.keys.size() * 10), 1.0, e});
+
+    Layer day;
+    day.id = Id::generate();
+    day.name = "_day1";
+    day.kind = LayerKind::Composition;
+    day.source = Id::generate().to_string();
+    day.in = 12;
+    day.out = 80;
+    day.mask = shape.id;
+    day.look.shadow_opacity = 0.5;
+    day.look.align = "center";
+    g.layers = {shape, day};
+    REQUIRE_MSG(!g.validate().has_value(), "{}", g.validate().value_or(""));
+
+    const auto read = graphic_from_json(graphic_to_json(g, 1));
+    REQUIRE_MSG(read.has_value(), "{}", read.error());
+    CHECK(read->document == g);
+    CHECK_EQ(g.data_fields().size(), std::size_t{2});
+
+    // A graphic that holds on a frame it does not have could never be brought off air.
+    Graphic bad = g;
+    bad.stop = g.duration + 1;
+    CHECK(bad.validate().has_value());
+    CHECK(!apply(bad, SetLayer{shape.id, "Shape", true, false, 0, "", "", 48, "", {}, shape.id})
+               .has_value());
+}
+
+LTEST_CASE(every_ease_starts_and_ends_on_its_keys) {
+    for (const auto curve : {Ease::Linear, Ease::Smooth, Ease::In, Ease::Out, Ease::Back}) {
+        CHECK_NEAR(Ease{curve}.shape(0.0), 0.0, 1e-9);
+        CHECK_NEAR(Ease{curve}.shape(1.0), 1.0, 1e-9);
+        CHECK(ease_from_string(to_string(Ease{curve})) == Ease{curve});
+    }
+    CHECK_EQ(Ease{Ease::Hold}.shape(0.99), 0.0);
+    CHECK(Ease{Ease::Back}.shape(0.6) > 1.0);
 }
 
 LTEST_CASE(a_corrupt_timeline_file_is_refused_rather_than_half_read) {

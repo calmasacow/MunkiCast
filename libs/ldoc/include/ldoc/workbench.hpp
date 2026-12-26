@@ -43,7 +43,10 @@ public:
         future_.clear();
         // A command in the same open gesture replaces the newer effect but keeps the *older*
         // inverse, which is the state the drag started from. One drag, one undo step.
-        if (!gesture.empty() && !past_.empty() && past_.back().gesture == gesture) {
+        // `gesture_` is what says it is still open: letting go clears it, so a second drag of
+        // the same thing is a second step even though the last step carries the same name.
+        if (!gesture.empty() && gesture_ == gesture && !past_.empty() &&
+            past_.back().gesture == gesture) {
             past_.back().description = applied->description;
         } else {
             past_.push_back(Step{std::move(applied->inverse), applied->description,

@@ -6,147 +6,204 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import MunkiCast
 
-/// The project's graphics, and what to do with the open one.
+/// The project's graphics, the templates to start one from, and the ways out of here.
 Item {
     id: panel
 
-    Column {
-        anchors.fill: parent
+    component Heading: Rectangle {
+        property alias text: title.text
+        width: panel.width
+        height: 22
+        color: Theme.c.panelHeader
+        Text {
+            id: title
+            anchors.left: parent.left
+            anchors.leftMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+            font.pixelSize: 10
+            color: Theme.c.textMuted
+        }
+    }
 
+    component Wide: DialogButton {
+        x: 10
+        width: panel.width - 20
+    }
+
+    component Entry: Item {
+        id: entry
+        property alias text: label.text
+        property bool open: false
+        signal clicked
+        width: panel.width
+        height: 22
         Rectangle {
-            width: parent.width
-            height: 22
-            color: Theme.c.panelHeader
-
-            Text {
-                anchors.left: parent.left
-                anchors.leftMargin: 10
-                anchors.verticalCenter: parent.verticalCenter
-                text: qsTr("Graphics")
-                font.pixelSize: 10
-                color: Theme.c.textMuted
-            }
-
-            ToolButton {
-                anchors.right: parent.right
-                anchors.rightMargin: 4
-                anchors.verticalCenter: parent.verticalCenter
-                label: "+"
-                tip: qsTr("New graphic")
-                onClicked: Graphics.createGraphic(
-                    qsTr("Graphic %1").arg(Graphics.graphics.length + 1))
-            }
+            anchors.fill: parent
+            color: entry.open ? Theme.c.accent
+                 : mouse.containsMouse ? Theme.c.panelHeaderActive : "transparent"
+            opacity: entry.open ? 0.22 : 1.0
         }
-
-        ListView {
-            width: parent.width
-            height: Math.min(contentHeight, panel.height - 150)
-            clip: true
-            model: Graphics.graphics
-            interactive: false
-            boundsBehavior: Flickable.StopAtBounds
-
-            NoDragScroll {}
-
-            delegate: Item {
-                id: row
-
-                required property var modelData
-
-                width: ListView.view.width
-                height: 22
-
-                Rectangle {
-                    anchors.fill: parent
-                    color: row.modelData.open ? Theme.c.accent
-                         : mouse.containsMouse ? Theme.c.panelHeaderActive
-                         : "transparent"
-                    opacity: row.modelData.open ? 0.22 : 1.0
-                }
-
-                Text {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 12
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: row.modelData.name
-                    font.pixelSize: 11
-                    font.weight: row.modelData.open ? Font.DemiBold : Font.Normal
-                    color: Theme.c.text
-                }
-
-                MouseArea {
-                    id: mouse
-
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    onClicked: Graphics.openGraphic(row.modelData.id)
-                }
-            }
+        Text {
+            id: label
+            anchors.left: parent.left
+            anchors.leftMargin: 12
+            anchors.right: parent.right
+            anchors.rightMargin: 60
+            anchors.verticalCenter: parent.verticalCenter
+            font.pixelSize: 11
+            font.weight: entry.open ? Font.DemiBold : Font.Normal
+            color: Theme.c.text
+            elide: Text.ElideRight
         }
+        MouseArea {
+            id: mouse
+            anchors.fill: parent
+            hoverEnabled: true
+            onClicked: entry.clicked()
+        }
+    }
 
-        Item { width: 1; height: 10 }
+    Flickable {
+        anchors.fill: parent
+        contentHeight: content.height + 12
+        clip: true
+        interactive: false
+        boundsBehavior: Flickable.StopAtBounds
+        NoDragScroll {}
 
         Column {
+            id: content
             width: parent.width
-            spacing: 6
-            visible: Graphics.hasGraphic
 
-            Text {
-                x: 10
-                text: qsTr("Play-out")
-                font.pixelSize: 10
-                color: Theme.c.textMuted
-            }
-
-            // The whole point of the tab: a page a browser source can play. Written into the
-            // project's Graphics folder, so it travels with the show.
-            Rectangle {
-                x: 10
-                width: parent.width - 20
-                height: 24
-                radius: 2
-                color: exportMouse.containsMouse ? Theme.c.panelHeaderActive : "transparent"
-                border.width: 1
-                border.color: exportMouse.containsMouse ? Theme.c.accent : Theme.c.border
-
-                Text {
-                    anchors.centerIn: parent
-                    text: qsTr("Export HTML overlay")
-                    font.pixelSize: 11
-                    color: Theme.c.text
+            Heading {
+                text: qsTr("In this project")
+                ToolButton {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    label: "+"
+                    tip: qsTr("New, empty graphic")
+                    onClicked: Graphics.createGraphic(
+                        qsTr("Graphic %1").arg(Graphics.graphics.length + 1))
                 }
-
-                MouseArea {
-                    id: exportMouse
-
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    onClicked: Graphics.exportHtml()
+            }
+            Repeater {
+                model: Graphics.graphics
+                delegate: Entry {
+                    id: row
+                    required property var modelData
+                    text: row.modelData.name
+                    open: row.modelData.open
+                    onClicked: Graphics.openGraphic(row.modelData.id)
+                    ToolButton {
+                        readonly property bool possible: Graphics.hasGraphic && !row.modelData.open &&
+                            Graphics.compositionChoices().some(g => g.id === row.modelData.id)
+                        visible: possible
+                        anchors.right: parent.right
+                        anchors.rightMargin: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        label: "◈"
+                        tip: qsTr("Play this inside the open graphic")
+                        onClicked: Graphics.addComposition(row.modelData.id)
+                    }
                 }
             }
 
-            Rectangle {
-                x: 10
-                width: parent.width - 20
-                height: 24
-                radius: 2
-                color: saveMouse.containsMouse ? Theme.c.panelHeaderActive : "transparent"
-                border.width: 1
-                border.color: Graphics.dirty ? Theme.c.accent : Theme.c.border
+            Item { width: 1; height: 8 }
 
-                Text {
-                    anchors.centerIn: parent
+            Column {
+                width: parent.width
+                spacing: 6
+                visible: Graphics.hasGraphic
+
+                Wide {
+                    objectName: "graphicsAddToScene"
+                    text: qsTr("Add to the current scene")
+                    primary: true
+                    onClicked: {
+                        Graphics.save();
+                        OnAir.addToScene(Graphics.graphic.id);
+                    }
+                }
+                Wide {
                     text: Graphics.dirty ? qsTr("Save graphic •") : qsTr("Save graphic")
-                    font.pixelSize: 11
-                    color: Theme.c.text
-                }
-
-                MouseArea {
-                    id: saveMouse
-
-                    anchors.fill: parent
-                    hoverEnabled: true
+                    enabled: Graphics.dirty
                     onClicked: Graphics.save()
+                }
+                Text {
+                    x: 10
+                    width: panel.width - 20
+                    wrapMode: Text.WordWrap
+                    text: qsTr("Saving puts the new version on air the next time it is off.")
+                    font.pixelSize: 10
+                    color: Theme.c.textMuted
+                }
+                Row {
+                    x: 10
+                    spacing: 6
+                    DialogButton {
+                        text: qsTr("Duplicate")
+                        minimumWidth: 60
+                        onClicked: Graphics.duplicateGraphic()
+                    }
+                    DialogButton {
+                        text: qsTr("Remove")
+                        minimumWidth: 60
+                        onClicked: Graphics.removeGraphic()
+                    }
+                }
+            }
+
+            Item { width: 1; height: 10 }
+            Heading { text: qsTr("Start from a template") }
+            Repeater {
+                model: Graphics.templates
+                delegate: Entry {
+                    id: choice
+                    required property var modelData
+                    text: choice.modelData.name
+                    onClicked: Graphics.createFromTemplate(choice.modelData.id)
+                    ToolButton {
+                        visible: choice.modelData.mine
+                        anchors.right: parent.right
+                        anchors.rightMargin: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        label: "✕"
+                        tip: qsTr("Move this template to the trash")
+                        onClicked: Graphics.removeTemplate(choice.modelData.id)
+                    }
+                }
+            }
+            Item { width: 1; height: 6 }
+            Wide {
+                visible: Graphics.hasGraphic
+                text: qsTr("Save the open graphic as a template")
+                onClicked: Graphics.saveAsTemplate()
+            }
+
+            Item { width: 1; height: 10 }
+            Heading { text: qsTr("Export for other systems"); visible: Graphics.hasGraphic }
+            Item { width: 1; height: 6 }
+            Column {
+                width: parent.width
+                spacing: 6
+                visible: Graphics.hasGraphic
+                Repeater {
+                    model: [["html", qsTr("Web page (OBS, vMix, a browser)")], ["ograf", "OGraf"],
+                            ["casparcg", "CasparCG"], ["spx", "SPX"]]
+                    delegate: Wide {
+                        required property var modelData
+                        text: modelData[1]
+                        onClicked: Graphics.exportAs(modelData[0])
+                    }
+                }
+                Text {
+                    x: 10
+                    width: panel.width - 20
+                    wrapMode: Text.WordWrap
+                    text: qsTr("Written into the project's Exports folder with its pictures and fonts inside.")
+                    font.pixelSize: 10
+                    color: Theme.c.textMuted
                 }
             }
         }

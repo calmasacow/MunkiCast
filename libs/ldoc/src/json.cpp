@@ -1201,7 +1201,11 @@ Jv enc_channel(const Channel& c) {
             Jv key{Json::objectValue};
             key["at"] = static_cast<Json::Int64>(k.at);
             key["value"] = k.value;
-            key["ease"] = k.ease;
+            // The two that were a flag stay one, so files that use only them read in any build.
+            if (k.ease == Ease::Smooth || k.ease == Ease::Linear)
+                key["ease"] = k.ease == Ease::Smooth;
+            else
+                key["ease"] = std::string{to_string(k.ease)};
             keys.append(key);
         }
         o["keys"] = keys;
@@ -1220,7 +1224,10 @@ Channel dec_channel(Rd& rd, const Jv& parent, const char* key, std::string_view 
             Keyframe f;
             f.at = rd.integer(k, "at", path, 0);
             f.value = rd.number(k, "value", path, 0.0);
-            f.ease = rd.boolean(k, "ease", path, true);
+            if (k.isObject() && k["ease"].isString())
+                f.ease = rd.enumerated(k, "ease", path, ease_from_string, Ease{});
+            else
+                f.ease = rd.boolean(k, "ease", path, true);
             c.keys.push_back(f);
         }
     }
@@ -1275,6 +1282,77 @@ Jv enc_track(const Track& t) {
     return o;
 }
 
+Jv enc_look(const Look& k) {
+    Jv o{Json::objectValue};
+    o["gradient"] = k.gradient;
+    o["color2"] = static_cast<Json::UInt>(k.color2);
+    o["gradient_angle"] = k.gradient_angle;
+    o["radius"] = k.radius;
+    o["border"] = k.border;
+    o["border_color"] = static_cast<Json::UInt>(k.border_color);
+    o["shadow_opacity"] = k.shadow_opacity;
+    o["shadow_color"] = static_cast<Json::UInt>(k.shadow_color);
+    o["shadow_x"] = k.shadow_x;
+    o["shadow_y"] = k.shadow_y;
+    o["shadow_blur"] = k.shadow_blur;
+    o["blur"] = k.blur;
+    o["font"] = k.font;
+    o["weight"] = k.weight;
+    o["italic"] = k.italic;
+    o["align"] = k.align;
+    o["letter_spacing"] = k.letter_spacing;
+    o["line_height"] = k.line_height;
+    o["wrap"] = k.wrap;
+    o["fit"] = k.fit;
+    o["image_fit"] = k.image_fit;
+    return o;
+}
+
+Look dec_look(Rd& rd, const Jv& parent) {
+    Look k;
+    // Absent on every layer that has nothing special about it, and in files from before looks.
+    if (!parent.isObject() || !parent.isMember("look"))
+        return k;
+    const Jv* o = rd.object(parent, "look", "layer");
+    if (!o)
+        return k;
+    const auto number = [&](const char* key, double& into) {
+        into = rd.number(*o, key, "look", into);
+    };
+    const auto colour = [&](const char* key, std::uint32_t& into) {
+        into = static_cast<std::uint32_t>(rd.integer(*o, key, "look", into)) & 0xFFFFFFU;
+    };
+    const auto flag = [&](const char* key, bool& into) {
+        into = rd.boolean(*o, key, "look", into);
+    };
+    const auto text = [&](const char* key, std::string& into) {
+        if (o->isMember(key))
+            into = rd.text(*o, key, "look");
+    };
+    flag("gradient", k.gradient);
+    colour("color2", k.color2);
+    number("gradient_angle", k.gradient_angle);
+    number("radius", k.radius);
+    number("border", k.border);
+    colour("border_color", k.border_color);
+    number("shadow_opacity", k.shadow_opacity);
+    colour("shadow_color", k.shadow_color);
+    number("shadow_x", k.shadow_x);
+    number("shadow_y", k.shadow_y);
+    number("shadow_blur", k.shadow_blur);
+    number("blur", k.blur);
+    text("font", k.font);
+    k.weight = rd.integer32(*o, "weight", "look", k.weight);
+    flag("italic", k.italic);
+    text("align", k.align);
+    number("letter_spacing", k.letter_spacing);
+    number("line_height", k.line_height);
+    flag("wrap", k.wrap);
+    flag("fit", k.fit);
+    text("image_fit", k.image_fit);
+    return k;
+}
+
 Jv enc_layer(const Layer& l) {
     Jv o{Json::objectValue};
     o["id"] = enc(l.id);
@@ -1293,6 +1371,14 @@ Jv enc_layer(const Layer& l) {
     o["data_field"] = l.data_field;
     o["font_size"] = l.font_size;
     o["source"] = l.source;
+    if (l.in != 0)
+        o["in"] = static_cast<Json::Int64>(l.in);
+    if (l.out)
+        o["out"] = static_cast<Json::Int64>(*l.out);
+    if (l.look != Look{})
+        o["look"] = enc_look(l.look);
+    if (!l.mask.is_nil())
+        o["mask"] = enc(l.mask);
     return o;
 }
 
@@ -1345,6 +1431,28 @@ std::string graphic_to_json(const Graphic& graphic, std::uint64_t generation) {
     root["height"] = graphic.height;
     root["duration"] = static_cast<Json::Int64>(graphic.duration);
     root["playhead"] = static_cast<Json::Int64>(graphic.playhead);
+    if (graphic.stop)
+        root["stop"] = static_cast<Json::Int64>(*graphic.stop);
+    if (graphic.loop)
+        root["loop"] = static_cast<Json::Int64>(*graphic.loop);
+    for (const GraphicField& f : graphic.fields) {
+        Jv o{Json::objectValue};
+        o["key"] = f.key;
+        o["label"] = f.label;
+        o["type"] = f.type;
+        o["value"] = f.value;
+        for (const std::string& option : f.options)
+            o["options"].append(option);
+        root["fields"].append(o);
+    }
+    if (!graphic.script.empty())
+        root["script"] = graphic.script;
+    for (const GraphicFont& f : graphic.fonts) {
+        Jv o{Json::objectValue};
+        o["family"] = f.family;
+        o["file"] = f.file;
+        root["fonts"].append(o);
+    }
 
     Jv layers{Json::arrayValue};
     for (const Layer& l : graphic.layers)
@@ -1490,6 +1598,31 @@ std::expected<SubdocFile<Graphic>, std::string> graphic_from_json(std::string_vi
     g.height = rd.integer32(*root, "height", "graphic", g.height);
     g.duration = rd.integer(*root, "duration", "graphic", g.duration);
     g.playhead = rd.integer(*root, "playhead", "graphic", 0);
+    // Asked for only when there: each is new since the format's first files, and `Rd` answers a
+    // missing array as a fault in the file.
+    if (root->isMember("stop"))
+        g.stop = rd.integer(*root, "stop", "graphic", 0);
+    if (root->isMember("loop"))
+        g.loop = rd.integer(*root, "loop", "graphic", 0);
+    if (root->isMember("script"))
+        g.script = rd.text(*root, "script", "graphic");
+    if (const Jv* fields = root->isMember("fields") ? rd.array(*root, "fields", "graphic") : nullptr) {
+        for (const Jv& fv : *fields) {
+            GraphicField f;
+            f.key = rd.text(fv, "key", "field");
+            f.label = rd.text(fv, "label", "field");
+            f.type = rd.text(fv, "type", "field");
+            f.value = rd.text(fv, "value", "field");
+            if (fv.isObject() && fv.isMember("options") && fv["options"].isArray())
+                for (const Jv& option : fv["options"])
+                    if (option.isString())
+                        f.options.push_back(option.asString());
+            g.fields.push_back(std::move(f));
+        }
+    }
+    if (const Jv* fonts = root->isMember("fonts") ? rd.array(*root, "fonts", "graphic") : nullptr)
+        for (const Jv& fv : *fonts)
+            g.fonts.push_back({rd.text(fv, "family", "font"), rd.text(fv, "file", "font")});
 
     if (const Jv* layers = rd.array(*root, "layers", "graphic")) {
         for (const Jv& lv : *layers) {
@@ -1510,6 +1643,12 @@ std::expected<SubdocFile<Graphic>, std::string> graphic_from_json(std::string_vi
             l.data_field = rd.text(lv, "data_field", "layer");
             l.font_size = rd.number(lv, "font_size", "layer", 48.0);
             l.source = rd.text(lv, "source", "layer");
+            l.in = rd.integer(lv, "in", "layer", 0);
+            if (lv.isObject() && lv.isMember("out"))
+                l.out = rd.integer(lv, "out", "layer", 0);
+            l.look = dec_look(rd, lv);
+            if (lv.isObject() && lv.isMember("mask"))
+                l.mask = rd.id(lv, "mask", "layer");
             g.layers.push_back(std::move(l));
         }
     }

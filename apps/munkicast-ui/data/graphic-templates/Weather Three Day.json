@@ -1,0 +1,979 @@
+{
+ "format": "munkicast.graphic-template",
+ "graphic": {
+  "format": "munkicast.graphic",
+  "schema_version": 8,
+  "generation": 0,
+  "id": "0100000000000000000000001F",
+  "name": "Weather Three Day",
+  "fps": {
+   "num": 60,
+   "den": 1
+  },
+  "width": 1920,
+  "height": 1080,
+  "duration": 162,
+  "playhead": 100,
+  "layers": [
+   {
+    "id": "0100000000000000000000001B",
+    "name": "Heading",
+    "kind": "text",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 310.0
+    },
+    "y": {
+     "constant": 130.0
+    },
+    "width": {
+     "constant": 1300.0
+    },
+    "height": {
+     "constant": 90.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 0.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 0.0,
+       "ease": true
+      },
+      {
+       "at": 26,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 120,
+       "value": 1.0,
+       "ease": true
+      },
+      {
+       "at": 146,
+       "value": 0.0,
+       "ease": true
+      }
+     ]
+    },
+    "color": 16777215,
+    "text": "Weekend weather",
+    "data_field": "heading",
+    "font_size": 68.0,
+    "source": "",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 0.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.5,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 700,
+     "italic": false,
+     "align": "center",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": true,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000001C",
+    "name": "_day1",
+    "kind": "composition",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 310.0
+    },
+    "y": {
+     "constant": 1090.0,
+     "keys": [
+      {
+       "at": 0,
+       "value": 1090.0,
+       "ease": "back"
+      },
+      {
+       "at": 44,
+       "value": 270.0,
+       "ease": true
+      },
+      {
+       "at": 110,
+       "value": 270.0,
+       "ease": "in"
+      },
+      {
+       "at": 140,
+       "value": 1090.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 400.0
+    },
+    "height": {
+     "constant": 560.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16777215,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": "0100000000000000000000001A",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 18.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 400,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": false,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000001D",
+    "name": "_day2",
+    "kind": "composition",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 760.0
+    },
+    "y": {
+     "constant": 1090.0,
+     "keys": [
+      {
+       "at": 8,
+       "value": 1090.0,
+       "ease": "back"
+      },
+      {
+       "at": 52,
+       "value": 270.0,
+       "ease": true
+      },
+      {
+       "at": 114,
+       "value": 270.0,
+       "ease": "in"
+      },
+      {
+       "at": 144,
+       "value": 1090.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 400.0
+    },
+    "height": {
+     "constant": 560.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16777215,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": "0100000000000000000000001A",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 18.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 400,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": false,
+     "image_fit": "contain"
+    }
+   },
+   {
+    "id": "0100000000000000000000001E",
+    "name": "_day3",
+    "kind": "composition",
+    "visible": true,
+    "locked": false,
+    "x": {
+     "constant": 1210.0
+    },
+    "y": {
+     "constant": 1090.0,
+     "keys": [
+      {
+       "at": 16,
+       "value": 1090.0,
+       "ease": "back"
+      },
+      {
+       "at": 60,
+       "value": 270.0,
+       "ease": true
+      },
+      {
+       "at": 118,
+       "value": 270.0,
+       "ease": "in"
+      },
+      {
+       "at": 148,
+       "value": 1090.0,
+       "ease": true
+      }
+     ]
+    },
+    "width": {
+     "constant": 400.0
+    },
+    "height": {
+     "constant": 560.0
+    },
+    "rotation": {
+     "constant": 0.0
+    },
+    "opacity": {
+     "constant": 1.0
+    },
+    "color": 16777215,
+    "text": "",
+    "data_field": "",
+    "font_size": 48.0,
+    "source": "0100000000000000000000001A",
+    "look": {
+     "gradient": false,
+     "color2": 0,
+     "gradient_angle": 90.0,
+     "radius": 18.0,
+     "border": 0.0,
+     "border_color": 16777215,
+     "shadow_opacity": 0.0,
+     "shadow_color": 0,
+     "shadow_x": 0.0,
+     "shadow_y": 6.0,
+     "shadow_blur": 12.0,
+     "blur": 0.0,
+     "font": "",
+     "weight": 400,
+     "italic": false,
+     "align": "left",
+     "letter_spacing": 0.0,
+     "line_height": 1.0,
+     "wrap": false,
+     "fit": false,
+     "image_fit": "contain"
+    }
+   }
+  ],
+  "stop": 100,
+  "fields": [
+   {
+    "key": "heading",
+    "label": "Heading",
+    "type": "text",
+    "value": "Weekend weather",
+    "options": []
+   },
+   {
+    "key": "_day1Name",
+    "label": "Day 1",
+    "type": "text",
+    "value": "Friday",
+    "options": []
+   },
+   {
+    "key": "_day1Icon",
+    "label": "Day 1 icon",
+    "type": "choice",
+    "value": "sunny",
+    "options": [
+     "sunny",
+     "cloudy",
+     "thunderstorms"
+    ]
+   },
+   {
+    "key": "_day1Day",
+    "label": "Day 1 high",
+    "type": "number",
+    "value": "24",
+    "options": []
+   },
+   {
+    "key": "_day1Night",
+    "label": "Day 1 low",
+    "type": "number",
+    "value": "15",
+    "options": []
+   },
+   {
+    "key": "_day1Humidity",
+    "label": "Day 1 humidity",
+    "type": "number",
+    "value": "60",
+    "options": []
+   },
+   {
+    "key": "_day1Wind",
+    "label": "Day 1 wind direction",
+    "type": "number",
+    "value": "45",
+    "options": []
+   },
+   {
+    "key": "_day2Name",
+    "label": "Day 2",
+    "type": "text",
+    "value": "Saturday",
+    "options": []
+   },
+   {
+    "key": "_day2Icon",
+    "label": "Day 2 icon",
+    "type": "choice",
+    "value": "cloudy",
+    "options": [
+     "sunny",
+     "cloudy",
+     "thunderstorms"
+    ]
+   },
+   {
+    "key": "_day2Day",
+    "label": "Day 2 high",
+    "type": "number",
+    "value": "21",
+    "options": []
+   },
+   {
+    "key": "_day2Night",
+    "label": "Day 2 low",
+    "type": "number",
+    "value": "13",
+    "options": []
+   },
+   {
+    "key": "_day2Humidity",
+    "label": "Day 2 humidity",
+    "type": "number",
+    "value": "72",
+    "options": []
+   },
+   {
+    "key": "_day2Wind",
+    "label": "Day 2 wind direction",
+    "type": "number",
+    "value": "120",
+    "options": []
+   },
+   {
+    "key": "_day3Name",
+    "label": "Day 3",
+    "type": "text",
+    "value": "Sunday",
+    "options": []
+   },
+   {
+    "key": "_day3Icon",
+    "label": "Day 3 icon",
+    "type": "choice",
+    "value": "thunderstorms",
+    "options": [
+     "sunny",
+     "cloudy",
+     "thunderstorms"
+    ]
+   },
+   {
+    "key": "_day3Day",
+    "label": "Day 3 high",
+    "type": "number",
+    "value": "18",
+    "options": []
+   },
+   {
+    "key": "_day3Night",
+    "label": "Day 3 low",
+    "type": "number",
+    "value": "12",
+    "options": []
+   },
+   {
+    "key": "_day3Humidity",
+    "label": "Day 3 humidity",
+    "type": "number",
+    "value": "88",
+    "options": []
+   },
+   {
+    "key": "_day3Wind",
+    "label": "Day 3 wind direction",
+    "type": "number",
+    "value": "210",
+    "options": []
+   }
+  ],
+  "script": "// Each day is the same graphic, \"Weather Day\", played three times. A layer inside one is\n// reached through it: \"_day2._name\" is the name on the second day.\nfor (const day of ['_day1', '_day2', '_day3']) {\n  const layer = name => this.findElementByKey(`${day}.${name}`);\n\n  loopic.useOnUpdate(`${day}Name`, (key, value) => layer('_name').setContent(value));\n  loopic.useOnUpdate(`${day}Day`, (key, value) => layer('_day').setContent(value + '°'));\n  loopic.useOnUpdate(`${day}Night`, (key, value) => layer('_night').setContent(value + '°'));\n  loopic.useOnUpdate(`${day}Humidity`, (key, value) => layer('_humidity').setContent(value + '%'));\n\n  loopic.useOnUpdate(`${day}Icon`, (key, value) => {\n    for (const icon of ['sunny', 'cloudy', 'thunderstorms'])\n      layer('_' + icon).layer.isVisible = icon === value;\n  });\n\n  // Degrees. Left empty, there is no arrow.\n  loopic.useOnUpdate(`${day}Wind`, (key, value) => {\n    layer('_wind').layer.isVisible = value !== undefined;\n    layer('_wind').style.rotation.value = value;\n  });\n}\n"
+ },
+ "nested": [
+  {
+   "format": "munkicast.graphic",
+   "schema_version": 8,
+   "generation": 0,
+   "id": "0100000000000000000000001A",
+   "name": "Weather Day",
+   "fps": {
+    "num": 60,
+    "den": 1
+   },
+   "width": 400,
+   "height": 560,
+   "duration": 60,
+   "playhead": 0,
+   "layers": [
+    {
+     "id": "0100000000000000000000000Z",
+     "name": "Card",
+     "kind": "rect",
+     "visible": true,
+     "locked": false,
+     "x": {
+      "constant": 0.0
+     },
+     "y": {
+      "constant": 0.0
+     },
+     "width": {
+      "constant": 400.0
+     },
+     "height": {
+      "constant": 560.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 1454666,
+     "text": "",
+     "data_field": "",
+     "font_size": 48.0,
+     "source": "",
+     "look": {
+      "gradient": true,
+      "color2": 2381437,
+      "gradient_angle": 160.0,
+      "radius": 18.0,
+      "border": 0.0,
+      "border_color": 16777215,
+      "shadow_opacity": 0.0,
+      "shadow_color": 0,
+      "shadow_x": 0.0,
+      "shadow_y": 6.0,
+      "shadow_blur": 12.0,
+      "blur": 0.0,
+      "font": "",
+      "weight": 400,
+      "italic": false,
+      "align": "left",
+      "letter_spacing": 0.0,
+      "line_height": 1.0,
+      "wrap": false,
+      "fit": false,
+      "image_fit": "contain"
+     }
+    },
+    {
+     "id": "01000000000000000000000010",
+     "name": "_name",
+     "kind": "text",
+     "visible": true,
+     "locked": false,
+     "x": {
+      "constant": 20.0
+     },
+     "y": {
+      "constant": 24.0
+     },
+     "width": {
+      "constant": 360.0
+     },
+     "height": {
+      "constant": 56.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 16777215,
+     "text": "Friday",
+     "data_field": "",
+     "font_size": 44.0,
+     "source": "",
+     "look": {
+      "gradient": false,
+      "color2": 0,
+      "gradient_angle": 90.0,
+      "radius": 0.0,
+      "border": 0.0,
+      "border_color": 16777215,
+      "shadow_opacity": 0.0,
+      "shadow_color": 0,
+      "shadow_x": 0.0,
+      "shadow_y": 6.0,
+      "shadow_blur": 12.0,
+      "blur": 0.0,
+      "font": "",
+      "weight": 700,
+      "italic": false,
+      "align": "center",
+      "letter_spacing": 0.0,
+      "line_height": 1.0,
+      "wrap": false,
+      "fit": true,
+      "image_fit": "contain"
+     }
+    },
+    {
+     "id": "01000000000000000000000011",
+     "name": "_sunny",
+     "kind": "image",
+     "visible": true,
+     "locked": false,
+     "x": {
+      "constant": 110.0
+     },
+     "y": {
+      "constant": 96.0
+     },
+     "width": {
+      "constant": 180.0
+     },
+     "height": {
+      "constant": 180.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 16777215,
+     "text": "",
+     "data_field": "",
+     "font_size": 48.0,
+     "source": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyMDAiIGhlaWdodD0iMjAwIiB2aWV3Qm94PSIwIDAgMjAwIDIwMCI+PGcgZmlsbD0iI0ZGQzgzRCI+PGNpcmNsZSBjeD0iMTAwIiBjeT0iMTAwIiByPSI0NiIvPjxyZWN0IHg9Ijk1IiB5PSIxMCIgd2lkdGg9IjEwIiBoZWlnaHQ9IjI4IiByeD0iNSIgdHJhbnNmb3JtPSJyb3RhdGUoMCAxMDAgMTAwKSIvPjxyZWN0IHg9Ijk1IiB5PSIxMCIgd2lkdGg9IjEwIiBoZWlnaHQ9IjI4IiByeD0iNSIgdHJhbnNmb3JtPSJyb3RhdGUoNDUgMTAwIDEwMCkiLz48cmVjdCB4PSI5NSIgeT0iMTAiIHdpZHRoPSIxMCIgaGVpZ2h0PSIyOCIgcng9IjUiIHRyYW5zZm9ybT0icm90YXRlKDkwIDEwMCAxMDApIi8+PHJlY3QgeD0iOTUiIHk9IjEwIiB3aWR0aD0iMTAiIGhlaWdodD0iMjgiIHJ4PSI1IiB0cmFuc2Zvcm09InJvdGF0ZSgxMzUgMTAwIDEwMCkiLz48cmVjdCB4PSI5NSIgeT0iMTAiIHdpZHRoPSIxMCIgaGVpZ2h0PSIyOCIgcng9IjUiIHRyYW5zZm9ybT0icm90YXRlKDE4MCAxMDAgMTAwKSIvPjxyZWN0IHg9Ijk1IiB5PSIxMCIgd2lkdGg9IjEwIiBoZWlnaHQ9IjI4IiByeD0iNSIgdHJhbnNmb3JtPSJyb3RhdGUoMjI1IDEwMCAxMDApIi8+PHJlY3QgeD0iOTUiIHk9IjEwIiB3aWR0aD0iMTAiIGhlaWdodD0iMjgiIHJ4PSI1IiB0cmFuc2Zvcm09InJvdGF0ZSgyNzAgMTAwIDEwMCkiLz48cmVjdCB4PSI5NSIgeT0iMTAiIHdpZHRoPSIxMCIgaGVpZ2h0PSIyOCIgcng9IjUiIHRyYW5zZm9ybT0icm90YXRlKDMxNSAxMDAgMTAwKSIvPjwvZz48L3N2Zz4="
+    },
+    {
+     "id": "01000000000000000000000012",
+     "name": "_cloudy",
+     "kind": "image",
+     "visible": false,
+     "locked": false,
+     "x": {
+      "constant": 110.0
+     },
+     "y": {
+      "constant": 96.0
+     },
+     "width": {
+      "constant": 180.0
+     },
+     "height": {
+      "constant": 180.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 16777215,
+     "text": "",
+     "data_field": "",
+     "font_size": 48.0,
+     "source": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyMDAiIGhlaWdodD0iMjAwIiB2aWV3Qm94PSIwIDAgMjAwIDIwMCI+PGcgZmlsbD0iI0U4RUVGMyI+PGNpcmNsZSBjeD0iNzAiIGN5PSIxMTAiIHI9IjM2Ii8+PGNpcmNsZSBjeD0iMTEyIiBjeT0iOTAiIHI9IjQ2Ii8+PGNpcmNsZSBjeD0iMTQ4IiBjeT0iMTE2IiByPSIzMCIvPjxyZWN0IHg9IjYwIiB5PSIxMDgiIHdpZHRoPSI5OCIgaGVpZ2h0PSIzOCIgcng9IjE5Ii8+PC9nPjwvc3ZnPg=="
+    },
+    {
+     "id": "01000000000000000000000013",
+     "name": "_thunderstorms",
+     "kind": "image",
+     "visible": false,
+     "locked": false,
+     "x": {
+      "constant": 110.0
+     },
+     "y": {
+      "constant": 96.0
+     },
+     "width": {
+      "constant": 180.0
+     },
+     "height": {
+      "constant": 180.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 16777215,
+     "text": "",
+     "data_field": "",
+     "font_size": 48.0,
+     "source": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyMDAiIGhlaWdodD0iMjAwIiB2aWV3Qm94PSIwIDAgMjAwIDIwMCI+PGcgZmlsbD0iIzlGQjFDMSI+PGNpcmNsZSBjeD0iNzAiIGN5PSIxMTAiIHI9IjM2Ii8+PGNpcmNsZSBjeD0iMTEyIiBjeT0iOTAiIHI9IjQ2Ii8+PGNpcmNsZSBjeD0iMTQ4IiBjeT0iMTE2IiByPSIzMCIvPjxyZWN0IHg9IjYwIiB5PSIxMDgiIHdpZHRoPSI5OCIgaGVpZ2h0PSIzOCIgcng9IjE5Ii8+PC9nPjxwYXRoIGQ9Ik0xMDggMTI4IEw4MiAxNzAgSDEwNCBMOTQgMTk4IEwxMzIgMTUyIEgxMTAgTDEyMCAxMjggWiIgZmlsbD0iI0ZGQzgzRCIvPjwvc3ZnPg=="
+    },
+    {
+     "id": "01000000000000000000000014",
+     "name": "_day",
+     "kind": "text",
+     "visible": true,
+     "locked": false,
+     "x": {
+      "constant": 30.0
+     },
+     "y": {
+      "constant": 290.0
+     },
+     "width": {
+      "constant": 190.0
+     },
+     "height": {
+      "constant": 110.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 16777215,
+     "text": "24°",
+     "data_field": "",
+     "font_size": 92.0,
+     "source": "",
+     "look": {
+      "gradient": false,
+      "color2": 0,
+      "gradient_angle": 90.0,
+      "radius": 0.0,
+      "border": 0.0,
+      "border_color": 16777215,
+      "shadow_opacity": 0.0,
+      "shadow_color": 0,
+      "shadow_x": 0.0,
+      "shadow_y": 6.0,
+      "shadow_blur": 12.0,
+      "blur": 0.0,
+      "font": "",
+      "weight": 700,
+      "italic": false,
+      "align": "center",
+      "letter_spacing": 0.0,
+      "line_height": 1.0,
+      "wrap": false,
+      "fit": true,
+      "image_fit": "contain"
+     }
+    },
+    {
+     "id": "01000000000000000000000015",
+     "name": "_night",
+     "kind": "text",
+     "visible": true,
+     "locked": false,
+     "x": {
+      "constant": 220.0
+     },
+     "y": {
+      "constant": 320.0
+     },
+     "width": {
+      "constant": 150.0
+     },
+     "height": {
+      "constant": 70.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 11126491,
+     "text": "15°",
+     "data_field": "",
+     "font_size": 52.0,
+     "source": "",
+     "look": {
+      "gradient": false,
+      "color2": 0,
+      "gradient_angle": 90.0,
+      "radius": 0.0,
+      "border": 0.0,
+      "border_color": 16777215,
+      "shadow_opacity": 0.0,
+      "shadow_color": 0,
+      "shadow_x": 0.0,
+      "shadow_y": 6.0,
+      "shadow_blur": 12.0,
+      "blur": 0.0,
+      "font": "",
+      "weight": 400,
+      "italic": false,
+      "align": "center",
+      "letter_spacing": 0.0,
+      "line_height": 1.0,
+      "wrap": false,
+      "fit": true,
+      "image_fit": "contain"
+     }
+    },
+    {
+     "id": "01000000000000000000000016",
+     "name": "Humidity label",
+     "kind": "text",
+     "visible": true,
+     "locked": false,
+     "x": {
+      "constant": 30.0
+     },
+     "y": {
+      "constant": 430.0
+     },
+     "width": {
+      "constant": 170.0
+     },
+     "height": {
+      "constant": 30.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 11126491,
+     "text": "Humidity",
+     "data_field": "",
+     "font_size": 22.0,
+     "source": "",
+     "look": {
+      "gradient": false,
+      "color2": 0,
+      "gradient_angle": 90.0,
+      "radius": 0.0,
+      "border": 0.0,
+      "border_color": 16777215,
+      "shadow_opacity": 0.0,
+      "shadow_color": 0,
+      "shadow_x": 0.0,
+      "shadow_y": 6.0,
+      "shadow_blur": 12.0,
+      "blur": 0.0,
+      "font": "",
+      "weight": 400,
+      "italic": false,
+      "align": "center",
+      "letter_spacing": 0.0,
+      "line_height": 1.0,
+      "wrap": false,
+      "fit": true,
+      "image_fit": "contain"
+     }
+    },
+    {
+     "id": "01000000000000000000000017",
+     "name": "_humidity",
+     "kind": "text",
+     "visible": true,
+     "locked": false,
+     "x": {
+      "constant": 30.0
+     },
+     "y": {
+      "constant": 466.0
+     },
+     "width": {
+      "constant": 170.0
+     },
+     "height": {
+      "constant": 56.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 16777215,
+     "text": "60%",
+     "data_field": "",
+     "font_size": 42.0,
+     "source": "",
+     "look": {
+      "gradient": false,
+      "color2": 0,
+      "gradient_angle": 90.0,
+      "radius": 0.0,
+      "border": 0.0,
+      "border_color": 16777215,
+      "shadow_opacity": 0.0,
+      "shadow_color": 0,
+      "shadow_x": 0.0,
+      "shadow_y": 6.0,
+      "shadow_blur": 12.0,
+      "blur": 0.0,
+      "font": "",
+      "weight": 600,
+      "italic": false,
+      "align": "center",
+      "letter_spacing": 0.0,
+      "line_height": 1.0,
+      "wrap": false,
+      "fit": true,
+      "image_fit": "contain"
+     }
+    },
+    {
+     "id": "01000000000000000000000018",
+     "name": "Wind label",
+     "kind": "text",
+     "visible": true,
+     "locked": false,
+     "x": {
+      "constant": 210.0
+     },
+     "y": {
+      "constant": 430.0
+     },
+     "width": {
+      "constant": 170.0
+     },
+     "height": {
+      "constant": 30.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 11126491,
+     "text": "Wind",
+     "data_field": "",
+     "font_size": 22.0,
+     "source": "",
+     "look": {
+      "gradient": false,
+      "color2": 0,
+      "gradient_angle": 90.0,
+      "radius": 0.0,
+      "border": 0.0,
+      "border_color": 16777215,
+      "shadow_opacity": 0.0,
+      "shadow_color": 0,
+      "shadow_x": 0.0,
+      "shadow_y": 6.0,
+      "shadow_blur": 12.0,
+      "blur": 0.0,
+      "font": "",
+      "weight": 400,
+      "italic": false,
+      "align": "center",
+      "letter_spacing": 0.0,
+      "line_height": 1.0,
+      "wrap": false,
+      "fit": true,
+      "image_fit": "contain"
+     }
+    },
+    {
+     "id": "01000000000000000000000019",
+     "name": "_wind",
+     "kind": "image",
+     "visible": true,
+     "locked": false,
+     "x": {
+      "constant": 264.0
+     },
+     "y": {
+      "constant": 466.0
+     },
+     "width": {
+      "constant": 62.0
+     },
+     "height": {
+      "constant": 62.0
+     },
+     "rotation": {
+      "constant": 0.0
+     },
+     "opacity": {
+      "constant": 1.0
+     },
+     "color": 16777215,
+     "text": "",
+     "data_field": "",
+     "font_size": 48.0,
+     "source": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyMDAiIGhlaWdodD0iMjAwIiB2aWV3Qm94PSIwIDAgMjAwIDIwMCI+PHBhdGggZD0iTTEwMCAyMCBMMTQwIDEwMCBIMTEyIFYxODAgSDg4IFYxMDAgSDYwIFoiIGZpbGw9IiNCRkUwRjUiLz48L3N2Zz4="
+    }
+   ]
+  }
+ ]
+}

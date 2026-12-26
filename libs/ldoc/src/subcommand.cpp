@@ -465,6 +465,8 @@ std::expected<AppliedTo<GraphicCommand>, std::string> apply(Graphic& graphic,
                     return std::unexpected("that layer is already here");
                 if (c.layer.kind == LayerKind::Image && c.layer.source.empty())
                     return std::unexpected("an image layer needs a picture");
+                if (c.layer.kind == LayerKind::Composition && c.layer.source.empty())
+                    return std::unexpected("a composition layer needs a graphic to play");
                 const std::size_t at = std::min(c.index, graphic.layers.size());
                 graphic.layers.insert(graphic.layers.begin() + static_cast<std::ptrdiff_t>(at),
                                       c.layer);
@@ -508,8 +510,15 @@ std::expected<AppliedTo<GraphicCommand>, std::string> apply(Graphic& graphic,
                     return std::unexpected("a layer needs a name");
                 if (c.font_size <= 0.0)
                     return std::unexpected("a font size has to be positive");
-                SetLayer inverse{c.layer,   layer->name,  layer->visible,    layer->locked,
-                                 layer->color, layer->text, layer->data_field, layer->font_size};
+                if (c.source.empty() && (layer->kind == LayerKind::Image ||
+                                         layer->kind == LayerKind::Composition))
+                    return std::unexpected("that layer needs something to show");
+                if (!c.mask.is_nil() && (c.mask == c.layer || !graphic.layer(c.mask)))
+                    return std::unexpected("a layer is masked by another layer of its graphic");
+                SetLayer inverse{c.layer,         layer->name,       layer->visible,
+                                 layer->locked,   layer->color,      layer->text,
+                                 layer->data_field, layer->font_size, layer->source,
+                                 layer->look,     layer->mask};
                 const std::string description = std::format("Change '{}'", c.name);
                 layer->name = c.name;
                 layer->visible = c.visible;
@@ -518,6 +527,9 @@ std::expected<AppliedTo<GraphicCommand>, std::string> apply(Graphic& graphic,
                 layer->text = c.text;
                 layer->data_field = c.data_field;
                 layer->font_size = c.font_size;
+                layer->source = c.source;
+                layer->look = c.look;
+                layer->mask = c.mask;
                 return AppliedTo<GraphicCommand>{std::move(inverse), description};
 
             } else if constexpr (std::is_same_v<T, SetChannel>) {
@@ -546,6 +558,44 @@ std::expected<AppliedTo<GraphicCommand>, std::string> apply(Graphic& graphic,
                 const std::string description =
                     std::format("Change {} of '{}'", to_string(c.channel), layer->name);
                 *channel = c.value;
+                return AppliedTo<GraphicCommand>{std::move(inverse), description};
+
+            } else if constexpr (std::is_same_v<T, SetLayerSpan>) {
+                Layer* layer = graphic.layer(c.layer);
+                if (!layer)
+                    return std::unexpected("there is no such layer");
+                if (layer->locked)
+                    return std::unexpected(std::format("layer '{}' is locked", layer->name));
+                if (c.in < 0 || (c.out && *c.out <= c.in))
+                    return std::unexpected("a layer has to end after it begins");
+                SetLayerSpan inverse{c.layer, layer->in, layer->out};
+                layer->in = c.in;
+                layer->out = c.out;
+                return AppliedTo<GraphicCommand>{inverse,
+                                                 std::format("Retime '{}'", layer->name)};
+
+            } else if constexpr (std::is_same_v<T, SetGraphicPlayout> ||
+                                 std::is_same_v<T, SetGraphicData>) {
+                Graphic next = graphic;
+                T inverse;
+                std::string description;
+                if constexpr (std::is_same_v<T, SetGraphicPlayout>) {
+                    inverse = {graphic.stop, graphic.loop};
+                    next.stop = c.stop;
+                    next.loop = c.loop;
+                    description = "Change where the graphic holds";
+                } else {
+                    inverse = {graphic.fields, graphic.script, graphic.fonts};
+                    next.fields = c.fields;
+                    next.script = c.script;
+                    next.fonts = c.fonts;
+                    description = c.script != graphic.script  ? "Edit script"
+                                  : c.fonts != graphic.fonts ? "Change fonts"
+                                                             : "Change fields";
+                }
+                if (const auto bad = next.validate())
+                    return std::unexpected(*bad);
+                graphic = std::move(next);
                 return AppliedTo<GraphicCommand>{std::move(inverse), description};
 
             } else if constexpr (std::is_same_v<T, SetGraphicFormat>) {
@@ -652,6 +702,12 @@ std::string_view command_name(const GraphicCommand& command) {
                 return "graphic.setChannel";
             else if constexpr (std::is_same_v<T, SetGraphicFormat>)
                 return "graphic.setFormat";
+            else if constexpr (std::is_same_v<T, SetLayerSpan>)
+                return "graphic.setLayerSpan";
+            else if constexpr (std::is_same_v<T, SetGraphicPlayout>)
+                return "graphic.setPlayout";
+            else if constexpr (std::is_same_v<T, SetGraphicData>)
+                return "graphic.setData";
             else
                 return "graphic.batch";
         },
