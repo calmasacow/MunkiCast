@@ -773,7 +773,9 @@ AVBufferRef* cuda_device_for(const std::array<std::uint8_t, 16>& uuid, CudaFunct
 
 // Reopens an NV12 NVENC context to take CUDA frames. Any failure leaves the CPU-input encoder.
 void open_device_input(Encoder& enc, const char* name, AVFormatContext* fmt) {
-    if (std::strcmp(name, "h264_nvenc") != 0 || enc.vctx->pix_fmt != AV_PIX_FMT_NV12 ||
+    // HEVC reads the same NV12 as H.264. Ten-bit HEVC is P010 and stays on system memory.
+    if ((std::strcmp(name, "h264_nvenc") != 0 && std::strcmp(name, "hevc_nvenc") != 0) ||
+        enc.vctx->pix_fmt != AV_PIX_FMT_NV12 ||
         std::ranges::all_of(enc.cfg.gpu_uuid, [](auto b) { return b == 0; }))
         return;
     const auto give_up = [&](const char* why) {

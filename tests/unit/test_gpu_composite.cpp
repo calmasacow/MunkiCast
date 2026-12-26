@@ -792,7 +792,7 @@ LTEST_CASE(a_real_capture_slot_stays_on_device_until_preview_readback) {
 
 // The release path for NVIDIA: Vulkan composites to NV12 in exported memory, NVENC reads it via
 // CUDA, and no frame visits system RAM. Decodes the file and checks luma against the CPU oracle.
-LTEST_CASE(nvenc_encodes_gpu_nv12_frames_without_readback) {
+void check_gpu_nv12_encode(const char* tier, AVCodecID codec) {
     auto d = device();
     std::string error;
     auto gpu = munkicast::rhi::GpuCompositor::create(*d, error);
@@ -805,7 +805,7 @@ LTEST_CASE(nvenc_encodes_gpu_nv12_frames_without_readback) {
     cfg.height = cfg.source_height = h;
     cfg.source_rgba = true;
     cfg.audio_channels = 0;
-    cfg.force_tier = "h264_nvenc";
+    cfg.force_tier = tier;
     cfg.video_options = {{"preset", "p4"}, {"tune", "lossless"}, {"bf", "2"}};
     cfg.gpu_uuid = munkicast::rhi::vk_device_uuid(*d);
     auto encoder = munkicast::encode::encoder_open(cfg, error);
@@ -858,7 +858,7 @@ LTEST_CASE(nvenc_encodes_gpu_nv12_frames_without_readback) {
     REQUIRE(avformat_find_stream_info(file, nullptr) >= 0);
     const int stream = av_find_best_stream(file, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     REQUIRE(stream >= 0);
-    auto* decoder = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_H264));
+    auto* decoder = avcodec_alloc_context3(avcodec_find_decoder(codec));
     REQUIRE(avcodec_parameters_to_context(decoder, file->streams[stream]->codecpar) >= 0);
     REQUIRE(avcodec_open2(decoder, decoder->codec, nullptr) >= 0);
     auto* packet = av_packet_alloc();
@@ -889,6 +889,14 @@ LTEST_CASE(nvenc_encodes_gpu_nv12_frames_without_readback) {
     CHECK_EQ(decoded, count);
     // Lossless NVENC: only the shader-vs-reference rounding and the CPU path's 8-bit sRGB remain.
     CHECK_MSG(worst <= 3, "decoded luma differs from the CPU oracle by {}", worst);
+}
+
+LTEST_CASE(nvenc_encodes_gpu_nv12_frames_without_readback) {
+    check_gpu_nv12_encode("h264_nvenc", AV_CODEC_ID_H264);
+}
+
+LTEST_CASE(nvenc_encodes_hevc_from_gpu_nv12_frames_without_readback) {
+    check_gpu_nv12_encode("hevc_nvenc", AV_CODEC_ID_HEVC);
 }
 
 int main() {
