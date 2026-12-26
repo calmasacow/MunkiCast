@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Reuse one build directory: fresh configurations cannot catch stale pkg-config results.
+# A worktree may link build/ffmpeg-9.1 to another checkout, and pkg-config reports the resolved
+# path. Compare real locations, or the same FFmpeg looks like a different one.
+get_filename_component(local_ffmpeg "${SOURCE_DIR}/build/ffmpeg-9.1/prefix/lib" REALPATH)
 foreach(system_ffmpeg ON OFF ON)
     execute_process(
         COMMAND "${CMAKE_COMMAND}" -S "${SOURCE_DIR}" -B "${CHECK_DIR}"
@@ -20,7 +23,8 @@ foreach(system_ffmpeg ON OFF ON)
     foreach(directory IN LISTS directories)
         string(REGEX REPLACE "^[^=]*=" "" directory "${directory}")
         get_filename_component(directory "${directory}" DIRECTORY)
-        if(directory STREQUAL "${SOURCE_DIR}/build/ffmpeg-9.1/prefix/lib")
+        get_filename_component(directory "${directory}" REALPATH)
+        if(directory STREQUAL local_ffmpeg)
             if(system_ffmpeg)
                 message(FATAL_ERROR "System selection kept the local FFmpeg cache")
             endif()
