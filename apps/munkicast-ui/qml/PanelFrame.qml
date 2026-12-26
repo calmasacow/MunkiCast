@@ -36,6 +36,13 @@ Rectangle {
     readonly property bool focused: frame.tabs !== undefined &&
                                     frame.tabs.indexOf(Workspace.focusedPanel) >= 0
 
+    /// The Edit page's viewers and timeline name themselves, so on their own they do without
+    /// the strip of tabs. It comes back for a drag, which needs somewhere to land.
+    readonly property bool bare: frame.tabs !== undefined && frame.tabs.length === 1
+                                 && !Workspace.dragging && Preferences.editPage.tabs !== true
+                                 && ["edit-source", "edit-program", "edit-timeline"]
+                                    .includes(frame.tabs[0])
+
     color: Theme.c.panelBackground
     border.width: 1
     // The keyboard acts on one panel at a time, so which one has to be visible without hunting.
@@ -59,6 +66,8 @@ Rectangle {
         tabs: frame.tabs
         titles: frame.titles
         activeTab: frame.activeTab
+        visible: !frame.bare
+        height: frame.bare ? 0 : 28
         surface: frame.surface
     }
 

@@ -13,6 +13,7 @@
 #include "lcore/atomic_file.hpp"
 
 #include <QKeySequence>
+#include <QSet>
 #include <QQmlEngine>
 #include <QVariantMap>
 
@@ -26,7 +27,7 @@ QString qstr(const std::string& s) { return QString::fromStdString(s); }
 /// Performed by the shell before `resolve`. `resolve` still says these are not available,
 /// because they are not document commands; the table should not claim nothing does them.
 bool shell_performs(const std::string& action) {
-    if (action.starts_with("transform.") || action.starts_with("graphic."))
+    if (action.starts_with("timeline.") || action.starts_with("transform.") || action.starts_with("graphic."))
         return true;
     return action == "output.save-replay" || action == "output.toggle-replay-buffer" || action == "edit.copy" || action == "edit.paste" || action == "edit.group" ||
            action == "edit.ungroup" || action == "edit.select-all" || action == "layer.delete" ||
@@ -108,6 +109,9 @@ Shortcuts* Shortcuts::create(QQmlEngine* engine, QJSEngine*) {
         s->graphics_ = engine->singletonInstance<Graphics*>("MunkiCast", "Graphics");
         if (s->document_)
             connect(s->document_, &Document::changed, s, &Shortcuts::refresh_if_actions_changed);
+        // Which keys are live depends on the page.
+        if (s->workspace_)
+            connect(s->workspace_, &Workspace::workspacesChanged, s, &Shortcuts::changed);
     }
     s->rebuild();
     return s;
@@ -183,8 +187,21 @@ void Shortcuts::rebuild() {
 
 QVariantList Shortcuts::applicationBindings() const {
     QVariantList out;
+    // Two live shortcuts on one key is an ambiguity Qt answers with neither, so the Edit page's
+    // keys take theirs out of the application's while it is up: Delete there is a clip and not
+    // a source in a scene nobody is looking at.
+    const bool editing =
+        workspace_ && workspace_->activeWorkspaceName() == QLatin1String("Edit");
+    QSet<QString> taken;
+    if (editing)
+        for (const BindingRow& r : bindings_model_.rows())
+            if (r.scope == QLatin1String("edit-page"))
+                taken.insert(QKeySequence(r.trigger).toString());
     for (const BindingRow& r : bindings_model_.rows()) {
-        if (r.scope != QLatin1String("application") || r.trigger.isEmpty())
+        const bool page = r.scope == QLatin1String("edit-page");
+        if (r.trigger.isEmpty() || (page ? !editing : r.scope != QLatin1String("application")))
+            continue;
+        if (editing && !page && taken.contains(QKeySequence(r.trigger).toString()))
             continue;
         QVariantMap m;
         m["ref"] = r.ref;
@@ -192,6 +209,13 @@ QVariantList Shortcuts::applicationBindings() const {
         out.append(m);
     }
     return out;
+}
+
+QString Shortcuts::keyFor(const QString& ref) const {
+    for (const BindingRow& r : bindings_model_.rows())
+        if (r.ref == ref)
+            return QKeySequence(r.trigger).toString(QKeySequence::NativeText);
+    return {};
 }
 
 int Shortcuts::unboundGlobalCount() const {
@@ -231,6 +255,23 @@ void Shortcuts::perform(const QString& ref) {
             air->toggle(id);
         else if (parsed->action == "graphic.clear-all")
             air->clearAll();
+        return;
+    }
+
+    if (parsed->action.starts_with("timeline.")) {
+        if (!edit_)
+            return;
+        const QString panel = workspace_ ? workspace_->focusedPanel() : QString{};
+        const QString verb = qstr(parsed->action.substr(std::string_view{"timeline."}.size()));
+        // The Source viewer is driven while it is the panel in use, and the timeline from
+        // anywhere else -- except that a Delete aimed at the Media Pool is not for a clip.
+        edit_->setViewer(panel == QLatin1String("edit-source") ? QStringLiteral("source")
+                                                               : QStringLiteral("timeline"));
+        static const QSet<QString> pool{"lift", "ripple-delete", "cut",  "ripple-cut",
+                                        "copy", "paste",         "select-all"};
+        if (panel == QLatin1String("edit-bins") && pool.contains(verb))
+            return;
+        edit_->perform(verb);
         return;
     }
 

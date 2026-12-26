@@ -3,10 +3,13 @@
 
 #include "media.hpp"
 
+#include "deliver.hpp"
+
 #include "assetcache.hpp"
 #include "document.hpp"
 
 #include <QDateTime>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QUrl>
@@ -817,6 +820,56 @@ QVariantList Media::queue() const {
     return rows;
 }
 
+QString Media::freeDestination(const QString& name, const QString& suffix) const {
+    const QDir exports(QDir(projectDir_).filePath(QStringLiteral("Exports")));
+    QDir().mkpath(exports.path());
+    // Never silently overwrite: an export that replaces last week's master because the names
+    // matched is not something the operator can get back. Nor what is queued to be made.
+    const auto taken = [&](const QString& path) {
+        return QFileInfo::exists(path) ||
+               std::any_of(queue_.begin(), queue_.end(), [&](const ExportJob& job) {
+                   return job.destination == path && (job.state == QLatin1String("Queued") ||
+                                                      job.state == QLatin1String("Running"));
+               });
+    };
+    QString destination = exports.filePath(name + QLatin1Char('.') + suffix);
+    for (int n = 2; taken(destination); ++n)
+        destination = exports.filePath(QStringLiteral("%1 (%2).%3").arg(name).arg(n).arg(suffix));
+    return destination;
+}
+
+QString Media::enqueueTimeline(Delivery delivery, const QString& name) {
+    const DeliveryFormat* format = delivery_format(delivery.format);
+    if (!format)
+        return {};
+    if (projectDir_.isEmpty()) {
+        emit notice(tr("Open a project before exporting; its Exports folder is where the file "
+                       "would go."));
+        return {};
+    }
+    ExportJob job;
+    job.id = QString::fromStdString(lc::Ulid::generate().to_string());
+    job.destination = freeDestination(name, QLatin1String(format->suffix));
+    job.source = job.destination;
+    job.preset = tr(format->title);
+    job.state = QStringLiteral("Queued");
+    job.seconds = delivery.seconds();
+    delivery.destination = job.destination + QStringLiteral(".part");
+    job.plan = delivery.destination + QStringLiteral(".json");
+    QFile plan(job.plan);
+    const QByteArray text = delivery.json();
+    if (!plan.open(QIODevice::WriteOnly) || plan.write(text) != text.size()) {
+        emit notice(tr("The export could not be written into the project's Exports folder."));
+        return {};
+    }
+    plan.close();
+    const QString id = job.id;
+    queue_.push_back(std::move(job));
+    emit queueChanged();
+    startNextJob();
+    return id;
+}
+
 void Media::enqueue(const QString& sourcePath, const QString& preset) {
     const Preset* recipe = preset_named(preset);
     if (!recipe) {
@@ -828,22 +881,8 @@ void Media::enqueue(const QString& sourcePath, const QString& preset) {
                        "would go."));
         return;
     }
-    const QString exports = QDir(projectDir_).filePath(QStringLiteral("Exports"));
-    QDir().mkpath(exports);
-
-    const QFileInfo source(sourcePath);
-    QString destination =
-        QDir(exports).filePath(source.completeBaseName() + QLatin1Char('.') +
-                               QLatin1String(recipe->suffix));
-    // Never silently overwrite: an export that replaces last week's master because the names
-    // matched is not something the operator can get back.
-    int n = 2;
-    while (QFileInfo::exists(destination)) {
-        destination = QDir(exports).filePath(QStringLiteral("%1 (%2).%3")
-                                                 .arg(source.completeBaseName())
-                                                 .arg(n++)
-                                                 .arg(QLatin1String(recipe->suffix)));
-    }
+    const QString destination = freeDestination(QFileInfo(sourcePath).completeBaseName(),
+                                                QLatin1String(recipe->suffix));
 
     ExportJob job;
     job.id = QString::fromStdString(lc::Ulid::generate().to_string());
@@ -867,12 +906,15 @@ void Media::cancelJob(const QString& id) {
             continue;
         if (job.state == QLatin1String("Queued")) {
             job.state = QStringLiteral("Cancelled");
+            if (!job.plan.isEmpty())
+                QFile::remove(job.plan);
             emit queueChanged();
             return;
         }
         if (job.state == QLatin1String("Running") && running_) {
             // terminate() first: ffmpeg closes its output file on SIGTERM, so the partial is a
             // readable file rather than a truncated one, and it is removed either way.
+            job.cancelled = true;
             running_->terminate();
             if (!running_->waitForFinished(3000))
                 running_->kill();
@@ -893,6 +935,55 @@ void Media::clearFinished() {
         emit queueChanged();
 }
 
+/// What ffmpeg is told to turn one file into another.
+static QStringList conversion(const Preset& recipe, const QString& source,
+                              const QString& destination) {
+    const bool gpu = recipe.gpu_video[0] != '\0' && nvenc_available();
+
+    QStringList args{QStringLiteral("-hide_banner"), QStringLiteral("-y")};
+    if (gpu)
+        args << QStringLiteral("-hwaccel") << QStringLiteral("cuda");
+    args << QStringLiteral("-i") << source;
+
+    const bool audio_only = QLatin1String(recipe.suffix) == QLatin1String("wav");
+    if (audio_only) {
+        args << QStringLiteral("-vn");
+    } else if (recipe.video[0] == '\0') {
+        // Remux: the streams are copied, which is why this takes seconds rather than minutes.
+        args << QStringLiteral("-c:v") << QStringLiteral("copy");
+    } else {
+        args << QStringLiteral("-c:v")
+             << QString::fromLatin1(gpu ? recipe.gpu_video : recipe.video);
+        if (gpu)
+            args << QStringLiteral("-preset") << QStringLiteral("p5")
+                 << QStringLiteral("-rc") << QStringLiteral("vbr")
+                 << QStringLiteral("-cq") << QStringLiteral("21");
+        else if (QLatin1String(recipe.video) == QLatin1String("prores_ks"))
+            args << QStringLiteral("-profile:v") << QStringLiteral("3");
+        else
+            args << QStringLiteral("-crf") << QStringLiteral("21")
+                 << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");
+    }
+
+    if (recipe.audio[0] == '\0')
+        args << QStringLiteral("-c:a") << QStringLiteral("copy");
+    else
+        args << QStringLiteral("-c:a") << QString::fromLatin1(recipe.audio);
+
+    if (QLatin1String(recipe.suffix) == QLatin1String("mp4"))
+        args << QStringLiteral("-movflags") << QStringLiteral("+faststart");
+
+    // The container is named rather than inferred: the file being written ends in `.part`,
+    // which ffmpeg has never heard of, so without this nothing is written at all.
+    args << QStringLiteral("-f")
+         << (QLatin1String(recipe.suffix) == QLatin1String("mkv")
+                 ? QStringLiteral("matroska")
+                 : QString::fromLatin1(recipe.suffix))
+         << QStringLiteral("-progress") << QStringLiteral("pipe:1")
+         << QStringLiteral("-nostats") << destination;
+    return args;
+}
+
 void Media::startNextJob() {
     if (running_)
         return;
@@ -903,7 +994,8 @@ void Media::startNextJob() {
         return;
 
     const Preset* recipe = preset_named(next->preset);
-    if (!recipe) {
+    const bool timeline = !next->plan.isEmpty();
+    if (!recipe && !timeline) {
         next->state = QStringLiteral("Failed");
         next->error = tr("unknown preset");
         emit queueChanged();
@@ -914,59 +1006,18 @@ void Media::startNextJob() {
     running_id_ = next->id;
     running_destination_ = next->destination;
     running_partial_ = next->destination + QStringLiteral(".part");
-    running_duration_ = 0.0;
+    running_duration_ = next->seconds;
     for (const MediaItem& item : items_) {
         if (item.path == next->source)
             running_duration_ = item.duration;
     }
     // Not in the table, or not probed yet: ask directly, so the progress bar is a real fraction
     // rather than a spinner. One blocking probe at the start of a job that will run for minutes.
-    if (running_duration_ <= 0.0)
+    if (running_duration_ <= 0.0 && !timeline)
         running_duration_ = probe_asset(next->source).duration;
 
-    const bool gpu = recipe->gpu_video[0] != '\0' && nvenc_available();
-
-    QStringList args{QStringLiteral("-hide_banner"), QStringLiteral("-y")};
-    if (gpu)
-        args << QStringLiteral("-hwaccel") << QStringLiteral("cuda");
-    args << QStringLiteral("-i") << next->source;
-
-    const bool audio_only = QLatin1String(recipe->suffix) == QLatin1String("wav");
-    if (audio_only) {
-        args << QStringLiteral("-vn");
-    } else if (recipe->video[0] == '\0') {
-        // Remux: the streams are copied, which is why this takes seconds rather than minutes.
-        args << QStringLiteral("-c:v") << QStringLiteral("copy");
-    } else {
-        args << QStringLiteral("-c:v")
-             << QString::fromLatin1(gpu ? recipe->gpu_video : recipe->video);
-        if (gpu)
-            args << QStringLiteral("-preset") << QStringLiteral("p5")
-                 << QStringLiteral("-rc") << QStringLiteral("vbr")
-                 << QStringLiteral("-cq") << QStringLiteral("21");
-        else if (QLatin1String(recipe->video) == QLatin1String("prores_ks"))
-            args << QStringLiteral("-profile:v") << QStringLiteral("3");
-        else
-            args << QStringLiteral("-crf") << QStringLiteral("21")
-                 << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");
-    }
-
-    if (recipe->audio[0] == '\0')
-        args << QStringLiteral("-c:a") << QStringLiteral("copy");
-    else
-        args << QStringLiteral("-c:a") << QString::fromLatin1(recipe->audio);
-
-    if (QLatin1String(recipe->suffix) == QLatin1String("mp4"))
-        args << QStringLiteral("-movflags") << QStringLiteral("+faststart");
-
-    // The container is named rather than inferred: the file being written ends in `.part`,
-    // which ffmpeg has never heard of, so without this nothing is written at all.
-    args << QStringLiteral("-f")
-         << (QLatin1String(recipe->suffix) == QLatin1String("mkv")
-                 ? QStringLiteral("matroska")
-                 : QString::fromLatin1(recipe->suffix))
-         << QStringLiteral("-progress") << QStringLiteral("pipe:1")
-         << QStringLiteral("-nostats") << running_partial_;
+    const QStringList args = timeline ? QStringList{QStringLiteral("--deliver"), next->plan}
+                                      : conversion(*recipe, next->source, running_partial_);
 
     running_ = std::make_unique<QProcess>();
     running_->setProcessChannelMode(QProcess::ForwardedErrorChannel);
@@ -995,10 +1046,13 @@ void Media::startNextJob() {
                     finishJob(QStringLiteral("Done"), {});
                 } else {
                     // A cancel terminated it, which is not a failure to report as one.
-                    const bool cancelled = status == QProcess::CrashExit;
+                    const bool cancelled =
+                        std::any_of(queue_.begin(), queue_.end(), [this](const ExportJob& job) {
+                            return job.id == running_id_ && job.cancelled;
+                        });
                     finishJob(cancelled ? QStringLiteral("Cancelled") : QStringLiteral("Failed"),
                               cancelled ? QString{}
-                                        : tr("ffmpeg exited with code %1").arg(code));
+                                        : tr("the exporter stopped with code %1").arg(code));
                 }
             });
 
@@ -1008,12 +1062,18 @@ void Media::startNextJob() {
     });
 
     emit queueChanged();
-    running_->start(QStringLiteral("ffmpeg"), args);
+    running_->start(timeline ? QCoreApplication::applicationFilePath() : QStringLiteral("ffmpeg"),
+                    args);
 }
 
 void Media::finishJob(const QString& state, const QString& error) {
     if (!running_)
         return;
+    for (const ExportJob& job : queue_)
+        if (job.id == running_id_ && !job.plan.isEmpty()) {
+            QFile::remove(job.plan);
+            QFile::remove(running_partial_ + QStringLiteral(".pcm"));
+        }
     // Renamed into place only on success, so a failed or cancelled export never leaves a file
     // that looks like a finished one.
     if (state == QLatin1String("Done")) {

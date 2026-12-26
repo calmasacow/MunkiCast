@@ -106,6 +106,8 @@ Item {
                 return editAudioComponent;
             case "edit-effects":
                 return editEffectsComponent;
+            case "edit-index":
+                return editIndexComponent;
 
             // Graphics.
             case "graphics-tools":
@@ -277,6 +279,11 @@ Item {
         id: editAudioComponent
 
         EditAudioPanel {}
+    }
+
+    Component {
+        id: editIndexComponent
+        EditIndexPanel {}
     }
 
     Component {

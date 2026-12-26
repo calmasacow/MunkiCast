@@ -17,6 +17,7 @@ add_library(ldoc STATIC
     src/command.cpp
     src/command_json.cpp
     src/document.cpp
+    src/edits.cpp
     src/history.cpp
     src/journal.cpp
     src/json.cpp

@@ -36,6 +36,9 @@ enum class Scope : std::uint8_t {
     Application,
     /// Fires whatever is focused, including a fullscreen game.
     Global,
+    /// Delivered by the focused window while the Edit page is the one on screen, ahead of an
+    /// application shortcut on the same key.
+    EditPage,
 };
 
 [[nodiscard]] std::string_view to_string(Scope s);

@@ -9,7 +9,7 @@ import MunkiCast
 /// A drawn menu. Not QtQuick.Controls' Menu: a styled popup brings a platform style to fight
 /// with the theme, for the sake of a rectangle and some rows of text (ADR-0015, ADR-0032).
 ///
-/// A row is {text, checked, action, shortcut, enabled, separator, children}. Every field but
+/// A row is {text, checked, action, shortcut, enabled, separator, children, swatch}. Every field but
 /// `text` may be left out, which is what the mixer and the sources list pass. `children` opens
 /// a flyout. `enabled: false` draws the row and does not run `action`.
 ///
@@ -151,6 +151,16 @@ Item {
                         color: Theme.c.border
                     }
 
+                    Rectangle {
+                        x: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 11
+                        height: 11
+                        radius: 2
+                        visible: !!row.modelData.swatch
+                        color: row.modelData.swatch || "transparent"
+                    }
+
                     Text {
                         anchors.left: parent.left
                         anchors.leftMargin: 8
@@ -268,6 +278,16 @@ Item {
                         color: Theme.c.border
                     }
 
+                    Rectangle {
+                        x: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 11
+                        height: 11
+                        radius: 2
+                        visible: !!flyRow.modelData.swatch
+                        color: flyRow.modelData.swatch || "transparent"
+                    }
+
                     Text {
                         anchors.left: parent.left
                         anchors.leftMargin: 8
@@ -275,6 +295,7 @@ Item {
                         width: 12
                         visible: !flyRow.separator
                         text: flyRow.modelData.checked ? "✓" : ""
+                        z: 1
                         font.pixelSize: 10
                         color: Theme.c.accent
                     }

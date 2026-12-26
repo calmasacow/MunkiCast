@@ -87,7 +87,7 @@ Constraints Constraints::studio_defaults() {
     cs.set("edit-source", PanelMin{240.0, 180.0});
     // Wide enough for two strips and the master beside them: a mixer squeezed
     // narrower than its own contents is a mixer you cannot read.
-    cs.set("edit-audio", PanelMin{240.0, 200.0});
+    cs.set("edit-audio", PanelMin{180.0, 200.0});
     cs.set("media-player", PanelMin{240.0, 160.0});
 
     // The media table folds its columns away as it narrows, so it asks only for the name
@@ -264,32 +264,27 @@ Layout Layout::default_edit() {
         return split_node(alloc, axis, std::move(kids), std::move(fr));
     };
 
-    // Bins, monitor, inspector across the top; timeline across the whole bottom. Every cut page
-    // in the reference screenshots converges on this, and the convergence is the argument: an
-    // editor who has used one of them can work here without being taught.
+    // Two rows sharing three columns: what there is to cut with on the left, the picture and
+    // the time under it in the middle, and what is known about the clip on the right. The
+    // left column lines up, so the eye goes down from the pool to the effects; the inspector is
+    // wider than the mixer under it, because its rows hold a name, a slider and a number.
+    // This is DaVinci Resolve's Edit page, on purpose: an editor who knows it can sit down here
+    // without being taught.
     //
-    // The timeline gets the full width rather than a column, because its scale is time and the
-    // thing an editor needs most of is time on screen.
-    const NodeId bins = tabs({"edit-bins"});
     // "edit-program", not "edit-monitor": the workspace file is checked for any mention of
     // screen geometry (ADR-0015 rule 4) and "monitor" is one of the banned words. The panel
     // shows the program, which is the better name for it anyway.
-    // Two viewers, side by side: the file being considered and the sequence being built. An
-    // editor compares them constantly, so they are both on screen rather than two tabs of one
-    // panel, which would make every comparison a click.
-    const NodeId source = tabs({"edit-source"});
-    const NodeId monitor = tabs({"edit-program"});
-    const NodeId inspect = tabs({"edit-properties", "edit-effects"});
-    const NodeId timeline = tabs({"edit-timeline"});
-    const NodeId mixer = tabs({"edit-audio"});
-
-    const NodeId viewers = split(Axis::Horizontal, {source, monitor}, {0.5, 0.5});
-    const NodeId upper =
-        split(Axis::Horizontal, {bins, viewers, inspect}, {0.22, 0.56, 0.22});
+    const NodeId upper = split(Axis::Horizontal,
+                               {tabs({"edit-bins"}), tabs({"edit-source"}), tabs({"edit-program"}),
+                                tabs({"edit-properties"})},
+                               {0.19, 0.30, 0.30, 0.21});
     // The mixer sits beside the timeline, not above it: both are about the same clips at the
     // same moment, and a meter is only useful while the thing it measures is in view.
-    const NodeId lower = split(Axis::Horizontal, {timeline, mixer}, {0.72, 0.28});
-    const NodeId root = split(Axis::Vertical, {upper, lower}, {0.56, 0.44});
+    const NodeId lower = split(Axis::Horizontal,
+                               {tabs({"edit-effects"}), tabs({"edit-timeline"}),
+                                tabs({"edit-audio"})},
+                               {0.19, 0.66, 0.15});
+    const NodeId root = split(Axis::Vertical, {upper, lower}, {0.51, 0.49});
 
     l.erase_subtree(l.root_);
     l.root_ = root;

@@ -4,6 +4,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 #include <filesystem>
 
@@ -41,6 +42,10 @@ class Preferences : public QObject {
     Q_PROPERTY(bool snapGraphics READ snapGraphics NOTIFY changed)
     /// How much of the Graphics tools panel is above its divider, or left of it: 0 to 1.
     Q_PROPERTY(double graphicsToolsSplit READ graphicsToolsSplit NOTIFY changed)
+    /// How the Edit page is set up: what its timeline draws, how tall, whether it is grey.
+    /// A map rather than a property each, because they are the page's to add to. A key that is
+    /// not there is at its default, which the page knows and this does not.
+    Q_PROPERTY(QVariantMap editPage READ editPage NOTIFY changed)
 
   public:
     /// Where preferences live. Call before the QML engine instantiates the singleton; this
@@ -67,6 +72,8 @@ class Preferences : public QObject {
     Q_INVOKABLE bool setSnapGraphics(bool on);
     [[nodiscard]] double graphicsToolsSplit() const;
     Q_INVOKABLE bool setGraphicsToolsSplit(double share);
+    [[nodiscard]] QVariantMap editPage() const;
+    Q_INVOKABLE void setEditPage(const QString& key, const QVariant& value);
 
   signals:
     void changed();

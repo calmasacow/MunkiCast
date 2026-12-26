@@ -97,6 +97,8 @@ public:
     /// hotkey path and the menu path cannot drift apart.
     Q_INVOKABLE void perform(const QString& ref);
 
+    /// The key an action is on, as it is written, or nothing. For a tooltip or a menu row.
+    Q_INVOKABLE [[nodiscard]] QString keyFor(const QString& ref) const;
     Q_INVOKABLE void setTrigger(const QString& ref, const QString& trigger);
     Q_INVOKABLE void resetTrigger(const QString& ref);
     Q_INVOKABLE void resetAll();

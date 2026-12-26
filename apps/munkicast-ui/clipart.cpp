@@ -5,9 +5,10 @@
 
 #include "assetcache.hpp"
 
+#include <lcut/media.hpp>
+
 #include <QPainter>
 #include <QProcess>
-#include <QTemporaryDir>
 #include <QThread>
 
 #include <algorithm>
@@ -23,8 +24,8 @@ constexpr int kStripHeight = 64;
 constexpr int kWaveHeight = 64;
 
 /// How many frames go into a filmstrip. Enough that a long clip zoomed in still shows motion,
-/// few enough that building one is seconds rather than a minute.
-constexpr int kStripFrames = 24;
+/// few enough that building one is quick.
+constexpr int kStripFrames = ClipArt::kFrames;
 
 /// The width of a waveform image. A clip wider than this on screen is drawn from a stretched
 /// copy, which is honest: the shape is right even where the samples are not.
@@ -58,17 +59,24 @@ bool wait_or_abandon(QProcess& process, int timeout_ms) {
 
 } // namespace
 
-/// Builds artwork off the UI thread, one file at a time.
+/// Builds artwork off the UI thread, one file at a time. There are two, one for pictures and
+/// one for sound: a waveform is what a cut is placed by, and should not wait its turn behind
+/// every filmstrip in the bin.
 class ClipArt::Worker : public QObject {
     Q_OBJECT
 
 public slots:
     void build(const QString& path, bool audio) {
-        // Probed here rather than on the UI thread: it is the same process the artwork needs
-        // anyway, and the panel cannot place a filmstrip without it.
-        const double seconds = probe_asset(path).duration;
+        // How long it is comes along with it: the panel cannot place a filmstrip otherwise.
+        double seconds = 0.0;
         QVector<float> envelope;
-        QImage out = audio ? waveform(path, envelope) : filmstrip(path);
+        QImage out;
+        if (audio) {
+            seconds = probe_asset(path).duration;
+            out = waveform(path, envelope);
+        } else {
+            out = filmstrip(path, seconds);
+        }
         emit built(key_for(path, audio), out, path, seconds, envelope);
     }
 
@@ -79,61 +87,44 @@ signals:
 private:
     /// A row of frames taken across the file.
     ///
-    /// One input seek per frame, not a single `fps=` pass over the whole file. The sequential
-    /// pass was tried first and is the obvious shape, but `fps=` makes ffmpeg *decode* every
-    /// frame to throw almost all of them away: a five-minute recording took 34 seconds, and
-    /// the cost grows with the file. `-ss` before `-i` seeks to the nearest keyframe and
-    /// decodes one picture, so the same file takes 10 seconds and the cost grows with the
-    /// number of thumbnails instead -- a constant.
-    static QImage filmstrip(const QString& path) {
-        const double seconds = probe_asset(path).duration;
+    /// The file is opened once and gone through by seeking. Reading straight across it decodes
+    /// every frame to throw almost all of them away, and a process for each picture spends most
+    /// of its time starting: this is neither, and a clip has its pictures in a blink.
+    QImage filmstrip(const QString& path, double& seconds) {
+        const std::string file = path.toStdString();
+        seconds = media_.seconds(file);
         if (seconds <= 0.0)
             return {};
-
-        QTemporaryDir dir;
-        if (!dir.isValid())
-            return {};
-
-        QList<QImage> frames;
+        // Far enough apart, the nearest picture that stands on its own is near enough, and
+        // reading up to the exact one in a long recording is most of a minute.
+        const double apart = seconds / kStripFrames;
+        QImage strip;
+        int cell = 0;
         for (int i = 0; i < kStripFrames; ++i) {
             if (QThread::currentThread()->isInterruptionRequested())
                 break;
-            const double at = seconds * i / kStripFrames;
-            const QString out = dir.filePath(QStringLiteral("%1.jpg").arg(i));
-            QProcess ffmpeg;
-            ffmpeg.start(QStringLiteral("ffmpeg"),
-                         {QStringLiteral("-hide_banner"), QStringLiteral("-v"),
-                          QStringLiteral("error"), QStringLiteral("-ss"),
-                          QString::number(at, 'f', 3), QStringLiteral("-i"), path,
-                          QStringLiteral("-vf"),
-                          QStringLiteral("scale=-1:%1").arg(kStripHeight),
-                          QStringLiteral("-frames:v"), QStringLiteral("1"),
-                          QStringLiteral("-y"), out});
-            // One picture from a keyframe. Ten seconds is far more than that needs and
-            // still bounds a file that turns out to be unreadable.
-            if (!wait_or_abandon(ffmpeg, 10000))
-                break;
-            QImage frame(out);
-            if (frame.isNull())
-                break;
-            frames.append(frame);
+            const double at = apart * i;
+            const lcut::ImagePtr frame =
+                apart > 4.0 ? media_.glance(file, at, kStripHeight * 8, kStripHeight)
+                            : media_.frame(file, at, kStripHeight * 8, kStripHeight);
+            if (!frame)
+                continue;
+            if (strip.isNull()) {
+                cell = frame->width;
+                strip = QImage(cell * kStripFrames, kStripHeight, QImage::Format_RGB32);
+                strip.fill(Qt::black);
+            }
+            const QImage picture(frame->px.data(), frame->width, frame->height, qsizetype(frame->stride()),
+                                 QImage::Format_RGBA8888_Premultiplied);
+            QPainter(&strip).drawImage(
+                QPoint(i * cell + (cell - picture.width()) / 2,
+                       (kStripHeight - picture.height()) / 2), picture);
         }
-        if (frames.isEmpty())
-            return {};
-
-        int width = 0;
-        for (const QImage& f : frames)
-            width += f.width();
-        QImage strip(width, kStripHeight, QImage::Format_RGB32);
-        strip.fill(Qt::black);
-        QPainter painter(&strip);
-        int x = 0;
-        for (const QImage& f : frames) {
-            painter.drawImage(x, 0, f);
-            x += f.width();
-        }
+        media_.close();
         return strip;
     }
+
+    lcut::MediaReader media_;
 
     /// The envelope of the audio, drawn symmetrically about the centre line.
     ///
@@ -156,6 +147,19 @@ private:
         if (pcm.isEmpty())
             return {};
 
+        // The numbers as well as a picture of them: a hundredth of a second each, which is
+        // finer than a frame, so a waveform drawn from them stays sharp however far in it is
+        // zoomed, and the meters read the same ones.
+        constexpr qsizetype kBucket = 8000 / kEnvelopeRate;
+        envelope.reserve(pcm.size() / kBucket + 1);
+        for (qsizetype at = 0; at < pcm.size(); at += kBucket) {
+            int loudest = 0;
+            for (qsizetype i = at; i < std::min(at + kBucket, pcm.size()); ++i)
+                loudest = std::max(loudest, std::abs(static_cast<int>(static_cast<std::uint8_t>(
+                                                         pcm[i])) - 128));
+            envelope.push_back(static_cast<float>(loudest) / 128.0F);
+        }
+
         QImage wave(kWaveWidth, kWaveHeight, QImage::Format_ARGB32_Premultiplied);
         wave.fill(Qt::transparent);
         QPainter painter(&wave);
@@ -174,10 +178,6 @@ private:
             for (qsizetype i = from; i < to; ++i)
                 peak = std::max(peak, std::abs(static_cast<int>(static_cast<std::uint8_t>(
                                                    pcm[i])) - 128));
-            // Kept as a number as well as drawn: the mixer's meters want the envelope, and
-            // decoding the file a second time to get what this pass already computed would
-            // be a second ffmpeg run for data sitting in this loop.
-            envelope.push_back(static_cast<float>(peak) / 128.0F);
             const double height = (peak / 128.0) * mid;
             painter.drawLine(QPointF(x, mid - height), QPointF(x, mid + height));
         }
@@ -193,22 +193,28 @@ ClipArt* ClipArt::create(QQmlEngine* engine, QJSEngine*) {
 }
 
 ClipArt::ClipArt(QObject* parent) : QObject(parent) {
-    worker_ = new Worker;
-    worker_->moveToThread(&thread_);
-    connect(&thread_, &QThread::finished, worker_, &QObject::deleteLater);
-    connect(worker_, &Worker::built, this, &ClipArt::store);
-    thread_.start();
+    for (std::size_t i = 0; i < workers_.size(); ++i) {
+        workers_[i] = new Worker;
+        workers_[i]->moveToThread(&threads_[i]);
+        connect(&threads_[i], &QThread::finished, workers_[i], &QObject::deleteLater);
+        connect(workers_[i], &Worker::built, this, &ClipArt::store);
+        threads_[i].start();
+    }
 }
 
 ClipArt::~ClipArt() {
     // Interrupt first: the worker may be inside an ffmpeg run, and `quit()` alone is not seen
     // until that returns. `~QThread` aborts the process if its wait times out, so this order
     // is what keeps closing the window from being a crash.
-    thread_.requestInterruption();
-    thread_.quit();
-    if (!thread_.wait(5000))
-        thread_.terminate();
-    thread_.wait(1000);
+    for (QThread& thread : threads_) {
+        thread.requestInterruption();
+        thread.quit();
+    }
+    for (QThread& thread : threads_) {
+        if (!thread.wait(5000))
+            thread.terminate();
+        thread.wait(1000);
+    }
 }
 
 void ClipArt::request(const QString& path, bool audio) {
@@ -220,7 +226,7 @@ void ClipArt::request(const QString& path, bool audio) {
     if (cache_.contains(key) || pending_.contains(key))
         return;
     pending_.insert(key);
-    QMetaObject::invokeMethod(worker_, "build", Qt::QueuedConnection, Q_ARG(QString, path),
+    QMetaObject::invokeMethod(workers_[audio ? 1 : 0], "build", Qt::QueuedConnection, Q_ARG(QString, path),
                               Q_ARG(bool, audio));
 }
 
@@ -260,14 +266,15 @@ double ClipArt::peakAt(const QString& path, double seconds) const {
     const auto it = envelopes_.constFind(path);
     if (it == envelopes_.constEnd() || it->isEmpty())
         return 0.0;
-    const double length = durations_.value(path, 0.0);
-    if (length <= 0.0)
-        return 0.0;
-    const auto at = static_cast<qsizetype>(seconds / length * it->size());
+    const auto at = static_cast<qsizetype>(seconds * kEnvelopeRate);
     if (at < 0 || at >= it->size())
         return 0.0;
     return static_cast<double>(it->at(at));
 }
+
+QVector<float> ClipArt::envelope(const QString& path) const { return envelopes_.value(path); }
+
+QImage ClipArt::strip(const QString& path) const { return cache_.value(key_for(path, false)); }
 
 QImage ClipArt::image(const QString& key) const {
     return cache_.value(key);

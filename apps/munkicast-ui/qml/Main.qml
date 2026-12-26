@@ -32,6 +32,14 @@ Window {
     /// workspaceIsBuiltin(), which is an invokable and so would never re-evaluate.
     readonly property bool encodeActive: Workspace.activeWorkspaceName === "Encode"
 
+    readonly property bool editActive: Workspace.activeWorkspaceName === "Edit"
+
+    Binding {
+        target: Theme
+        property: "room"
+        value: root.editActive && Preferences.editPage.grey !== false
+    }
+
     function report(text) {
         root.notice = text;
         noticeTimer.restart();
@@ -89,7 +97,11 @@ Window {
     }
 
     // ADR-0016 rule 7: Escape cancels an in-flight drag. A mis-drop costs one keystroke.
+    //
+    // Only while there is one. A shortcut takes its key before whatever has the keyboard sees
+    // it, so this one always on was Escape never reaching a dialog, a menu or a field.
     Shortcut {
+        enabled: Workspace.dragging
         sequences: ["Escape"]
         onActivated: Workspace.cancelDrag()
     }
@@ -143,6 +155,7 @@ Window {
         anchors.left: parent.left
         anchors.top: parent.top
         mainWindow: root
+        editActive: root.editActive
         collectionDialog: collectionEditor
         projectDialog: projectEditor
     }
@@ -162,6 +175,14 @@ Window {
         anchors.top: mainMenu.bottom
     }
 
+    EditTopBar {
+        id: editBar
+        objectName: "editTopBar"
+        anchors { left: parent.left; right: parent.right; top: topChrome.bottom }
+        visible: root.editActive
+        height: visible ? implicitHeight : 0
+    }
+
     Item {
         id: workArea
 
@@ -176,7 +197,7 @@ Window {
 
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: topChrome.bottom
+        anchors.top: editBar.bottom
         anchors.bottom: statusBar.top
 
         onWidthChanged: Workspace.setViewport(width, height)

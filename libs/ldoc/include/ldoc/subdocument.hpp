@@ -6,6 +6,7 @@
 #include "ldoc/types.hpp"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -52,9 +53,25 @@ enum class TransitionKind : std::uint8_t {
     Cut,
     CrossDissolve,
     DipToBlack,
-    /// The incoming clip slides over the outgoing one.
+    /// The incoming clip pushes the outgoing one off.
     Push,
+    /// The incoming clip slides over the outgoing one, which stays where it is.
+    Slide,
+    DipToWhite,
+    /// Straight edges travelling across, named for where they are heading.
+    WipeRight,
+    WipeLeft,
+    WipeDown,
+    WipeUp,
+    /// A circle opening from the middle.
+    Iris,
+    /// Sweeps round like a clock's hand.
+    ClockWipe,
+    /// The outgoing clip grows and fades as the incoming one arrives.
+    Zoom,
 };
+/// Every kind, in the order the library lists them.
+[[nodiscard]] const std::vector<TransitionKind>& transition_kinds();
 
 [[nodiscard]] std::string_view to_string(TransitionKind k);
 [[nodiscard]] std::optional<TransitionKind> transition_kind_from_string(std::string_view s);
@@ -103,6 +120,101 @@ struct Transition {
     friend bool operator==(const Transition&, const Transition&) = default;
 };
 
+/// How a value travels from one keyframe to the next. Named curves rather than Bézier handles:
+/// they cover the overwhelming majority of broadcast motion and every renderer of a graphic can
+/// implement them exactly.
+///
+/// A class around the enum only so that `true` and `false` still mean what they meant when this
+/// was a flag -- in code, and in files already written.
+struct Ease {
+    enum Curve : std::uint8_t {
+        Linear,
+        /// Slow at both ends. What `true` has always meant.
+        Smooth,
+        In,
+        Out,
+        /// Stays, then jumps at the next key.
+        Hold,
+        /// Overshoots the next key and settles back.
+        Back,
+    };
+    Curve curve = Smooth;
+
+    constexpr Ease() = default;
+    constexpr Ease(bool on) : curve(on ? Smooth : Linear) {}
+    constexpr Ease(Curve c) : curve(c) {}
+
+    /// Where 0..1 of the way through the segment is, on this curve.
+    [[nodiscard]] double shape(double t) const;
+
+    friend bool operator==(const Ease&, const Ease&) = default;
+};
+
+[[nodiscard]] std::string_view to_string(Ease e);
+[[nodiscard]] std::optional<Ease> ease_from_string(std::string_view s);
+
+/// A property value at a point in time, in the graphic's own frames.
+struct Keyframe {
+    Frame at = 0;
+    double value = 0.0;
+    /// Belongs to the segment this key opens.
+    Ease ease = true;
+
+    friend bool operator==(const Keyframe&, const Keyframe&) = default;
+};
+
+/// One animatable property: a constant, or a curve through keyframes.
+struct Channel {
+    /// Used when there are no keyframes, and as the value a new keyframe takes.
+    double constant = 0.0;
+    /// Sorted by `at`, never two at one frame.
+    std::vector<Keyframe> keys;
+
+    /// The value at `at`: the constant when there are no keys, the nearest end when outside
+    /// the key range, and the interpolation between the surrounding pair otherwise.
+    [[nodiscard]] double value_at(Frame at) const;
+    [[nodiscard]] bool animated() const { return !keys.empty(); }
+
+    friend bool operator==(const Channel&, const Channel&) = default;
+};
+
+/// A named point, for notes and for navigation: on the timeline, or on one clip.
+struct Marker {
+    Id id;
+    /// On a timeline, a timeline frame. On a clip, frames from the clip's own start, so the
+    /// marker stays on its picture when the clip is moved.
+    Frame at = 0;
+    std::string name;
+    /// Packed 0xRRGGBB. Markers are scanned visually, so the colour is the index.
+    std::uint32_t color = 0xFFCC00;
+    std::string note{};
+    /// A marker over a stretch rather than on a point. Zero is a point.
+    Frame duration = 0;
+
+    friend bool operator==(const Marker&, const Marker&) = default;
+};
+
+/// From `at` frames into a clip, it runs at `speed`. A clip with several is a speed ramp.
+struct SpeedPoint {
+    Frame at = 0;
+    double speed = 1.0;
+
+    friend bool operator==(const SpeedPoint&, const SpeedPoint&) = default;
+};
+
+/// The inspector's settings and what each is when nothing has been set.
+struct ClipParam {
+    std::string_view name;
+    double standard = 0.0;
+    double minimum = 0.0;
+    double maximum = 0.0;
+};
+/// Every name `Clip::params` may hold.
+[[nodiscard]] const std::vector<ClipParam>& clip_params();
+[[nodiscard]] const ClipParam* clip_param(std::string_view name);
+/// What it is called in the undo list: "Zoom" for "zoom_x".
+[[nodiscard]] std::string_view param_title(std::string_view name);
+
 /// One clip on a track: a window onto a media file, placed at a point in time.
 ///
 /// `source_in` is where the window opens in the *media*, `start` where it lands on the
@@ -139,13 +251,63 @@ struct Clip {
     /// different pictures of what this build can do.
     std::vector<Effect> effects;
 
+    /// Clips sharing a link are selected, moved and trimmed together: a recording's picture and
+    /// its sound. Nil when it stands alone.
+    Id link{};
+    /// A disabled clip keeps its place and contributes nothing, which is how a shot is tried
+    /// with and without.
+    bool enabled = true;
+    /// Packed 0xRRGGBB, or zero for the colour its kind has.
+    std::uint32_t color = 0;
+    /// Flag colours, in the order they were put on.
+    std::vector<std::uint32_t> flags{};
+    std::vector<Marker> markers{};
+
+    /// What the clip shows when it is not a media file: "text", "solid", "gradient", "bars",
+    /// "adjustment", "graphic" (`source` is a .manim) or "timeline" (`source` is a .mtime, which
+    /// is what a compound clip is). Empty is a media file.
+    std::string generator{};
+    /// The generator's own settings: a title's words, a solid's colour.
+    ParamMap settings{};
+
+    /// The inspector's values, by name. Only what differs from the default is here, and each may
+    /// be a constant or a curve. Keys are counted from the clip's start. See `clip_param`.
+    std::map<std::string, Channel, std::less<>> params{};
+    BlendMode blend = BlendMode::Normal;
+    bool flip_x = false;
+    bool flip_y = false;
+    /// Fades from and to nothing at the clip's own ends, in timeline frames.
+    Frame fade_in = 0;
+    Frame fade_out = 0;
+
+    /// Media frames per timeline frame. Negative runs backwards, zero holds one frame; either
+    /// way `source_in` is what the clip's *first* frame shows.
+    double speed = 1.0;
+    /// Changes of speed after the start, in order. Empty for a clip at one speed.
+    std::vector<SpeedPoint> ramp{};
+    /// The part of a media frame past `source_in`, which a head trimmed at a slow speed needs:
+    /// without it a slowed shot cut in two would not join up again.
+    double source_sub = 0.0;
+
+    /// What a value is at a frame, as it takes effect: the standard one when its group is
+    /// bypassed.
+    [[nodiscard]] double param(std::string_view name, Frame at) const;
+    /// The same as it is set, bypassed or not, which is what an inspector shows.
+    [[nodiscard]] double param_set(std::string_view name, Frame at) const;
+    /// Whether "composite", "transform", "crop" or "audio" settings are being done without.
+    [[nodiscard]] bool bypassed(std::string_view group) const;
+    /// The media position shown at timeline frame `at`, speed and ramp included.
+    [[nodiscard]] double media_at(Frame at) const;
+    [[nodiscard]] bool retimed() const { return speed != 1.0 || !ramp.empty(); }
+    [[nodiscard]] bool is_media() const { return generator.empty(); }
+
     /// Whether anything is on this clip. What an editor reads off a timeline at a glance --
     /// "this shot has been worked on" -- without the panel having to count.
     [[nodiscard]] bool has_effects() const { return !effects.empty(); }
 
     [[nodiscard]] Frame end() const { return start + duration; }
     /// The media frame shown at timeline frame `at`, which is only meaningful inside the clip.
-    [[nodiscard]] Frame source_at(Frame at) const { return source_in + (at - start); }
+    [[nodiscard]] Frame source_at(Frame at) const;
     [[nodiscard]] bool covers(Frame at) const { return at >= start && at < end(); }
 
     friend bool operator==(const Clip&, const Clip&) = default;
@@ -205,6 +367,12 @@ struct Track {
     /// field is the document's, not the engine's -- a mix opened on another machine has to
     /// carry which tracks were being automated.
     AutomationMode automation = AutomationMode::Read;
+    /// Whether edits that reach across tracks -- a cut, a ripple, a paste -- include this one.
+    bool auto_select = true;
+    /// Packed 0xRRGGBB for the header and the clips on it, or zero for the kind's own.
+    std::uint32_t color = 0;
+    /// How tall the lane is drawn, in pixels. Zero is the standard height.
+    std::int32_t height = 0;
     /// Clips, sorted by `start`. `Timeline::validate` enforces both the order and the gaps.
     std::vector<Clip> clips;
 
@@ -214,17 +382,6 @@ struct Track {
     [[nodiscard]] const Clip* clip_at(Frame at) const;
 
     friend bool operator==(const Track&, const Track&) = default;
-};
-
-/// A named point on the timeline, for notes and for navigation.
-struct Marker {
-    Id id;
-    Frame at = 0;
-    std::string name;
-    /// Packed 0xRRGGBB. Markers are scanned visually, so the colour is the index.
-    std::uint32_t color = 0xFFCC00;
-
-    friend bool operator==(const Marker&, const Marker&) = default;
 };
 
 /// An edit: tracks of clips over a shared time base.
@@ -249,6 +406,8 @@ struct Timeline {
     std::optional<Frame> out_point;
     /// The mix's output level in dB, over every track's own gain.
     double master_gain_db = 0.0;
+    /// What the first frame is called. Only a label: every `Frame` here still counts from zero.
+    Frame first_timecode = 0;
 
     /// Whether any track is soloed, which is what makes the others silent.
     [[nodiscard]] bool any_solo() const;
@@ -285,64 +444,6 @@ enum class LayerKind : std::uint8_t {
 
 [[nodiscard]] std::string_view to_string(LayerKind k);
 [[nodiscard]] std::optional<LayerKind> layer_kind_from_string(std::string_view s);
-
-/// How a value travels from one keyframe to the next. Named curves rather than Bézier handles:
-/// they cover the overwhelming majority of broadcast motion and every renderer of a graphic can
-/// implement them exactly.
-///
-/// A class around the enum only so that `true` and `false` still mean what they meant when this
-/// was a flag -- in code, and in files already written.
-struct Ease {
-    enum Curve : std::uint8_t {
-        Linear,
-        /// Slow at both ends. What `true` has always meant.
-        Smooth,
-        In,
-        Out,
-        /// Stays, then jumps at the next key.
-        Hold,
-        /// Overshoots the next key and settles back.
-        Back,
-    };
-    Curve curve = Smooth;
-
-    constexpr Ease() = default;
-    constexpr Ease(bool on) : curve(on ? Smooth : Linear) {}
-    constexpr Ease(Curve c) : curve(c) {}
-
-    /// Where 0..1 of the way through the segment is, on this curve.
-    [[nodiscard]] double shape(double t) const;
-
-    friend bool operator==(const Ease&, const Ease&) = default;
-};
-
-[[nodiscard]] std::string_view to_string(Ease e);
-[[nodiscard]] std::optional<Ease> ease_from_string(std::string_view s);
-
-/// A property value at a point in time, in the graphic's own frames.
-struct Keyframe {
-    Frame at = 0;
-    double value = 0.0;
-    /// Belongs to the segment this key opens.
-    Ease ease = true;
-
-    friend bool operator==(const Keyframe&, const Keyframe&) = default;
-};
-
-/// One animatable property: a constant, or a curve through keyframes.
-struct Channel {
-    /// Used when there are no keyframes, and as the value a new keyframe takes.
-    double constant = 0.0;
-    /// Sorted by `at`, never two at one frame.
-    std::vector<Keyframe> keys;
-
-    /// The value at `at`: the constant when there are no keys, the nearest end when outside
-    /// the key range, and the interpolation between the surrounding pair otherwise.
-    [[nodiscard]] double value_at(Frame at) const;
-    [[nodiscard]] bool animated() const { return !keys.empty(); }
-
-    friend bool operator==(const Channel&, const Channel&) = default;
-};
 
 /// How a layer is dressed: everything about its appearance that does not move.
 ///

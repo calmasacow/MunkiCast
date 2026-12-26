@@ -23,6 +23,16 @@ Item {
     readonly property bool inFolder: Media.openBin !== ""
     /// Tiles or rows. A grid reads faster for pictures, a list for names and lengths.
     property bool grid: true
+    /// Narrow, the list of bins gives its room to what is in them.
+    readonly property bool roomy: panel.width > 270
+    readonly property var place: Media.bins.find(b => b.id === Media.openBin) || null
+    /// Counts the pictures that have been made, which is what an address read once waits on.
+    property int pictures: 0
+
+    Connections {
+        target: ClipArt
+        function onReady() { ++panel.pictures; }
+    }
 
     /// The one drag in flight, driven by whichever row was pressed.
     ///
@@ -102,96 +112,208 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        color: Theme.c.window
+        color: Theme.c.panelBackground
     }
 
-    // ---- the bar: up, search, count, view toggle ----
+    MouseArea {
+        anchors.fill: parent
+        z: -2
+        onPressed: event => { Workspace.focusPanel("edit-bins"); event.accepted = false; }
+    }
+
+    // ---- the bar: which bin, how it is shown, and a search ----
     Rectangle {
         id: bar
 
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
+        anchors { left: parent.left; right: parent.right; top: parent.top }
         height: 26
         color: Theme.c.panelHeader
 
-        ToolButton {
+        EditButton {
             id: up
-
-            anchors.left: parent.left
-            anchors.leftMargin: 4
-            anchors.verticalCenter: parent.verticalCenter
-            label: "↑"
+            anchors { left: parent.left; leftMargin: 4; verticalCenter: parent.verticalCenter }
+            icon: "left"; iconSize: 12
             tip: qsTr("Back to the project's folders")
             enabled: panel.inFolder
             onClicked: Media.closeBin()
         }
-
+        Text {
+            anchors { left: up.right; leftMargin: 4; right: tools.left; rightMargin: 6
+                      verticalCenter: parent.verticalCenter }
+            visible: !searchBox.visible
+            text: panel.place ? panel.place.name : qsTr("Master")
+            font.pixelSize: 11
+            font.weight: Font.DemiBold
+            color: Theme.c.text
+            elide: Text.ElideRight
+        }
         Rectangle {
             id: searchBox
-
-            anchors.left: up.right
-            anchors.leftMargin: 6
-            anchors.verticalCenter: parent.verticalCenter
-            width: Math.max(60, bar.width - 150)
+            anchors { left: up.right; leftMargin: 4; right: tools.left; rightMargin: 6
+                      verticalCenter: parent.verticalCenter }
+            visible: tools.searching
             height: 18
             radius: 2
-            color: Theme.c.window
-            border.color: search.activeFocus ? Theme.c.accent : Theme.c.border
+            color: "#1b1b1f"
+            border.width: search.activeFocus ? 1 : 0
+            border.color: Theme.c.accent
 
             TextInput {
                 id: search
-
-                anchors.fill: parent
-                anchors.leftMargin: 6
-                anchors.rightMargin: 6
+                anchors { fill: parent; leftMargin: 6; rightMargin: 6 }
                 verticalAlignment: TextInput.AlignVCenter
-                font.pixelSize: 10
+                font.pixelSize: 11
                 color: Theme.c.text
                 selectByMouse: true
+                clip: true
                 onTextChanged: Media.filter = text
+                Keys.onEscapePressed: { search.text = ""; tools.searching = false; }
 
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     visible: search.text === ""
                     text: qsTr("Search")
-                    font.pixelSize: 10
+                    font.pixelSize: 11
                     color: Theme.c.textMuted
                 }
             }
         }
-
-        Text {
-            id: countLabel
-
-            anchors.right: viewToggle.left
-            anchors.rightMargin: 8
-            anchors.verticalCenter: parent.verticalCenter
-            text: panel.inFolder ? qsTr("%1 items").arg(Media.count) : ""
-            font.pixelSize: 10
-            color: Theme.c.textMuted
-        }
-
-        ToolButton {
-            id: viewToggle
-
-            anchors.right: parent.right
-            anchors.rightMargin: 4
-            anchors.verticalCenter: parent.verticalCenter
-            label: panel.grid ? "☰" : "▦"
-            tip: panel.grid ? qsTr("Show as a list") : qsTr("Show as tiles")
-            onClicked: panel.grid = !panel.grid
+        Row {
+            id: tools
+            property bool searching: false
+            anchors { right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
+            EditButton {
+                icon: "grid"; iconSize: 14; active: panel.grid
+                tip: qsTr("Show as thumbnails")
+                onClicked: panel.grid = true
+            }
+            EditButton {
+                icon: "list"; iconSize: 14; active: !panel.grid
+                tip: qsTr("Show as a list")
+                onClicked: panel.grid = false
+            }
+            EditButton {
+                icon: "search"; iconSize: 14; active: tools.searching
+                tip: qsTr("Search this bin")
+                onClicked: {
+                    tools.searching = !tools.searching;
+                    search.text = "";
+                    if (tools.searching)
+                        search.forceActiveFocus();
+                }
+            }
+            EditButton {
+                id: more
+                icon: "more"; iconSize: 14
+                tip: qsTr("New bin, or import media")
+                onClicked: panel.showMenu(more, Qt.point(0, more.height), panel.place)
+            }
         }
     }
 
-    // ---- the folders ----
+    component Place: Rectangle {
+        id: place
+        property string name
+        property bool current: false
+        property int depth: 0
+        property int count: -1
+        property string icon: ""
+        signal chosen
+        signal asked(var item, var event)
+        width: parent ? parent.width : 0
+        height: 20
+        color: place.current ? "#19191c" : placeMouse.containsMouse ? "#333338" : "transparent"
+        EditIcon {
+            x: 6 + place.depth * 10
+            anchors.verticalCenter: parent.verticalCenter
+            visible: place.icon !== ""
+            name: place.icon || "down"
+            size: 10
+            color: Theme.c.textMuted
+        }
+        Text {
+            anchors { left: parent.left; leftMargin: 20 + place.depth * 10; right: number.left
+                      rightMargin: 4; verticalCenter: parent.verticalCenter }
+            text: place.name
+            font.pixelSize: 11
+            color: place.current ? "#ffffff" : Theme.c.text
+            elide: Text.ElideRight
+        }
+        Text {
+            id: number
+            anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
+            text: place.count >= 0 ? place.count : ""
+            font.pixelSize: 10
+            color: "#77777d"
+        }
+        MouseArea {
+            id: placeMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onClicked: event => {
+                if (event.button === Qt.RightButton)
+                    place.asked(placeMouse, event);
+                else
+                    place.chosen();
+            }
+        }
+    }
+
+    // ---- the bins, and the project's timelines ----
+    Item {
+        id: side
+
+        anchors { left: parent.left; top: bar.bottom; bottom: parent.bottom }
+        width: panel.roomy ? Math.max(96, Math.min(150, panel.width * 0.28)) : 0
+        visible: panel.roomy
+        clip: true
+
+        Column {
+            id: binList
+            width: parent.width
+            topPadding: 4
+
+            Place {
+                name: qsTr("Master")
+                icon: "down"
+                current: !panel.inFolder
+                onChosen: Media.closeBin()
+                onAsked: (item, event) => panel.showMenu(item, event, null)
+            }
+            Repeater {
+                model: Media.bins
+                delegate: Place {
+                    required property var modelData
+                    name: modelData.name
+                    depth: 1
+                    count: modelData.items
+                    current: modelData.id === Media.openBin
+                    onChosen: Media.openBinById(modelData.id)
+                    onAsked: (item, event) => panel.showMenu(item, event, modelData)
+                }
+            }
+        }
+        // Right-clicking below the bins asks about the pool as a whole.
+        MouseArea {
+            id: sideMouse
+            anchors { left: parent.left; right: parent.right; top: binList.bottom; bottom: parent.bottom }
+            z: -1
+            acceptedButtons: Qt.RightButton
+            onClicked: event => panel.showMenu(sideMouse, event, null)
+        }
+        Rectangle {
+            anchors { right: parent.right; top: parent.top; bottom: parent.bottom }
+            width: 1
+            color: Theme.c.border
+        }
+    }
+
+    // ---- the bins as folders, at the top of the pool ----
     Flickable {
         id: folders
 
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: bar.bottom
-        anchors.bottom: timelinesHeader.top
+        anchors { left: side.right; right: parent.right; top: bar.bottom; bottom: timelinesHeader.top }
         visible: !panel.inFolder
         clip: true
         contentHeight: folderFlow.height
@@ -203,8 +325,8 @@ Item {
             id: folderFlow
 
             width: folders.width
-            padding: 10
-            spacing: 10
+            padding: 8
+            spacing: 8
 
             Repeater {
                 model: Media.bins
@@ -215,66 +337,54 @@ Item {
                     objectName: "binTile"
                     required property var modelData
 
-                    width: 84
-                    height: 76
+                    width: 92
+                    height: 78
 
                     Rectangle {
                         anchors.fill: parent
                         radius: 3
-                        color: tileMouse.containsMouse ? Theme.c.panelHeaderActive
-                                                       : "transparent"
+                        color: tileMouse.containsMouse ? "#3a3a40" : "transparent"
                     }
 
-                    // A bin, drawn rather than shipped as an icon: two rectangles say "bin"
-                    // as well as any picture and follow the theme for free. A system bin is
-                    // drawn in the accent because it is the project's own folder; one the
-                    // operator made is plainer.
+                    // A folder, drawn: two rectangles say it as well as any picture.
                     Item {
                         id: glyph
 
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        anchors.top: parent.top
-                        anchors.topMargin: 8
-                        width: 44
-                        height: 34
+                        anchors { horizontalCenter: parent.horizontalCenter; top: parent.top
+                                  topMargin: 8 }
+                        width: 52
+                        height: 38
 
                         Rectangle {
-                            width: 18
-                            height: 6
-                            radius: 1
-                            color: tile.modelData.system ? Theme.c.accent : Theme.c.textMuted
+                            width: 22
+                            height: 8
+                            radius: 2
+                            color: "#7d828c"
                         }
-
                         Rectangle {
                             anchors.bottom: parent.bottom
                             width: parent.width
-                            height: 28
+                            height: 33
                             radius: 2
-                            color: tile.modelData.system ? Theme.c.accent : Theme.c.textMuted
-                            opacity: tile.modelData.current ? 0.95 : 0.7
-                            border.width: tile.modelData.current ? 1 : 0
-                            border.color: Theme.c.text
+                            color: "#8f95a1"
+                        }
+                        Text {
+                            anchors { right: parent.right; bottom: parent.bottom; margins: 3 }
+                            text: tile.modelData.items
+                            font.pixelSize: 9
+                            color: "#26262a"
                         }
                     }
 
                     Text {
-                        anchors.top: glyph.bottom
-                        anchors.topMargin: 4
-                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors { top: glyph.bottom; topMargin: 5
+                                  horizontalCenter: parent.horizontalCenter }
                         width: parent.width - 4
                         horizontalAlignment: Text.AlignHCenter
                         text: tile.modelData.name
-                        font.pixelSize: 10
+                        font.pixelSize: 11
                         color: Theme.c.text
                         elide: Text.ElideMiddle
-                    }
-
-                    Text {
-                        anchors.bottom: parent.bottom
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        text: qsTr("%1 items").arg(tile.modelData.items)
-                        font.pixelSize: 9
-                        color: Theme.c.textMuted
                     }
 
                     MouseArea {
@@ -307,51 +417,96 @@ Item {
                 }
             }
         }
-
-        // Right-clicking the empty space below the bins is the other way to reach the menu,
-        // and the only one when a project has no bins at all.
     }
 
     // Right-clicking anywhere in the pool opens its menu, not only within a few pixels of a
-    // bin. This sits over the whole panel rather than inside the Flow, which is only as tall
-    // as its rows -- so every empty pixel below the last row was dead, which is most of the
-    // panel. The bins take their own right-clicks first; this one gets the rest.
+    // bin. This sits under everything else, so the bins and the files take their own
+    // right-clicks first and this one gets the rest.
     MouseArea {
         id: emptyMouse
 
         objectName: "poolEmptySpace"
 
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: bar.bottom
-        anchors.bottom: timelinesHeader.top
+        anchors { left: side.right; right: parent.right; top: bar.bottom; bottom: timelinesHeader.top }
         z: -1
         acceptedButtons: Qt.RightButton
-        onClicked: function(ev) { panel.showMenu(emptyMouse, ev, null); }
+        onClicked: function(ev) { panel.showMenu(emptyMouse, ev, panel.place); }
     }
 
-    // ---- a folder's files ----
+    // ---- a bin's files ----
     Loader {
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: bar.bottom
-        anchors.bottom: timelinesHeader.top
+        anchors { left: side.right; right: parent.right; top: bar.bottom; bottom: timelinesHeader.top }
         visible: panel.inFolder
         active: panel.inFolder
         sourceComponent: panel.grid ? gridView : listView
+    }
+
+    function fileMenu(item, ev, path) {
+        const at = item.mapToItem(poolMenu, ev.x, ev.y);
+        const add = verb => () => { Edit.openSource(path); Edit.perform(verb); };
+        poolMenu.popup(at.x, at.y, [
+            {text: qsTr("Open in Source Viewer"), action: () => Edit.openSource(path)},
+            {separator: true},
+            {text: qsTr("Insert Selected Clip to Timeline"), enabled: Edit.hasTimeline, action: add("insert")},
+            {text: qsTr("Append Selected Clip to Timeline"), enabled: Edit.hasTimeline, action: add("append")},
+            {separator: true},
+            {text: qsTr("New Bin…"), action: () => newBin.open()},
+            {text: qsTr("Import Media…"), enabled: Media.hasProject,
+             action: () => importer.open(Media.openBin)}
+        ]);
+    }
+
+    /// The press, the drag and the menu, the same on a tile as on a row.
+    component FileMouse: MouseArea {
+        id: fileMouse
+        required property string path
+        required property string name
+
+        // Kept from the panel stack's own gestures once a drag is under way.
+        preventStealing: true
+        anchors.fill: parent
+        hoverEnabled: true
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        // The drag is run by the panel: one ghost, moved in panel coordinates. A ghost per row
+        // was tried and cannot work -- Qt drags an item by moving it, and a one-pixel item
+        // inside a delegate has nowhere to be moved to.
+        onPressed: ev => {
+            if (ev.button === Qt.LeftButton)
+                panel.poolDragState.press(fileMouse.path, fileMouse.name,
+                                          fileMouse.mapToItem(panel, ev.x, ev.y),
+                                          fileMouse, Qt.point(ev.x, ev.y));
+        }
+        onPositionChanged: ev => {
+            if (fileMouse.pressed)
+                panel.poolDragState.move(fileMouse.mapToItem(panel, ev.x, ev.y));
+        }
+        onReleased: panel.poolDragState.release()
+        // Into the Source viewer, not onto the timeline. A clip is looked at and marked up
+        // before any of it is used; appending the whole of it because someone double-clicked
+        // is an edit they did not ask for.
+        onClicked: ev => {
+            if (ev.button === Qt.RightButton)
+                panel.fileMenu(fileMouse, ev, fileMouse.path);
+            else if (!panel.poolDragState.wasDrag)
+                Edit.openSource(fileMouse.path);
+        }
+        onDoubleClicked: ev => { if (ev.button === Qt.LeftButton) Edit.openSource(fileMouse.path); }
     }
 
     Component {
         id: gridView
 
         GridView {
+            id: files
             clip: true
             model: Media
             // Not flicked: a flick takes the press a drag needs (ADR-0039). The wheel
             // comes back through NoDragScroll.
             interactive: false
-            cellWidth: 96
-            cellHeight: 76
+            cellWidth: Math.floor(files.width / Math.max(1, Math.floor(files.width / 92)))
+            // The picture at its usual shape, and a line for the name.
+            cellHeight: Math.round((files.cellWidth - 10) * 9 / 16) + 26
+            topMargin: 6
             boundsBehavior: Flickable.StopAtBounds
 
             NoDragScroll {}
@@ -365,93 +520,92 @@ Item {
                 required property string path
                 required property string name
                 required property string duration
+                readonly property bool current: Edit.source.path === gtile.path
 
-                width: 96
-                height: 76
+                width: GridView.view.cellWidth
+                height: GridView.view.cellHeight - 2
 
+                // One frame of the clip's filmstrip, and which one follows the pointer: a
+                // clip is looked through by running the mouse across it.
                 Rectangle {
-                    anchors.fill: parent
-                    anchors.margins: 3
-                    radius: 2
-                    color: gridMouse.containsMouse ? Theme.c.panelHeaderActive : "transparent"
-                    border.color: Theme.c.border
-                }
-
-                // The clip's own first frames, which is what makes a grid worth having over
-                // a list. Empty until the artwork has been built.
-                Image {
                     id: poster
 
-                    anchors.top: parent.top
-                    anchors.topMargin: 6
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    width: 84
-                    height: 40
-                    fillMode: Image.PreserveAspectCrop
-                    cache: false
-                    source: Edit.clipArt(gtile.path, false)
-                }
+                    anchors { top: parent.top; topMargin: 2; horizontalCenter: parent.horizontalCenter }
+                    width: parent.width - 10
+                    height: parent.height - 24
+                    clip: true
+                    color: "#141416"
 
+                    Image {
+                        id: strip
+                        readonly property int shown: !gridMouse.containsMouse ? 1
+                            : Math.max(0, Math.min(23, Math.floor(gridMouse.mouseX / gtile.width * 24)))
+                        readonly property real frame: strip.implicitHeight > 0
+                            ? strip.height * strip.implicitWidth / strip.implicitHeight / 24 : 1
+                        height: Math.min(poster.height, poster.width * 9 / 16)
+                        width: strip.frame * 24
+                        x: (poster.width - strip.frame) / 2 - strip.shown * strip.frame
+                        y: (poster.height - strip.height) / 2
+                        cache: false
+                        source: panel.pictures >= 0 ? Edit.clipArt(gtile.path, false) : ""
+                    }
+                    // Only the one frame shows, whatever shape the clip is.
+                    Rectangle {
+                        width: Math.max(0, (poster.width - strip.frame) / 2)
+                        height: parent.height
+                        color: "#141416"
+                    }
+                    Rectangle {
+                        anchors.right: parent.right
+                        width: Math.max(0, (poster.width - strip.frame) / 2)
+                        height: parent.height
+                        color: "#141416"
+                    }
+                    EditIcon {
+                        anchors.centerIn: parent
+                        visible: strip.status !== Image.Ready
+                        // A note for sound; anything else is on its way.
+                        readonly property bool sound: /\.(wav|mp3|flac|aac|m4a|ogg|opus|aiff?)$/i.test(gtile.path)
+                        name: sound ? "note" : "pool"; size: 20
+                        color: sound ? "#4b9368" : "#3f3f45"
+                    }
+                    Rectangle {
+                        visible: gridMouse.containsMouse && strip.status === Image.Ready
+                        x: gridMouse.mouseX - 5
+                        width: 1
+                        height: parent.height
+                        color: Theme.c.accent
+                    }
+                    Text {
+                        anchors { right: parent.right; bottom: parent.bottom; margins: 3 }
+                        visible: gridMouse.containsMouse
+                        text: gtile.duration
+                        font.pixelSize: 9
+                        color: "#ffffff"
+                        style: Text.Outline
+                        styleColor: "#000000"
+                    }
+                }
                 Rectangle {
-                    anchors.fill: poster
-                    visible: poster.status !== Image.Ready
-                    color: Theme.c.panelBackground
+                    anchors { fill: poster; margins: -1 }
+                    color: "transparent"
+                    visible: gtile.current || gridMouse.containsMouse
+                    border.width: gtile.current ? 2 : 1
+                    border.color: gtile.current ? Theme.c.accent : "#8a8a90"
                 }
-
                 Text {
-                    anchors.top: poster.bottom
-                    anchors.topMargin: 3
-                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors { top: poster.bottom; topMargin: 4; horizontalCenter: parent.horizontalCenter }
                     width: parent.width - 10
                     horizontalAlignment: Text.AlignHCenter
                     text: gtile.name
-                    font.pixelSize: 9
+                    font.pixelSize: 10
                     color: Theme.c.text
                     elide: Text.ElideMiddle
                 }
-
-                Text {
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: 4
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: gtile.duration
-                    font.pixelSize: 9
-                    font.family: "monospace"
-                    color: Theme.c.textMuted
-                }
-
-                MouseArea {
+                FileMouse {
                     id: gridMouse
-
-                    // Kept from the panel stack's own gestures once a drag is under way.
-                    preventStealing: true
-
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    // Dragged onto the Source viewer, which is how a clip is auditioned
-                    // before any of it is used. The payload is the file; the Source viewer
-                    // is what decides which part of it goes anywhere.
-                    // The drag is run by the panel: one ghost, moved in panel
-                    // coordinates. A ghost per row was tried and cannot work -- Qt drags an
-                    // item by moving it, and a one-pixel item inside a delegate has nowhere
-                    // to be moved to.
-                    onPressed: (ev) => poolDragState.press(gtile.path, gtile.name,
-                                                      gridMouse.mapToItem(panel, ev.x, ev.y),
-                                                      gridMouse, Qt.point(ev.x, ev.y))
-                    onPositionChanged: (ev) => poolDragState.move(
-                        gridMouse.mapToItem(panel, ev.x, ev.y))
-                    onReleased: poolDragState.release()
-                    onClicked: { if (!poolDragState.wasDrag) Edit.openSource(gtile.path); }
-                    // Into the Source viewer, not onto the timeline. A clip is looked at
-                    // and marked up before any of it is used; appending the whole of it
-                    // because someone double-clicked is an edit they did not ask for.
-                    onDoubleClicked: Edit.openSource(gtile.path)
-                }
-
-                ToolTipText {
-                    text: qsTr("Open in the Source viewer, or drag it there")
-                    visible: gridMouse.containsMouse && !poolDragState.active
-                    hoverArea: gridMouse
+                    path: gtile.path
+                    name: gtile.name
                 }
             }
         }
@@ -461,6 +615,7 @@ Item {
         id: listView
 
         ListView {
+            id: fileList
             clip: true
             model: Media
             interactive: false
@@ -468,7 +623,7 @@ Item {
 
             NoDragScroll {}
 
-            delegate: Item {
+            delegate: Rectangle {
                 id: file
 
                 objectName: "poolFileRow"
@@ -478,88 +633,64 @@ Item {
                 required property string duration
 
                 width: ListView.view.width
-                height: 22
-
-                Rectangle {
-                    anchors.fill: parent
-                    color: fileMouse.containsMouse ? Theme.c.panelHeaderActive : "transparent"
-                }
+                height: 20
+                color: Edit.source.path === file.path ? "#4a4a50"
+                     : fileMouse.containsMouse ? "#333338"
+                     : file.index % 2 ? "#242428" : "transparent"
 
                 Text {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 12
-                    anchors.right: length.left
-                    anchors.rightMargin: 6
-                    anchors.verticalCenter: parent.verticalCenter
+                    anchors { left: parent.left; leftMargin: 10; right: length.left; rightMargin: 6
+                              verticalCenter: parent.verticalCenter }
                     text: file.name
                     font.pixelSize: 11
                     color: Theme.c.text
                     elide: Text.ElideMiddle
                 }
-
                 Text {
                     id: length
-
-                    anchors.right: parent.right
-                    anchors.rightMargin: 10
-                    anchors.verticalCenter: parent.verticalCenter
+                    anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
                     text: file.duration
                     font.pixelSize: 10
-                    font.family: "monospace"
                     color: Theme.c.textMuted
                 }
-
-                MouseArea {
+                FileMouse {
                     id: fileMouse
-
-                    // Kept from the panel stack's own gestures once a drag is under way.
-                    preventStealing: true
-
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    onPressed: (ev) => poolDragState.press(file.path, file.name,
-                                                      fileMouse.mapToItem(panel, ev.x, ev.y),
-                                                      fileMouse, Qt.point(ev.x, ev.y))
-                    onPositionChanged: (ev) => poolDragState.move(
-                        fileMouse.mapToItem(panel, ev.x, ev.y))
-                    onReleased: poolDragState.release()
-                    onClicked: { if (!poolDragState.wasDrag) Edit.openSource(file.path); }
-                    onDoubleClicked: Edit.openSource(file.path)
-                }
-
-                ToolTipText {
-                    text: qsTr("Open in the Source viewer, or drag it there")
-                    visible: fileMouse.containsMouse && !poolDragState.active
-                    hoverArea: fileMouse
+                    path: file.path
+                    name: file.name
                 }
             }
         }
+    }
+
+    Text {
+        anchors.centerIn: folders
+        width: folders.width - 40
+        visible: panel.inFolder && Media.count === 0
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.WordWrap
+        text: tools.searching && search.text !== "" ? qsTr("Nothing called that in this bin")
+            : qsTr("No clips in this bin. Right-click to import some.")
+        font.pixelSize: 11
+        color: Theme.c.textMuted
     }
 
     // ---- the project's timelines, always in view ----
     Rectangle {
         id: timelinesHeader
 
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: timelines.top
+        anchors { left: side.right; right: parent.right; bottom: timelines.top }
         height: 22
         color: Theme.c.panelHeader
 
         Text {
-            anchors.left: parent.left
-            anchors.leftMargin: 10
-            anchors.verticalCenter: parent.verticalCenter
-            text: qsTr("Sequences")
-            font.pixelSize: 10
-            color: Theme.c.textMuted
+            anchors { left: parent.left; leftMargin: 10; verticalCenter: parent.verticalCenter }
+            text: qsTr("Timelines")
+            font.pixelSize: 11
+            color: Theme.c.text
         }
-
-        ToolButton {
-            anchors.right: parent.right
-            anchors.rightMargin: 4
-            anchors.verticalCenter: parent.verticalCenter
-            label: "+"
+        EditButton {
+            anchors { right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
+            icon: "plus"; iconSize: 12
             tip: qsTr("New timeline")
             objectName: "newTimelineButton"
             onClicked: newTimeline.open()
@@ -738,9 +869,7 @@ Item {
     ListView {
         id: timelines
 
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
+        anchors { left: side.right; right: parent.right; bottom: parent.bottom }
         height: Math.min(contentHeight, panel.height * 0.3)
         clip: true
         model: Edit.timelines
@@ -748,35 +877,32 @@ Item {
 
         NoDragScroll {}
 
-        delegate: Item {
+        delegate: Rectangle {
             id: row
 
             required property var modelData
 
+            objectName: "timelineRow"
             width: ListView.view.width
             height: 22
+            color: row.modelData.open ? "#4a4a50" : mouse.containsMouse ? "#333338" : "transparent"
 
-            Rectangle {
-                anchors.fill: parent
-                color: row.modelData.open ? Theme.c.accent
-                     : mouse.containsMouse ? Theme.c.panelHeaderActive
-                     : "transparent"
-                opacity: row.modelData.open ? 0.22 : 1.0
+            EditIcon {
+                id: film
+                anchors { left: parent.left; leftMargin: 10; verticalCenter: parent.verticalCenter }
+                name: "timeline"; size: 12
+                color: row.modelData.open ? Theme.c.accent : Theme.c.textMuted
             }
-
             Text {
-                anchors.left: parent.left
-                anchors.leftMargin: 12
-                anchors.verticalCenter: parent.verticalCenter
+                anchors { left: film.right; leftMargin: 7; right: parent.right; rightMargin: 6
+                          verticalCenter: parent.verticalCenter }
                 text: row.modelData.name
                 font.pixelSize: 11
                 color: Theme.c.text
                 elide: Text.ElideRight
             }
-
             MouseArea {
                 id: mouse
-
                 anchors.fill: parent
                 hoverEnabled: true
                 onClicked: Edit.openTimeline(row.modelData.id)

@@ -6,7 +6,10 @@
 #include "connectors.hpp"
 #include "assetcache.hpp"
 #include "document.hpp"
+#include "deliver.hpp"
 #include "edit.hpp"
+#include "editcheck.hpp"
+#include "editengine.hpp"
 #include "graphics.hpp"
 #include "onair.hpp"
 #include "media.hpp"
@@ -145,6 +148,9 @@ int main(int argc, char** argv) {
     // Cache workers and probes must use the same FFmpeg as the linked recorder.
     qputenv("PATH", QByteArray(MUNKICAST_FFMPEG_BIN_DIR) + ':' + qgetenv("PATH"));
 #endif
+    // An export is this program too, in a process of its own and with nothing on screen.
+    if (munkicast::ui::is_delivery(argc, argv))
+        return munkicast::ui::run_delivery(argc, argv);
     // Read before QApplication: the platform plugin is chosen during its construction, long
     // before QCommandLineParser gets a look at argv. QApplication, rather than QGuiApplication,
     // because the colour field opens QColorDialog and a widget dialog needs it.
@@ -215,6 +221,9 @@ int main(int argc, char** argv) {
     const QCommandLineOption scene_reorder_check_opt{QStringLiteral("check-scene-reorder"),
         QStringLiteral("With --check, run scene and favourites reorder gesture checks.")};
     parser.addOption(scene_reorder_check_opt);
+    const QCommandLineOption edit_check_opt{QStringLiteral("check-edit"),
+        QStringLiteral("With --check, work the Edit page by mouse and by key.")};
+    parser.addOption(edit_check_opt);
     const QCommandLineOption subdocument_check_opt{QStringLiteral("check-subdocuments"),
         QStringLiteral("With --check, run the timeline and graphic undo isolation checks.")};
     parser.addOption(subdocument_check_opt);
@@ -255,7 +264,14 @@ int main(int argc, char** argv) {
     // supply is handed over first.
     munkicast::ui::Workspace::configure(layout_path);
     QTemporaryDir checkCollections;
-    if (check) qputenv("XDG_DATA_HOME", checkCollections.path().toUtf8());
+    // The settings folder as well as the data one. The list of recent projects is kept there,
+    // and a check that makes projects was putting them at the top of the operator's own: the
+    // next start opened whichever of them was still on disk.
+    QTemporaryDir checkConfig;
+    if (check) {
+        qputenv("XDG_DATA_HOME", checkCollections.path().toUtf8());
+        qputenv("XDG_CONFIG_HOME", checkConfig.path().toUtf8());
+    }
     const auto collectionsBase = check ? std::filesystem::path(checkCollections.path().toStdString())
         : std::filesystem::path(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation).toStdString());
     munkicast::ui::Document::configureCollections(collectionsBase / "collections",
@@ -459,6 +475,9 @@ int main(int argc, char** argv) {
         // real event loop, with the real QML tree instantiated -- the parts the headless llayout
         // tests deliberately do not cover -- without putting a window on anyone's screen.
         int rc = 0;
+        // Its timelines play for real, and nobody has asked to hear them.
+        if (auto* quiet = engine.singletonInstance<munkicast::ui::Edit*>("MunkiCast", "Edit"))
+            quiet->setMonitorMuted(true);
         // The show without what is on air: takes change program/preview but are not edits, so
         // "undo restored the project" compares this.
         const auto same_show = [](ldoc::Project a, ldoc::Project b) {
@@ -2050,6 +2069,12 @@ int main(int argc, char** argv) {
                          rc == 0 ? "sub-document check passed" : "SUB-DOCUMENT CHECK FAILED");
             return rc;
         }
+
+        if (parser.isSet(edit_check_opt))
+            return munkicast::ui::check_edit_page(engine, *window,
+                                                  parser.value(shot_opt).split(QLatin1Char(',')).front()) == 0
+                       ? 0
+                       : 1;
 
         if (parser.isSet(scene_reorder_check_opt)) {
             const auto pump = [](int ms = 30) {
@@ -10009,10 +10034,25 @@ int main(int argc, char** argv) {
                         const int before = countClips();
                         const QPointF pick =
                             out->mapToScene(QPointF(out->width() / 2, out->height() / 2));
-                        // Lane 0 is the top video track; well right of the headers.
+                        // The first video track, well along it.
+                        const auto onLane = [&](const QString& id) {
+                            // Where the view draws that track, asked of the view.
+                            auto* lanes = collect(window->contentItem(),
+                                                  QStringLiteral("timelineLanes")).value(0);
+                            double y = 22 + 48 / 2;
+                            for (int probe = 0; lanes && probe < lanes->height(); probe += 4) {
+                                QString at;
+                                QMetaObject::invokeMethod(lanes, "trackAt", Q_RETURN_ARG(QString, at),
+                                                          Q_ARG(double, double(probe)));
+                                if (at == id) {
+                                    y = probe + 12;
+                                    break;
+                                }
+                            }
+                            return y;
+                        };
                         const QPointF land = target->mapToScene(QPointF(
-                            target->width() * 0.5,
-                            22 + 48 / 2));
+                            target->width() * 0.5, onLane(firstTrack)));
                         drag(pick, land);
                         report(!edit->dragPayload().isEmpty(),
                                "pressing on the Source picture picks up the marked range");
@@ -10041,13 +10081,21 @@ int main(int argc, char** argv) {
                         if (!poolRows.isEmpty()) {
                             QQuickItem* r = poolRows.front();
                             const int had = countClips();
-                            drag(r->mapToScene(QPointF(r->width() / 2, r->height() / 2)), land);
+                            // Beside the first one, not on it: a drop records over what is there.
+                            const QPointF beside = land + QPointF(target->width() * 0.25, 0);
+                            drag(r->mapToScene(QPointF(r->width() / 2, r->height() / 2)), beside);
                             report(!edit->dragPayload().isEmpty(),
                                    "a pool file carried over the timeline is a clip to drop");
-                            post(QEvent::MouseButtonRelease, land, Qt::LeftButton, Qt::NoButton);
+                            post(QEvent::MouseButtonRelease, beside, Qt::LeftButton, Qt::NoButton);
                             settle();
                             report(countClips() > had,
                                    "and letting go on a track places it, no Source viewer needed");
+                            if (countClips() <= had)
+                                for (const ldoc::Track& t : edit->current()->tracks)
+                                    for (const ldoc::Clip& c : t.clips)
+                                        std::fprintf(stderr, "    %s: %lld to %lld\n",
+                                                     t.name.c_str(), static_cast<long long>(c.start),
+                                                     static_cast<long long>(c.end()));
                             report(edit->dragPayload().isEmpty(), "and that drag is over too");
                         } else {
                             report(false, "the pool shows a file to drag to the timeline");
@@ -10070,14 +10118,23 @@ int main(int argc, char** argv) {
                         edit->beginFileDrag(other);
                         edit->dropOnTimeline(firstTrack, cut, false);
                         settle();
-                        const auto shownSink = [&]() -> QVideoSink* {
-                            for (const QString& name : {QStringLiteral("programDeckA"),
-                                                        QStringLiteral("programDeckB")})
-                                for (QQuickItem* d : collect(window->contentItem(), name))
-                                    if (d->isVisible())
-                                        if (auto* o = d->property("output").value<QQuickItem*>())
-                                            return o->property("videoSink").value<QVideoSink*>();
+                        const auto viewer = [&]() -> munkicast::ui::EditViewer* {
+                            for (QQuickItem* v : collect(window->contentItem(),
+                                                         QStringLiteral("programViewer")))
+                                if (v->isVisible())
+                                    return qobject_cast<munkicast::ui::EditViewer*>(v);
                             return nullptr;
+                        };
+                        // The picture's own colour in a corner of the shot: testsrc and
+                        // testsrc2 are neither of them black there, so a black reading is a
+                        // viewer with nothing in it.
+                        const auto shows = [&] {
+                            const auto* v = viewer();
+                            for (const QPointF at : {QPointF(0.3, 0.3), QPointF(0.5, 0.2),
+                                                     QPointF(0.7, 0.6), QPointF(0.2, 0.7)})
+                                if (v && v->colorAt(at.x(), at.y()).lightness() > 12)
+                                    return true;
+                            return false;
                         };
                         // A saved layout can lack the Program viewer; opened for this, and
                         // closed again after.
@@ -10089,12 +10146,8 @@ int main(int argc, char** argv) {
                         workspace.activate(QStringLiteral("edit-program"));
                         settle();
                         edit->setPlayhead(cut - 12);
-                        for (int i = 0; i < 80; ++i) {
-                            const QVideoSink* k = shownSink();
-                            if (k && k->videoFrame().isValid())
-                                break;
+                        for (int i = 0; i < 80 && !shows(); ++i)
                             pump(25);
-                        }
                         int blank = 0;
                         int steps = 0;
                         const QString firstSource =
@@ -10104,8 +10157,7 @@ int main(int argc, char** argv) {
                             edit->setPlayhead(f);
                             pump(40);
                             ++steps;
-                            const QVideoSink* k = shownSink();
-                            if (!k || !k->videoFrame().isValid())
+                            if (!shows())
                                 ++blank;
                             crossed = crossed ||
                                       edit->clipUnderPlayheadMap().value(QStringLiteral("source")).toString() !=
@@ -10116,8 +10168,7 @@ int main(int argc, char** argv) {
                             edit->setPlayhead(f);
                             pump(25);
                             ++steps;
-                            const QVideoSink* k = shownSink();
-                            if (!k || !k->videoFrame().isValid())
+                            if (!shows())
                                 ++blank;
                         }
                         report(crossed, "the scrub crosses a cut between two files");
@@ -10125,27 +10176,41 @@ int main(int argc, char** argv) {
                         if (blank)
                             std::fprintf(stderr, "    blank on %d of %d steps\n", blank, steps);
                         pump(400);
-                        const QVideoSink* k = shownSink();
-                        const auto shownUrl = [&] {
-                            for (const QString& name : {QStringLiteral("programDeckA"),
-                                                        QStringLiteral("programDeckB")})
-                                for (QQuickItem* d : collect(window->contentItem(), name))
-                                    if (d->isVisible())
-                                        return d->property("url").toString();
-                            return QString{};
+                        // The two shots are told apart by what is in them, at the same spot.
+                        const auto palette = [&] {
+                            QList<QColor> seen;
+                            const auto* v = viewer();
+                            for (int i = 1; v && i < 8; ++i)
+                                seen << v->colorAt(i / 8.0, 0.3);
+                            return seen;
                         };
-                        const QString back = shownUrl();
+                        const auto apart = [](const QList<QColor>& x, const QList<QColor>& y) {
+                            int sum = 0;
+                            for (int i = 0; i < x.size() && i < y.size(); ++i)
+                                sum += std::abs(x[i].red() - y[i].red()) +
+                                       std::abs(x[i].green() - y[i].green()) +
+                                       std::abs(x[i].blue() - y[i].blue());
+                            return sum;
+                        };
+                        edit->setPlayhead(cut - 12);
+                        pump(400);
+                        const auto* v = viewer();
+                        const bool on_first = v && v->frame() == cut - 12;
+                        const auto first_shot = palette();
                         edit->setPlayhead(cut + 6);
                         pump(500);
-                        const QString across = shownUrl();
-                        report(k && k->videoFrame().isValid() &&
-                                   back == QStringLiteral("file://") + firstSource &&
-                                   across == QStringLiteral("file://") + other,
+                        const bool on_second = v && v->frame() == cut + 6;
+                        const auto second_shot = palette();
+                        edit->setPlayhead(cut - 12);
+                        pump(400);
+                        report(on_first && on_second && first_shot.size() == 7 &&
+                                   apart(first_shot, second_shot) > 300 &&
+                                   apart(first_shot, palette()) < 60,
                                "and the picture shown is the shot under the playhead, either side");
-                        if (back != QStringLiteral("file://") + firstSource ||
-                            across != QStringLiteral("file://") + other)
-                            std::fprintf(stderr, "    before the cut %s, after it %s\n",
-                                         qPrintable(back), qPrintable(across));
+                        if (!on_first || !on_second || apart(first_shot, second_shot) <= 300)
+                            std::fprintf(stderr, "    frame %d, first %d second %d, %d apart\n",
+                                         v ? v->frame() : -1, on_first, on_second,
+                                         apart(first_shot, second_shot));
                         if (programOpened) {
                             workspace.closePanel(QStringLiteral("edit-program"));
                             settle();
@@ -10165,6 +10230,14 @@ int main(int argc, char** argv) {
                                                      c.toMap().value(QStringLiteral("id")).toString());
                                     break;
                                 }
+                            settle();
+                            for (QQuickItem* place :
+                                 collect(window->contentItem(), QStringLiteral("library-effects"))) {
+                                const QPointF at = place->mapToScene(
+                                    QPointF(place->width() / 2, place->height() / 2));
+                                post(QEvent::MouseButtonPress, at, Qt::LeftButton, Qt::LeftButton);
+                                post(QEvent::MouseButtonRelease, at, Qt::LeftButton, Qt::NoButton);
+                            }
                             settle();
                             // The list's own model, in order: the rows far down are not built
                             // until scrolled to, so the drawn ones cannot say.

@@ -3,6 +3,11 @@
 
 #include "edit.hpp"
 
+#include "deliver.hpp"
+#include "media.hpp"
+
+#include "editengine.hpp"
+
 #include <QCoreApplication>
 
 #include <QCursor>
@@ -11,9 +16,11 @@
 #include "assetcache.hpp"
 #include "clipart.hpp"
 #include "document.hpp"
+#include "editconvert.hpp"
 
 #include <QDateTime>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QTimer>
 
 #include <lcomp/filters.hpp>
@@ -27,15 +34,6 @@
 
 namespace munkicast::ui {
 namespace {
-
-QString to_qt(const ldoc::Id& id) {
-    return id.is_nil() ? QString{} : QString::fromStdString(id.to_string());
-}
-
-ldoc::Id from_qt(const QString& text) {
-    const auto parsed = lc::Ulid::parse(text.toStdString());
-    return parsed ? *parsed : ldoc::Id{};
-}
 
 /// One parameter as QML sees it.
 ///
@@ -87,6 +85,11 @@ QVariantMap clip_map(const ldoc::Clip& clip) {
         {QStringLiteral("duration"), static_cast<qlonglong>(clip.duration)},
         {QStringLiteral("sourceIn"), static_cast<qlonglong>(clip.source_in)},
         {QStringLiteral("gainDb"), clip.gain_db},
+        {QStringLiteral("enabled"), clip.enabled},
+        {QStringLiteral("linked"), !clip.link.is_nil()},
+        {QStringLiteral("color"), clip.color},
+        {QStringLiteral("generator"), QString::fromStdString(clip.generator)},
+        {QStringLiteral("speed"), clip.speed},
         {QStringLiteral("hasEffects"), clip.has_effects()},
         {QStringLiteral("effects"), effects_list(clip.effects)},
         {QStringLiteral("transition"),
@@ -133,7 +136,30 @@ Edit* Edit::create(QQmlEngine* engine, QJSEngine*) {
     return e;
 }
 
-Edit::Edit(QObject* parent) : QObject(parent) {}
+Edit::Edit(QObject* parent) : QObject(parent) {
+    connect(this, &Edit::changed, this, &Edit::feedEngine);
+    connect(this, &Edit::previewChanged, this, &Edit::feedEngine);
+    connect(this, &Edit::playheadChanged, this, [this] {
+        if (engine_)
+            engine_->show(playhead());
+    });
+    for (const auto signal : {&Edit::changed, &Edit::previewChanged, &Edit::playheadChanged,
+                              &Edit::selectionChanged})
+        connect(this, signal, this, &Edit::inspectorChanged);
+    // The mixer's strips are as much the tracks as they are the meters.
+    connect(this, &Edit::changed, this, &Edit::levelsChanged);
+    connect(this, &Edit::modeChanged, this, [this] {
+        if (engine_)
+            engine_->setVolume(monitor_muted_ ? 0.0 : monitor_volume_);
+    });
+}
+
+void Edit::touched() {
+    // Before the signal, not on hearing it: a QML binding hears a signal ahead of every
+    // connection made in C++, and would be handed the timeline as it was.
+    timeline_stale_ = true;
+    emit changed();
+}
 
 std::filesystem::path Edit::timelinesDir() const { return dir_ / "Timelines"; }
 
@@ -182,6 +208,13 @@ QVariantMap Edit::timeline() const {
     const ldoc::TimelineHistory* h = history();
     if (!h)
         return {};
+    // Several panels read this on every change and each read builds the whole tree, so it is
+    // built once per change. The playhead is not a change; it is put right on the way out.
+    if (!timeline_stale_) {
+        timeline_cache_[QStringLiteral("playhead")] =
+            static_cast<qlonglong>(h->document().playhead);
+        return timeline_cache_;
+    }
     const ldoc::Timeline& t = h->document();
 
     QVariantList tracks;
@@ -209,6 +242,9 @@ QVariantMap Edit::timeline() const {
             {QStringLiteral("solo"), track.solo},
             {QStringLiteral("patched"), track.patched},
             {QStringLiteral("armed"), track.armed},
+            {QStringLiteral("autoSelect"), track.auto_select},
+            {QStringLiteral("color"), track.color},
+            {QStringLiteral("height"), track.height},
             {QStringLiteral("gainDb"), track.gain_db},
             {QStringLiteral("pan"), track.pan},
             {QStringLiteral("audible"), t.audible(track)},
@@ -224,9 +260,11 @@ QVariantMap Edit::timeline() const {
                                    {QStringLiteral("color"), m.color}});
     }
 
-    return QVariantMap{
+    timeline_stale_ = false;
+    timeline_cache_ = QVariantMap{
         {QStringLiteral("id"), to_qt(t.id)},
         {QStringLiteral("name"), QString::fromStdString(t.name)},
+        {QStringLiteral("firstTimecode"), static_cast<qlonglong>(t.first_timecode)},
         {QStringLiteral("fps"), t.fps.hz()},
         {QStringLiteral("width"), t.width},
         {QStringLiteral("height"), t.height},
@@ -242,6 +280,7 @@ QVariantMap Edit::timeline() const {
         {QStringLiteral("markers"), markers},
         {QStringLiteral("masterGainDb"), t.master_gain_db},
     };
+    return timeline_cache_;
 }
 
 QVariantList Edit::timelines() const {
@@ -316,10 +355,13 @@ void Edit::setProject(const std::filesystem::path& dir) {
     bench_.clear();
     files_.clear();
     open_ = {};
-    selected_clip_ = {};
-    selected_track_ = {};
+    tabs_.clear();
+    nested_.clear();
+    copied_.clear();
+    preview_.reset();
+    setSelection({});
     dir_ = dir;
-    emit changed();
+    touched();
     emit listChanged();
     emit selectionChanged();
 }
@@ -343,19 +385,22 @@ QString Edit::createTimeline(const QString& name, int fpsNum, int fpsDen, int wi
     t.fps = ldoc::Fps{fpsNum, fpsDen};
     t.width = width;
     t.height = height;
+    // An hour in, as every editing room starts one: there is somewhere to put what comes
+    // before the programme, and a timecode can be told from a duration at a glance.
+    t.first_timecode = 3600 * static_cast<ldoc::Frame>(t.fps.hz() + 0.5);
     // At least one of each: a timeline with no tracks has nowhere to put the first clip, and
     // the operator would make one before doing anything. Video listed bottom-first.
     const auto add = [&](ldoc::TrackKind kind, const char* prefix, int count) {
         for (int i = 1; i <= std::clamp(count, 1, 32); ++i) {
             ldoc::Track track;
             track.id = ldoc::Id::generate();
-            track.name = std::format("{}{}", prefix, i);
+            track.name = std::format("{} {}", prefix, i);
             track.kind = kind;
             t.tracks.push_back(std::move(track));
         }
     };
-    add(ldoc::TrackKind::Video, "V", videoTracks);
-    add(ldoc::TrackKind::Audio, "A", audioTracks);
+    add(ldoc::TrackKind::Video, "Video", videoTracks);
+    add(ldoc::TrackKind::Audio, "Audio", audioTracks);
 
     const std::filesystem::path file = fileFor(t.name);
     files_[t.id] = file;
@@ -366,8 +411,12 @@ QString Edit::createTimeline(const QString& name, int fpsNum, int fpsDen, int wi
 
     const QString id = to_qt(t.id);
     bench_.open_timeline(std::move(t));
+    preview_.reset();
     open_ = from_qt(id);
-    emit changed();
+    tabs_.push_back(open_);
+    setSelection({});
+    emit playheadChanged();
+    touched();
     emit listChanged();
     return id;
 }
@@ -394,25 +443,92 @@ void Edit::openTimeline(const QString& path) {
         // ponytail: a copied .mtime keeps its id, so it opens as the original. Re-id on load if
         // operators start duplicating timelines in the file manager.
         if (!bench_.timeline(wanted)) {
+            bringHome(loaded->document);
             files_[wanted] = file;
             bench_.open_timeline(std::move(loaded->document));
         }
     }
+    pause();
+    preview_.reset();
     open_ = wanted;
-    selected_clip_ = {};
-    selected_track_ = {};
-    emit changed();
+    if (std::ranges::find(tabs_, wanted) == tabs_.end())
+        tabs_.push_back(wanted);
+    setSelection({});
+    touched();
     emit listChanged();
-    emit selectionChanged();
+    emit playheadChanged();
+}
+
+void Edit::bringHome(ldoc::Timeline& timeline) const {
+    if (dir_.empty())
+        return;
+    std::error_code none;
+    std::map<std::string, std::string> moved;
+    for (ldoc::Track& track : timeline.tracks)
+        for (ldoc::Clip& clip : track.clips) {
+            if (clip.source.empty())
+                continue;
+            const auto [at, fresh] = moved.try_emplace(clip.source, clip.source);
+            const std::filesystem::path was{clip.source};
+            if (fresh && !std::filesystem::exists(was, none)) {
+                // The longest end of the old path that names something in this project, down to
+                // a folder and a file. A name alone could be anybody's.
+                std::vector<std::filesystem::path> parts(was.begin(), was.end());
+                for (std::size_t from = 1; from + 2 <= parts.size(); ++from) {
+                    std::filesystem::path here = dir_;
+                    for (std::size_t i = from; i < parts.size(); ++i)
+                        here /= parts[i];
+                    if (std::filesystem::exists(here, none)) {
+                        at->second = here.string();
+                        break;
+                    }
+                }
+            }
+            clip.source = at->second;
+        }
+}
+
+bool Edit::offline(const QString& path) const {
+    // Asked from paint, once for every clip: a disk is not to be asked that often.
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    auto& [when, missing] = missing_[path];
+    if (now - when > 3000) {
+        when = now;
+        missing = !QFileInfo::exists(path);
+    }
+    return missing;
+}
+
+void Edit::relink(const QString& path) {
+    const ldoc::Clip* clip = inspectedClip(ldoc::TrackKind::Video);
+    if (!clip)
+        clip = inspectedClip(ldoc::TrackKind::Audio);
+    if (!clip || !clip->is_media() || path.isEmpty())
+        return;
+    const std::string was = clip->source;
+    const QFileInfo to(path);
+    apply("Relink clips", [&](ldoc::Timeline& t) -> ldoc::Edited {
+        // Every clip made from that file: they all lost it together.
+        for (ldoc::Track& track : t.tracks)
+            for (ldoc::Clip& c : track.clips)
+                if (c.source == was) {
+                    if (c.name == std::filesystem::path{was}.filename().string())
+                        c.name = to.fileName().toStdString();
+                    c.source = to.absoluteFilePath().toStdString();
+                }
+        return {};
+    });
 }
 
 void Edit::closeTimeline() {
+    pause();
+    preview_.reset();
+    std::erase(tabs_, open_);
     open_ = {};
-    selected_clip_ = {};
-    selected_track_ = {};
-    emit changed();
+    setSelection({});
+    touched();
     emit listChanged();
-    emit selectionChanged();
+    emit playheadChanged();
 }
 
 void Edit::saveAll() {
@@ -425,7 +541,7 @@ void Edit::saveAll() {
         if (write(h->document()))
             h->note_saved();
     }
-    emit changed();
+    touched();
 }
 
 void Edit::save() {
@@ -435,7 +551,7 @@ void Edit::save() {
     if (!write(h->document()))
         return;
     h->note_saved();
-    emit changed();
+    touched();
 }
 
 void Edit::run(const ldoc::TimelineCommand& command, const QString& gesture) {
@@ -448,19 +564,23 @@ void Edit::run(const ldoc::TimelineCommand& command, const QString& gesture) {
         emit notice(QString::fromStdString(applied.error()));
         return;
     }
-    emit changed();
+    settle();
 }
 
 void Edit::undo() {
     ldoc::TimelineHistory* h = history();
     if (!h)
         return;
+    // In the middle of a drag, undo is the drag: nothing has been made yet to take back.
+    if (preview_) {
+        cancelPreview();
+        return;
+    }
     if (const auto r = h->undo(); !r) {
         emit notice(QString::fromStdString(r.error()));
         return;
     }
-    emit changed();
-    emit selectionChanged();
+    settle();
 }
 
 void Edit::redo() {
@@ -471,8 +591,7 @@ void Edit::redo() {
         emit notice(QString::fromStdString(r.error()));
         return;
     }
-    emit changed();
-    emit selectionChanged();
+    settle();
 }
 
 void Edit::endGesture() {
@@ -484,20 +603,40 @@ void Edit::setPlayhead(int frame) {
     ldoc::TimelineHistory* h = history();
     if (!h)
         return;
+    const ldoc::Frame at = std::max(0, frame);
+    if (h->document().playhead == at)
+        return;
     // Not a command: where the operator is looking is not something they undo, and a stack full
     // of cursor moves is one that cannot reach the edit underneath them. Written straight to
     // the document, which is why `SubHistory` exposes it as the one mutable piece.
-    const_cast<ldoc::Timeline&>(h->document()).playhead = std::max(0, frame);
-    emit changed();
+    const_cast<ldoc::Timeline&>(h->document()).playhead = at;
+    if (preview_)
+        preview_->playhead = at;
+    emit playheadChanged();
+}
+
+int Edit::playhead() const {
+    const ldoc::TimelineHistory* h = history();
+    return h ? static_cast<int>(h->document().playhead) : 0;
+}
+
+double Edit::fps() const {
+    const ldoc::TimelineHistory* h = history();
+    return h ? h->document().fps.hz() : 30.0;
 }
 
 QString Edit::timecode(int frame) const {
     const ldoc::TimelineHistory* h = history();
-    const double fps = h ? h->document().fps.hz() : 30.0;
-    if (fps <= 0.0)
+    const ldoc::Frame first = h ? h->document().first_timecode : 0;
+    return durationCode(static_cast<int>(std::max(0, frame) + first));
+}
+
+QString Edit::durationCode(int frame) const {
+    const double rate = fps();
+    if (rate <= 0.0)
         return QStringLiteral("00:00:00:00");
     const auto f = static_cast<qint64>(std::max(0, frame));
-    const auto per = static_cast<qint64>(fps + 0.5);
+    const auto per = static_cast<qint64>(rate + 0.5);
     const qint64 total = f / per;
     return QStringLiteral("%1:%2:%3:%4")
         .arg(total / 3600, 2, 10, QLatin1Char('0'))
@@ -523,19 +662,8 @@ void Edit::addTrack(const QString& kind) {
     ldoc::Track track;
     track.id = ldoc::Id::generate();
     track.kind = audio ? ldoc::TrackKind::Audio : ldoc::TrackKind::Video;
-    track.name = (audio ? "A" : "V") + std::to_string(n + 1);
+    track.name = (audio ? "Audio " : "Video ") + std::to_string(n + 1);
     run(ldoc::AddTrack{std::move(track), h->document().tracks.size()});
-}
-
-QVariantMap Edit::clipAt(const QString& trackId, int frame) const {
-    const ldoc::TimelineHistory* h = history();
-    if (!h)
-        return {};
-    const ldoc::Track* track = h->document().track(from_qt(trackId));
-    if (!track)
-        return {};
-    const ldoc::Clip* clip = track->clip_at(frame);
-    return clip ? clip_map(*clip) : QVariantMap{};
 }
 
 QString Edit::clipArt(const QString& source, bool audio) const {
@@ -558,47 +686,17 @@ int Edit::sourceFrames(const QString& source) const {
     if (fps <= 0.0)
         return 0;
 
-    // The artwork pass measures the file as a side effect of drawing it, which is free once
-    // it has run. Until it has, ask ffprobe: a file whose length is not known yet is a file
-    // the Source viewer says is zero frames long, and a zero-length range cannot be marked,
-    // dragged or inserted. That made opening a clip and immediately dragging it impossible
-    // for as long as the thumbnails took.
-    double seconds = art_ ? art_->duration(source) : 0.0;
-    if (seconds <= 0.0)
-        seconds = probe_asset(source).duration;
-    return seconds > 0.0 ? static_cast<int>(seconds * fps) : 0;
+    return static_cast<int>(seconds(source) * fps);
 }
 
-void Edit::selectClip(const QString& trackId, const QString& clipId) {
-    selected_track_ = from_qt(trackId);
-    selected_clip_ = from_qt(clipId);
-    emit selectionChanged();
-    emit changed(); // the panel draws the selection
-}
-
-void Edit::moveSelectedClip(int start) {
-    if (selected_clip_.is_nil())
-        return;
-    // One gesture per clip, so a drag across fifty frames is one undo step and two separate
-    // drags of the same clip are two.
-    run(ldoc::MoveClip{selected_track_, selected_clip_, std::max(0, start), ldoc::Id{}},
-        QStringLiteral("clip.move:%1").arg(to_qt(selected_clip_)));
+void Edit::selectClip(const QString&, const QString& clipId) {
+    const ldoc::Id clip = from_qt(clipId);
+    setSelection(clip.is_nil() ? std::vector<ldoc::Id>{} : withLinked({clip}));
 }
 
 void Edit::removeSelectedClip() {
-    if (selected_clip_.is_nil())
-        return;
-    run(ldoc::RemoveClip{selected_track_, selected_clip_});
-    selected_clip_ = {};
-    emit selectionChanged();
-}
-
-void Edit::splitAtPlayhead() {
-    const ldoc::TimelineHistory* h = history();
-    if (!h || selected_clip_.is_nil())
-        return;
-    run(ldoc::SplitClip{selected_track_, selected_clip_, h->document().playhead,
-                        ldoc::Id::generate()});
+    if (!selection_.empty())
+        apply("Lift", [this](ldoc::Timeline& t) { return ldoc::lift(t, selection_); });
 }
 
 void Edit::appendMedia(const QString& path, const QString& trackId) {
@@ -618,7 +716,7 @@ void Edit::appendMedia(const QString& path, const QString& trackId) {
     // The length is the file's own, in this timeline's frames. A file that cannot be probed
     // gets five seconds rather than nothing: a clip of unknown length is still an edit the
     // operator can trim, and a refusal here would stop them working over a probe failure.
-    const double seconds = probe_asset(path).duration;
+    const double seconds = probed(path).duration;
     const double fps = h->document().fps.hz();
     const auto frames = static_cast<ldoc::Frame>(
         seconds > 0.0 ? seconds * fps : 5.0 * fps);
@@ -632,20 +730,6 @@ void Edit::appendMedia(const QString& path, const QString& trackId) {
     clip.start = track->clips.empty() ? 0 : track->clips.back().end();
     clip.duration = std::max<ldoc::Frame>(1, frames);
     run(ldoc::AddClip{track->id, std::move(clip)});
-}
-
-void Edit::setClipGain(double db) {
-    if (selected_clip_.is_nil())
-        return;
-    const ldoc::TimelineHistory* h = history();
-    if (!h)
-        return;
-    const ldoc::Track* track = h->document().track(selected_track_);
-    const ldoc::Clip* clip = track ? track->clip(selected_clip_) : nullptr;
-    if (!clip)
-        return;
-    // SetClip carries the whole value, so the name has to come along or it would be cleared.
-    run(ldoc::SetClip{selected_track_, selected_clip_, clip->name, db, clip->effects});
 }
 
 QVariantMap Edit::clipUnderPlayheadMap() const {
@@ -711,21 +795,6 @@ QVariantMap Edit::clipUnderPlayheadMap() const {
 
 // ---- track headers -----------------------------------------------------------------------
 
-namespace {
-
-/// `SetTrack` carrying a track's current value, for a caller to change one field of.
-///
-/// Every setter needs all nine fields, and spelling them out at each call site is how one of
-/// them ends up quietly reset when a tenth is added -- which is exactly what happened when pan
-/// and automation arrived.
-[[nodiscard]] ldoc::SetTrack track_as_is(const ldoc::Track& t) {
-    return ldoc::SetTrack{t.id,    t.name, t.enabled,    t.locked,  t.muted,
-                          t.solo,  t.gain_db, t.pan,     t.automation,
-                          t.patched, t.armed};
-}
-
-} // namespace
-
 void Edit::toggleTrack(const QString& trackId, const QString& flag) {
     const ldoc::TimelineHistory* h = history();
     if (!h)
@@ -749,6 +818,8 @@ void Edit::toggleTrack(const QString& trackId, const QString& flag) {
         edit.patched = !track->patched;
     else if (flag == QLatin1String("armed"))
         edit.armed = !track->armed;
+    else if (flag == QLatin1String("autoSelect"))
+        edit.auto_select = !track->auto_select;
     else
         return;
     run(edit);
@@ -808,13 +879,7 @@ void Edit::renameTrack(const QString& trackId, const QString& name) {
 }
 
 void Edit::removeTrack(const QString& trackId) {
-    const ldoc::Id id = from_qt(trackId);
-    if (id == selected_track_) {
-        selected_clip_ = {};
-        selected_track_ = {};
-        emit selectionChanged();
-    }
-    run(ldoc::RemoveTrack{id});
+    run(ldoc::RemoveTrack{from_qt(trackId)});
 }
 
 void Edit::setMasterGain(double db) {
@@ -828,126 +893,15 @@ double Edit::masterGain() const {
 
 // ---- edit operations ---------------------------------------------------------------------
 
-void Edit::trimSelectedClip(int frame, bool head) {
-    const ldoc::TimelineHistory* h = history();
-    if (!h || selected_clip_.is_nil())
-        return;
-    const ldoc::Track* track = h->document().track(selected_track_);
-    const ldoc::Clip* clip = track ? track->clip(selected_clip_) : nullptr;
-    if (!clip)
-        return;
-
-    ldoc::TrimClip edit{selected_track_, selected_clip_, clip->start, clip->duration,
-                        clip->source_in};
-    if (head) {
-        // The media window moves with the edge, so the picture under the cursor stays still
-        // rather than sliding as the clip is trimmed.
-        const ldoc::Frame at = std::clamp<ldoc::Frame>(frame, 0, clip->end() - 1);
-        const ldoc::Frame delta = at - clip->start;
-        if (clip->source_in + delta < 0)
-            return;
-        edit.start = at;
-        edit.duration = clip->end() - at;
-        edit.source_in = clip->source_in + delta;
-    } else {
-        const ldoc::Frame at = std::max<ldoc::Frame>(frame, clip->start + 1);
-        edit.duration = at - clip->start;
-    }
-    run(edit, QStringLiteral("clip.trim:%1").arg(to_qt(selected_clip_)));
-}
-
 void Edit::rippleDeleteSelectedClip() {
-    const ldoc::TimelineHistory* h = history();
-    if (!h || selected_clip_.is_nil())
-        return;
-    const ldoc::Track* track = h->document().track(selected_track_);
-    const ldoc::Clip* clip = track ? track->clip(selected_clip_) : nullptr;
-    if (!clip)
-        return;
-
-    // Remove, then pull everything after it back by its length. One batch, so it is one undo
-    // step: an operator who ripples a clip out means the whole move, not half of it.
-    const ldoc::Frame gap = clip->duration;
-    const ldoc::Frame from = clip->start;
-    std::vector<ldoc::TimelineCommand> steps{ldoc::RemoveClip{selected_track_, selected_clip_}};
-    for (const ldoc::Clip& later : track->clips) {
-        if (later.start > from)
-            steps.push_back(ldoc::MoveClip{selected_track_, later.id, later.start - gap,
-                                           ldoc::Id{}});
-    }
-    const std::string name = clip->name;
-    selected_clip_ = {};
-    emit selectionChanged();
-    run(ldoc::make_timeline_batch(std::move(steps), std::format("Ripple delete '{}'", name)));
-}
-
-void Edit::slipSelectedClip(int byFrames) {
-    const ldoc::TimelineHistory* h = history();
-    if (!h || selected_clip_.is_nil() || byFrames == 0)
-        return;
-    const ldoc::Track* track = h->document().track(selected_track_);
-    const ldoc::Clip* clip = track ? track->clip(selected_clip_) : nullptr;
-    if (!clip)
-        return;
-    // The clip stays where it is and shows different media: start and duration are untouched,
-    // only the window into the file moves.
-    const ldoc::Frame source_in = clip->source_in + byFrames;
-    if (source_in < 0)
-        return;
-    run(ldoc::TrimClip{selected_track_, selected_clip_, clip->start, clip->duration, source_in},
-        QStringLiteral("clip.slip:%1").arg(to_qt(selected_clip_)));
+    if (!selection_.empty())
+        apply("Ripple delete",
+              [this](ldoc::Timeline& t) { return ldoc::ripple_delete(t, selection_); });
 }
 
 void Edit::razorAtPlayhead() {
-    const ldoc::TimelineHistory* h = history();
-    if (!h)
-        return;
-    const ldoc::Frame at = h->document().playhead;
-
-    // Every unlocked track at once, which is what a razor across a sequence means. One batch,
-    // so the whole cut is one undo step.
-    std::vector<ldoc::TimelineCommand> steps;
-    for (const ldoc::Track& track : h->document().tracks) {
-        if (track.locked)
-            continue;
-        const ldoc::Clip* clip = track.clip_at(at);
-        if (!clip || clip->start == at)
-            continue;
-        steps.push_back(ldoc::SplitClip{track.id, clip->id, at, ldoc::Id::generate()});
-    }
-    if (steps.empty()) {
-        emit notice(tr("There is nothing to cut at the playhead."));
-        return;
-    }
-    run(ldoc::make_timeline_batch(std::move(steps), "Cut at the playhead"));
-}
-
-void Edit::setTransition(const QString& kind, int frames, const QString& align) {
-    if (selected_clip_.is_nil())
-        return;
-    const auto parsed = ldoc::transition_kind_from_string(kind.toStdString());
-    if (!parsed) {
-        emit notice(tr("There is no transition called '%1'.").arg(kind));
-        return;
-    }
-    // An empty alignment keeps whatever the clip already has, so changing a dissolve's length
-    // from the properties panel does not quietly re-centre one the operator moved.
-    auto how = ldoc::TransitionAlign::Centre;
-    if (align.isEmpty()) {
-        const ldoc::TimelineHistory* h = history();
-        const ldoc::Track* track = h ? h->document().track(selected_track_) : nullptr;
-        const ldoc::Clip* clip = track ? track->clip(selected_clip_) : nullptr;
-        if (clip)
-            how = clip->transition.align;
-    } else if (const auto parsed_align =
-                   ldoc::transition_align_from_string(align.toStdString())) {
-        how = *parsed_align;
-    } else {
-        emit notice(tr("There is no transition alignment called '%1'.").arg(align));
-        return;
-    }
-    run(ldoc::SetTransition{selected_track_, selected_clip_,
-                            ldoc::Transition{*parsed, std::max(0, frames), how}});
+    apply("Cut at the playhead",
+          [at = playhead()](ldoc::Timeline& t) { return ldoc::split(t, at); });
 }
 
 QVariantMap Edit::sourceMap() const {
@@ -960,6 +914,7 @@ QVariantMap Edit::sourceMap() const {
     return QVariantMap{
         {QStringLiteral("path"), source_path_},
         {QStringLiteral("name"), QFileInfo(source_path_).fileName()},
+        {QStringLiteral("fps"), fps},
         {QStringLiteral("frames"), frames},
         {QStringLiteral("in"), static_cast<qlonglong>(source_in_)},
         {QStringLiteral("out"), static_cast<qlonglong>(out)},
@@ -975,6 +930,7 @@ void Edit::openSource(const QString& path) {
     source_path_ = path;
     source_in_ = 0;
     source_out_ = 0;
+    source_position_ = 0;
     // Asking for the artwork is also what measures the file, and `sourceMap` needs that
     // length to know where the out point is.
     if (art_) {
@@ -1004,140 +960,22 @@ void Edit::setSourceOut(int frame) {
     emit sourceChanged();
 }
 
-void Edit::clearSourceRange() {
-    source_in_ = 0;
+void Edit::clearSourceOut() {
     source_out_ = 0;
     emit sourceChanged();
 }
 
-/// Lay a clip onto one track, recording over what is there or pushing it along.
-///
-/// Shared by the Source viewer's insert and overwrite buttons and by a drop onto the
-/// timeline, because they are the same edit reached two ways -- and when they were written
-/// twice, only one of them got the overwrite semantics right.
-std::vector<ldoc::TimelineCommand> Edit::placeOnTrack(const ldoc::Track& track,
-                                                      const QString& path, ldoc::Frame at,
-                                                      ldoc::Frame source_in,
-                                                      ldoc::Frame length, bool overwrite) {
-    std::vector<ldoc::TimelineCommand> steps;
-    if (overwrite) {
-        // EDL record semantics: what is under the new clip is trimmed and split, not
-        // removed. Removing it was the first version of this and it was plain data loss --
-        // laying a two-second clip over the middle of a five-minute take deleted the take.
-        for (const ldoc::Clip& existing : track.clips) {
-            const ldoc::Frame from = existing.start;
-            const ldoc::Frame to = existing.end();
-            if (to <= at || from >= at + length)
-                continue; // untouched
-
-            const bool keeps_head = from < at;
-            const bool keeps_tail = to > at + length;
-
-            if (keeps_head && keeps_tail) {
-                // The new clip lands inside it: cut at both edges and drop the middle.
-                // Split first, so the right-hand piece exists to be split again.
-                const ldoc::Id middle = ldoc::Id::generate();
-                steps.push_back(ldoc::SplitClip{track.id, existing.id, at, middle});
-                const ldoc::Id rest = ldoc::Id::generate();
-                steps.push_back(ldoc::SplitClip{track.id, middle, at + length, rest});
-                steps.push_back(ldoc::RemoveClip{track.id, middle});
-            } else if (keeps_head) {
-                // Overlapped on its tail: shorten it to where the new clip starts.
-                steps.push_back(
-                    ldoc::TrimClip{track.id, existing.id, from, at - from, existing.source_in});
-            } else if (keeps_tail) {
-                // Overlapped on its head: move its start forward, and move the media window
-                // with it so the picture does not slide.
-                const ldoc::Frame cut = at + length;
-                steps.push_back(ldoc::TrimClip{track.id, existing.id, cut, to - cut,
-                                               existing.source_in + (cut - from)});
-            } else {
-                // Covered completely. The only case where a clip goes.
-                steps.push_back(ldoc::RemoveClip{track.id, existing.id});
-            }
-        }
-    } else {
-        // Insert: push everything from here on back by the new clip's length.
-        for (const ldoc::Clip& later : track.clips) {
-            if (later.start >= at)
-                steps.push_back(
-                    ldoc::MoveClip{track.id, later.id, later.start + length, ldoc::Id{}});
-        }
-    }
-
-    ldoc::Clip clip;
-    clip.id = ldoc::Id::generate();
-    clip.source = path.toStdString();
-    clip.name = QFileInfo(path).fileName().toStdString();
-    clip.start = at;
-    clip.duration = length;
-    clip.source_in = source_in;
-    steps.push_back(ldoc::AddClip{track.id, std::move(clip)});
-    return steps;
+void Edit::setSourcePosition(int frame) {
+    if (frame == source_position_)
+        return;
+    source_position_ = std::max(0, frame);
+    emit sourcePositionChanged();
 }
 
-void Edit::insertSourceRange(bool overwrite) {
-    const ldoc::TimelineHistory* h = history();
-    if (!h) {
-        emit notice(tr("Open a timeline first."));
-        return;
-    }
-    if (source_path_.isEmpty()) {
-        emit notice(tr("Open a file in the Source viewer first."));
-        return;
-    }
-
-    const ldoc::Timeline& t = h->document();
-    const int frames = sourceFrames(source_path_);
-    const ldoc::Frame out = source_out_ > source_in_ ? source_out_ : frames;
-    const ldoc::Frame length = out - source_in_;
-    if (length <= 0) {
-        emit notice(tr("That range is empty."));
-        return;
-    }
-
-    const Probe probed = probe_asset(source_path_);
-    const bool has_video = !probed.size.isEmpty();
-    const ldoc::Track* video = nullptr;
-    const ldoc::Track* audio = nullptr;
-    // The source patch decides where it lands, which is what the V1/A1 badges on the track
-    // heads are for. A patched track that is locked is still skipped: locked means locked.
-    for (const ldoc::Track& track : t.tracks) {
-        if (track.locked || !track.patched)
-            continue;
-        if (!video && track.kind == ldoc::TrackKind::Video)
-            video = &track;
-        if (!audio && track.kind == ldoc::TrackKind::Audio)
-            audio = &track;
-    }
-    if ((has_video && !video) && !audio) {
-        emit notice(tr("There is no unlocked track to put that on."));
-        return;
-    }
-
-    const ldoc::Frame at = t.playhead;
-    std::vector<ldoc::TimelineCommand> steps;
-    const auto lay_down = [&](const ldoc::Track* track) {
-        if (!track)
-            return;
-        auto part = placeOnTrack(*track, source_path_, at, source_in_, length, overwrite);
-        steps.insert(steps.end(), std::make_move_iterator(part.begin()),
-                     std::make_move_iterator(part.end()));
-    };
-
-    if (has_video)
-        lay_down(video);
-    if (!probed.audio_codec.isEmpty())
-        lay_down(audio);
-
-    if (steps.empty()) {
-        emit notice(tr("There is no unlocked track to put that on."));
-        return;
-    }
-    run(ldoc::make_timeline_batch(
-        std::move(steps),
-        std::format("{} '{}'", overwrite ? "Overwrite" : "Insert",
-                    QFileInfo(source_path_).fileName().toStdString())));
+void Edit::clearSourceRange() {
+    source_in_ = 0;
+    source_out_ = 0;
+    emit sourceChanged();
 }
 
 QVariantMap Edit::dragPayload() const {
@@ -1160,11 +998,11 @@ void Edit::beginSourceDrag(bool video, bool audio) {
     if (out <= source_in_)
         return;
 
-    const Probe probed = probe_asset(source_path_);
+    const Probe& probe = probed(source_path_);
     // Only offer the halves the file actually has: dragging "audio only" from a silent file
     // would put an empty clip on an audio track, which is a lie about what is in the edit.
-    const bool wants_video = video && !probed.size.isEmpty();
-    const bool wants_audio = audio && !probed.audio_codec.isEmpty();
+    const bool wants_video = video && !probe.size.isEmpty();
+    const bool wants_audio = audio && !probe.audio_codec.isEmpty();
     if (!wants_video && !wants_audio)
         return;
 
@@ -1182,14 +1020,14 @@ void Edit::beginFileDrag(const QString& path) {
     if (path.isEmpty() || path == drag_path_)
         return;
     const int frames = sourceFrames(path);
-    const Probe probed = probe_asset(path);
-    if (frames <= 0 || (probed.size.isEmpty() && probed.audio_codec.isEmpty()))
+    const Probe& probe = probed(path);
+    if (frames <= 0 || (probe.size.isEmpty() && probe.audio_codec.isEmpty()))
         return;
     drag_path_ = path;
     drag_in_ = 0;
     drag_out_ = frames;
-    drag_video_ = !probed.size.isEmpty();
-    drag_audio_ = !probed.audio_codec.isEmpty();
+    drag_video_ = !probe.size.isEmpty();
+    drag_audio_ = !probe.audio_codec.isEmpty();
     emit dragPayloadChanged();
 }
 
@@ -1203,66 +1041,31 @@ void Edit::cancelSourceDrag() {
 }
 
 bool Edit::dropOnTimeline(const QString& trackId, int frame, bool overwrite) {
-    const ldoc::TimelineHistory* h = history();
-    if (!h || drag_path_.isEmpty())
+    const ldoc::Timeline* t = current();
+    if (!t || drag_path_.isEmpty())
         return false;
-
-    const ldoc::Timeline& t = h->document();
-    const ldoc::Track* dropped_on = t.track(from_qt(trackId));
-    if (!dropped_on) {
-        cancelSourceDrag();
-        return false;
-    }
-    if (dropped_on->locked) {
-        emit notice(tr("Track '%1' is locked.")
-                        .arg(QString::fromStdString(dropped_on->name)));
-        cancelSourceDrag();
-        return false;
-    }
-
-    const ldoc::Frame at = std::max<ldoc::Frame>(0, frame);
+    const ldoc::Id track = from_qt(trackId);
+    const ldoc::Frame at = std::max(0, frame);
     const ldoc::Frame length = drag_out_ - drag_in_;
-
-    // The track it was dropped on takes its own half; the other half goes to the first
-    // unlocked track of the other kind. Dropping video onto V2 and having its audio appear
-    // on A1 is what every editor expects, and leaving the sound behind is not.
-    const bool dropped_video = dropped_on->kind == ldoc::TrackKind::Video;
-    const ldoc::Track* other = nullptr;
-    if ((dropped_video && drag_audio_ && drag_video_) ||
-        (!dropped_video && drag_video_ && drag_audio_)) {
-        for (const ldoc::Track& track : t.tracks) {
-            if (track.locked || track.kind == dropped_on->kind)
-                continue;
-            other = &track;
-            break;
-        }
-    }
-
-    std::vector<ldoc::TimelineCommand> steps;
-    const auto lay_down = [&](const ldoc::Track* track) {
-        if (!track)
-            return;
-        auto part = placeOnTrack(*track, drag_path_, at, drag_in_, length, overwrite);
-        steps.insert(steps.end(), std::make_move_iterator(part.begin()),
-                     std::make_move_iterator(part.end()));
-    };
-
-    // Only lay on the track under the pointer when that kind was being dragged at all.
-    if ((dropped_video && drag_video_) || (!dropped_video && drag_audio_))
-        lay_down(dropped_on);
-    lay_down(other);
-
-    const QString name = QFileInfo(drag_path_).fileName();
+    const std::string name = QFileInfo(drag_path_).fileName().toStdString();
+    const bool made = apply(
+        std::format("{} '{}'", overwrite ? "Overwrite" : "Insert", name),
+        [&](ldoc::Timeline& next) -> ldoc::Edited {
+            const ldoc::Track* over = next.track(track);
+            if (!over)
+                return std::unexpected("there is no such track");
+            if (over->locked)
+                return std::unexpected(std::format("track '{}' is locked", over->name));
+            auto placements = dragPlacements(next, track, at);
+            if (placements.empty())
+                return std::unexpected(std::format(
+                    "that cannot go on {} track",
+                    over->kind == ldoc::TrackKind::Video ? "a video" : "an audio"));
+            return overwrite ? ldoc::overwrite(next, std::move(placements))
+                             : ldoc::insert(next, at, length, std::move(placements));
+        });
     cancelSourceDrag();
-    if (steps.empty()) {
-        emit notice(tr("That cannot go on a %1 track.")
-                        .arg(dropped_video ? tr("video") : tr("audio")));
-        return false;
-    }
-    run(ldoc::make_timeline_batch(std::move(steps),
-                                  std::format("{} '{}'", overwrite ? "Overwrite" : "Insert",
-                                              name.toStdString())));
-    return true;
+    return made;
 }
 
 void Edit::addClipEffect(const QString& type) {
@@ -1288,81 +1091,85 @@ void Edit::addClipEffect(const QString& type) {
                       std::move(effects)});
 }
 
-void Edit::removeClipEffect(const QString& id) {
-    const ldoc::Clip* clip = selectedClip_();
-    if (!clip)
-        return;
+void Edit::changeEffects(const QString& id, const std::function<bool(std::vector<ldoc::Effect>&,
+                                                                    std::size_t)>& change,
+                         const QString& gesture) {
+    const ldoc::Timeline* t = current();
     const ldoc::Id wanted = from_qt(id);
-    std::vector<ldoc::Effect> effects;
-    for (const ldoc::Effect& e : clip->effects) {
-        if (e.id != wanted)
-            effects.push_back(e);
-    }
-    if (effects.size() == clip->effects.size())
+    if (!t || wanted.is_nil())
         return;
-    run(ldoc::SetClip{selected_track_, selected_clip_, clip->name, clip->gain_db,
-                      std::move(effects)});
+    // Found by the effect, not by what is selected: the inspector shows the sound's effects
+    // while it is the picture that is picked.
+    for (const ldoc::Track& track : t->tracks)
+        for (const ldoc::Clip& clip : track.clips)
+            for (std::size_t i = 0; i < clip.effects.size(); ++i) {
+                if (clip.effects[i].id != wanted)
+                    continue;
+                if (track.locked) {
+                    emit notice(
+                        tr("Track '%1' is locked.").arg(QString::fromStdString(track.name)));
+                    return;
+                }
+                std::vector<ldoc::Effect> effects = clip.effects;
+                if (change(effects, i))
+                    run(ldoc::SetClip{track.id, clip.id, clip.name, clip.gain_db,
+                                      std::move(effects)},
+                        gesture);
+                return;
+            }
+}
+
+void Edit::removeClipEffect(const QString& id) {
+    changeEffects(id, [](std::vector<ldoc::Effect>& all, std::size_t at) {
+        all.erase(all.begin() + std::ptrdiff_t(at));
+        return true;
+    });
 }
 
 void Edit::toggleClipEffect(const QString& id) {
-    const ldoc::Clip* clip = selectedClip_();
-    if (!clip)
-        return;
-    const ldoc::Id wanted = from_qt(id);
-    std::vector<ldoc::Effect> effects = clip->effects;
-    bool hit = false;
-    for (ldoc::Effect& e : effects) {
-        if (e.id == wanted) {
-            e.enabled = !e.enabled;
-            hit = true;
-        }
-    }
-    if (!hit)
-        return;
-    run(ldoc::SetClip{selected_track_, selected_clip_, clip->name, clip->gain_db,
-                      std::move(effects)});
+    changeEffects(id, [](std::vector<ldoc::Effect>& all, std::size_t at) {
+        all[at].enabled = !all[at].enabled;
+        return true;
+    });
 }
 
-void Edit::setClipEffectParam(const QString& id, const QString& key,
-                               const QVariant& value) {
-    const ldoc::Clip* clip = selectedClip_();
-    if (!clip || key.isEmpty())
-        return;
-    const ldoc::Id wanted = from_qt(id);
+void Edit::moveClipEffect(const QString& id, int by) {
+    changeEffects(id, [by](std::vector<ldoc::Effect>& all, std::size_t at) {
+        const auto to = std::ptrdiff_t(at) + by;
+        if (to < 0 || to >= std::ptrdiff_t(all.size()))
+            return false;
+        std::swap(all[at], all[std::size_t(to)]);
+        return true;
+    });
+}
 
-    std::vector<ldoc::Effect> effects = clip->effects;
-    bool hit = false;
-    for (ldoc::Effect& e : effects) {
-        if (e.id != wanted)
-            continue;
-        hit = true;
-        const std::string k = key.toStdString();
+void Edit::setClipEffectParam(const QString& id, const QString& key, const QVariant& value) {
+    if (key.isEmpty())
+        return;
+    // Coalesced per effect and key, so dragging a slider is one undo step rather than one
+    // per pixel -- the same rule every other continuous control here follows.
+    changeEffects(id, [&](std::vector<ldoc::Effect>& all, std::size_t at) {
+        ldoc::ParamValue& to = all[at].params[key.toStdString()];
         switch (value.typeId()) {
         case QMetaType::Bool:
-            e.params[k] = value.toBool();
+            to = value.toBool();
             break;
         case QMetaType::Int:
         case QMetaType::UInt:
         case QMetaType::LongLong:
         case QMetaType::ULongLong:
-            e.params[k] = static_cast<std::int64_t>(value.toLongLong());
+            to = static_cast<std::int64_t>(value.toLongLong());
             break;
         case QMetaType::Double:
         case QMetaType::Float:
-            e.params[k] = value.toDouble();
+            to = value.toDouble();
             break;
         default:
-            e.params[k] = value.toString().toStdString();
+            to = value.toString().toStdString();
             break;
         }
-    }
-    if (!hit)
-        return;
-    // Coalesced per effect and key, so dragging a slider is one undo step rather than one
-    // per pixel -- the same rule every other continuous control here follows.
-    run(ldoc::SetClip{selected_track_, selected_clip_, clip->name, clip->gain_db,
-                      std::move(effects)},
-        QStringLiteral("clip.effect:%1:%2").arg(id, key));
+        return true;
+    }, QStringLiteral("clip.effect:%1:%2").arg(id, key));
 }
 
 const ldoc::Clip* Edit::selectedClip_() const {
@@ -1411,17 +1218,6 @@ void Edit::clearRange() {
     run(ldoc::SetTimelineRange{std::nullopt, std::nullopt});
 }
 
-void Edit::addMarkerAtPlayhead() {
-    const ldoc::TimelineHistory* h = history();
-    if (!h)
-        return;
-    ldoc::Marker m;
-    m.id = ldoc::Id::generate();
-    m.at = h->document().playhead;
-    m.name = tr("Marker").toStdString();
-    run(ldoc::AddMarker{std::move(m)});
-}
-
 // ---- transport ---------------------------------------------------------------------------
 
 void Edit::setRate(double rate) {
@@ -1433,13 +1229,23 @@ void Edit::setRate(double rate) {
     }
     rate_ = rate;
     if (rate_ == 0.0) {
+        play_range_.reset();
         if (transport_)
             transport_->stop();
+        meters_.clear();
+        if (engine_)
+            engine_->run(h->document().playhead, 0.0);
+        // A dynamic trim is over when the picture stops, and that is when it is made.
+        if (trimming_from_) {
+            trimming_from_.reset();
+            commitPreview();
+        }
     } else {
         // Where and when this run started, so the playhead is computed from the clock rather
         // than accumulated from timer ticks -- which drift, and drift more under load.
         started_frame_ = h->document().playhead;
         started_ms_ = QDateTime::currentMSecsSinceEpoch();
+        engine()->run(started_frame_, rate_);
         if (!transport_) {
             transport_ = new QTimer(this);
             // Faster than any timeline's frame rate, so the playhead lands on the right frame
@@ -1464,27 +1270,51 @@ void Edit::tick() {
         return;
 
     const double elapsed = (QDateTime::currentMSecsSinceEpoch() - started_ms_) / 1000.0;
-    auto at = static_cast<ldoc::Frame>(started_frame_ + elapsed * fps * rate_);
+    auto at = static_cast<ldoc::Frame>(std::floor(
+        static_cast<double>(started_frame_) + elapsed * fps * rate_ + 1e-6));
 
-    // Playback stops at the end, and at the out point when a range is set: an operator who
-    // marked a range is reviewing it, and running past it is not what they asked for.
-    const ldoc::Frame last = t.out_point ? *t.out_point : t.duration();
-    if (at >= last && rate_ > 0.0) {
-        at = last;
-        setRate(0.0);
+    if (trimming_from_) {
+        // What is selected follows the playhead for as long as it runs.
+        const ldoc::Frame by = at - *trimming_from_;
+        preview("Dynamic trim", [&](ldoc::Timeline& n) -> ldoc::Edited {
+            if (!edges_.empty())
+                return moveEdges(n, edges_, by, tool_ == QLatin1String("trim"));
+            const auto went = slide_mode_ ? ldoc::slide(n, selection_, by, mediaLength())
+                                          : ldoc::slip(n, selection_, by, mediaLength());
+            if (!went)
+                return std::unexpected(went.error());
+            return {};
+        });
+        setPlayhead(static_cast<int>(std::max<ldoc::Frame>(at, 0)));
+        return;
     }
-    const ldoc::Frame first = t.in_point.value_or(0);
-    if (at <= first && rate_ < 0.0) {
-        at = first;
+
+    // Playback stops at the end of what was asked for: the range being played, or the
+    // timeline. Looping goes round again from where that began.
+    const ldoc::Frame first = play_range_ ? play_range_->first : 0;
+    const ldoc::Frame last = play_range_ ? play_range_->second : t.duration();
+    if ((at >= last && rate_ > 0.0) || (at <= first && rate_ < 0.0)) {
+        if (looping_ && last > first) {
+            const auto range = play_range_;
+            setPlayhead(static_cast<int>(rate_ > 0.0 ? first : last));
+            setRate(rate_);
+            play_range_ = range;
+            return;
+        }
+        at = rate_ > 0.0 ? last : first;
         setRate(0.0);
     }
     setPlayhead(static_cast<int>(std::max<ldoc::Frame>(at, 0)));
-    emit levelsChanged();
+    readMeters();
 }
 
 void Edit::play() {
-    if (rate_ == 0.0)
-        setRate(1.0);
+    if (rate_ != 0.0)
+        return;
+    // From the end it can only mean from the start.
+    if (const ldoc::Timeline* t = current(); t && t->playhead >= t->duration())
+        setPlayhead(0);
+    setRate(1.0);
 }
 
 void Edit::pause() {
@@ -1520,7 +1350,18 @@ void Edit::shuttle(int direction) {
         pause();
         return;
     }
+    if (dynamic_trim_ && !trimming_from_ && (!edges_.empty() || !selection_.empty())) {
+        // From the cut itself, so what is on screen is what is being trimmed.
+        if (!edges_.empty()) {
+            const ldoc::Clip* clip = findClip(edges_.front().clip);
+            setPlayhead(static_cast<int>(
+                edges_.front().edge == ldoc::Edge::Head ? clip->start : clip->end()));
+        }
+        trimming_from_ = playhead();
+    }
+    const auto range = play_range_;
     setRate(shuttleRate(rate_, direction));
+    play_range_ = range;
 }
 
 void Edit::setDragCursor(bool on) {
@@ -1575,6 +1416,122 @@ void Edit::stepEdit(bool forward) {
     setPlayhead(static_cast<int>(best));
 }
 
+EditEngine* Edit::engine() {
+    if (!engine_) {
+        engine_ = new EditEngine(this);
+        engine_->setVolume(monitor_muted_ ? 0.0 : monitor_volume_);
+        feedEngine();
+        engine_->show(playhead());
+    }
+    return engine_;
+}
+
+NestedTimelines Edit::inside(const ldoc::Timeline& timeline) const {
+    NestedTimelines found;
+    const std::function<void(const ldoc::Timeline&)> gather = [&](const ldoc::Timeline& in) {
+        for (const ldoc::Track& track : in.tracks)
+            for (const ldoc::Clip& c : track.clips)
+                if (c.generator == "timeline" && !found.contains(c.source))
+                    if (const auto inner = nested(c.source)) {
+                        found.emplace(c.source, inner);
+                        gather(*inner);
+                    }
+    };
+    gather(timeline);
+    return found;
+}
+
+QVariantList Edit::deliveryFormats() const {
+    QVariantList out;
+    for (const DeliveryFormat& f : delivery_formats())
+        out.append(QVariantMap{{QStringLiteral("id"), QLatin1String(f.id)},
+                               {QStringLiteral("title"), tr(f.title)},
+                               {QStringLiteral("suffix"), QLatin1String(f.suffix)}});
+    return out;
+}
+
+QString Edit::deliver(const QVariantMap& options) {
+    const ldoc::Timeline* t = current();
+    auto* media = qmlEngine(this) ? qmlEngine(this)->singletonInstance<Media*>("MunkiCast", "Media")
+                                  : nullptr;
+    if (!t || !media)
+        return {};
+    if (t->duration() <= 0) {
+        emit notice(tr("There is nothing on this timeline to export."));
+        return {};
+    }
+    for (const ldoc::Track& track : t->tracks)
+        for (const ldoc::Clip& clip : track.clips)
+            if (const QString path = QString::fromStdString(clip.source);
+                track.enabled && clip.enabled && clip.is_media() && offline(path)) {
+                emit notice(tr("%1 is offline. Relink it, or switch the clip off, and export again.")
+                                .arg(QFileInfo(path).fileName()));
+                return {};
+            }
+    Delivery plan;
+    plan.timeline = *t;
+    for (const auto& [path, timeline] : inside(*t))
+        plan.nested.emplace(path, *timeline);
+    plan.format = options.value(QStringLiteral("format"), QStringLiteral("h264")).toString();
+    if (const int tall = options.value(QStringLiteral("height")).toInt(); tall > 0) {
+        plan.height = tall;
+        plan.width = int(std::lround(double(tall) * t->width / std::max(1, t->height)));
+    }
+    if (options.value(QStringLiteral("range")).toBool()) {
+        plan.in = t->in_point.value_or(0);
+        plan.out = t->out_point.value_or(t->duration());
+    }
+    QString name = options.value(QStringLiteral("name")).toString().trimmed();
+    name.remove(QRegularExpression(QStringLiteral("[/\\\\:*?\"<>|]")));
+    if (name.isEmpty())
+        name = QString::fromStdString(t->name);
+    return media->enqueueTimeline(std::move(plan), name);
+}
+
+void Edit::feedEngine() {
+    if (!engine_)
+        return;
+    const ldoc::Timeline* t = shown();
+    if (!t) {
+        engine_->setTimeline(nullptr, {});
+        return;
+    }
+    engine_->setTimeline(std::make_shared<const ldoc::Timeline>(*t), inside(*t));
+}
+
+void Edit::readMeters() {
+    const ldoc::Timeline* t = current();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // As often as a screen shows it and no more: every reading redraws every strip.
+    if (!t || !engine_ || now - metered_ms_ < 30)
+        return;
+    const double fall = std::min(1.0, double(now - metered_ms_) / 1000.0) * 24.0;
+    metered_ms_ = now;
+    const std::vector<lcut::Level> heard = engine_->levels();
+    meters_.resize(t->tracks.size() + 1);
+    const auto db = [](float v) { return v > 1e-5F ? 20.0 * std::log10(double(v)) : -100.0; };
+    for (std::size_t i = 0; i < meters_.size(); ++i) {
+        Meter& m = meters_[i];
+        const lcut::Level level = heard.size() == meters_.size() ? heard[i] : lcut::Level{};
+        // Up at once and down slowly, which is what lets a peak be read at all.
+        m.left = std::max(db(level.left), m.left - fall);
+        m.right = std::max(db(level.right), m.right - fall);
+        const double top = std::max(m.left, m.right);
+        if (top >= m.peak || now - m.peak_ms > 1500) {
+            m.peak = top;
+            m.peak_ms = now;
+        }
+    }
+    emit levelsChanged();
+}
+
+QVariantMap Edit::masterLevel() const {
+    const Meter m = meters_.empty() ? Meter{} : meters_.back();
+    return {{QStringLiteral("left"), m.left},
+            {QStringLiteral("right"), m.right},
+            {QStringLiteral("peak"), m.peak}};
+}
+
 QVariantList Edit::levels() const {
     const ldoc::TimelineHistory* h = history();
     if (!h)
@@ -1582,38 +1539,18 @@ QVariantList Edit::levels() const {
     const ldoc::Timeline& t = h->document();
 
     QVariantList out;
-    for (const ldoc::Track& track : t.tracks) {
+    for (std::size_t i = 0; i < t.tracks.size(); ++i) {
+        const ldoc::Track& track = t.tracks[i];
         if (track.kind != ldoc::TrackKind::Audio)
             continue;
-        const bool heard = t.audible(track) && rate_ != 0.0;
-        const ldoc::Clip* clip = track.clip_at(t.playhead);
-
-        // The file's own peak at this moment, from the envelope the waveform pass already
-        // measured, with the gain staging applied over it. Not an engine -- nothing is being
-        // mixed here -- but it is the audio rather than a restatement of the gain field, so
-        // a silent passage reads silent and a loud one moves.
-        double db = -60.0;
-        if (heard && clip) {
-            const double staging = t.master_gain_db + track.gain_db + clip->gain_db;
-            const double fps = t.fps.hz();
-            const double into = fps > 0.0
-                                    ? static_cast<double>(clip->source_at(t.playhead)) / fps
-                                    : 0.0;
-            const double peak =
-                art_ ? art_->peakAt(QString::fromStdString(clip->source), into) : 0.0;
-            if (peak > 0.0) {
-                db = 20.0 * std::log10(peak) + staging;
-            } else {
-                // Nothing measured yet -- the artwork may still be building. The gain
-                // staging is the honest answer until the envelope arrives.
-                db = staging;
-            }
-            db = std::max(-60.0, std::min(6.0, db));
-        }
+        const Meter m = meters_.size() == t.tracks.size() + 1 ? meters_[i] : Meter{};
         out.append(QVariantMap{
             {QStringLiteral("track"), to_qt(track.id)},
             {QStringLiteral("name"), QString::fromStdString(track.name)},
-            {QStringLiteral("db"), db},
+            {QStringLiteral("db"), std::max({m.left, m.right, -60.0})},
+            {QStringLiteral("left"), m.left},
+            {QStringLiteral("right"), m.right},
+            {QStringLiteral("peak"), m.peak},
             {QStringLiteral("gain"), track.gain_db},
             {QStringLiteral("pan"), track.pan},
             {QStringLiteral("automation"),
@@ -1633,8 +1570,8 @@ void Edit::appendToFirstTrack(const QString& path) {
     // A file with no picture is audio; anything else has a picture. Most recordings have
     // both, and both halves are laid down together -- a clip whose sound stays behind on the
     // original file is not what dropping a recording on a timeline means.
-    const Probe probed = probe_asset(path);
-    const bool has_video = !probed.size.isEmpty();
+    const Probe& probe = probed(path);
+    const bool has_video = !probe.size.isEmpty();
 
     const ldoc::Track* video = nullptr;
     const ldoc::Track* audio = nullptr;
@@ -1651,7 +1588,7 @@ void Edit::appendToFirstTrack(const QString& path) {
         appendMedia(path, to_qt(video->id));
     // The audio half only when the file has one: a silent clip on an audio track is a lie
     // about what is in the edit.
-    if (!probed.audio_codec.isEmpty() && audio)
+    if (!probe.audio_codec.isEmpty() && audio)
         appendMedia(path, to_qt(audio->id));
 
     if ((has_video && !video) || (!has_video && !audio))

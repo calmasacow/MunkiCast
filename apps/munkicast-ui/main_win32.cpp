@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "assetcache.hpp"
 #include "connectors.hpp"
+#include "deliver.hpp"
 #include "document.hpp"
 #include "graphics.hpp"
 #include "ldoc/json.hpp"
@@ -54,6 +55,9 @@ int fail(const char* message) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // An export is this program too, in a process of its own and with nothing on screen.
+    if (munkicast::ui::is_delivery(argc, argv))
+        return munkicast::ui::run_delivery(argc, argv);
     bool check = false, native_check = false;
     for (int i = 1; i < argc; ++i) {
         check |= std::string_view(argv[i]) == "--check" ||

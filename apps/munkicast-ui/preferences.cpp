@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QVariantMap>
 #include <QStandardPaths>
 
 #include <algorithm>
@@ -24,6 +25,7 @@ bool g_caching_enabled = false;
 bool g_show_output_missed_frames = false;
 bool g_snap_graphics = true;
 double g_graphics_tools_split = 0.55;
+QVariantMap g_edit_page;
 
 QString default_cache_dir() {
     const auto base = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
@@ -61,7 +63,8 @@ bool save() {
                                          {"cachingEnabled", g_caching_enabled},
                                          {"showOutputMissedFrames", g_show_output_missed_frames},
                                          {"snapGraphics", g_snap_graphics},
-                                         {"graphicsToolsSplit", g_graphics_tools_split}})
+                                         {"graphicsToolsSplit", g_graphics_tools_split},
+                                         {"editPage", QJsonObject::fromVariantMap(g_edit_page)}})
                    .toJson());
     return file.commit();
 }
@@ -72,6 +75,7 @@ void Preferences::configure(std::filesystem::path path) {
     g_show_output_missed_frames = false;
     g_snap_graphics = true;
     g_graphics_tools_split = 0.55;
+    g_edit_page.clear();
     QFile file(g_path);
     if (file.open(QIODevice::ReadOnly) && file.size() <= 64 * 1024) {
         const auto json = QJsonDocument::fromJson(file.readAll()).object();
@@ -84,6 +88,7 @@ void Preferences::configure(std::filesystem::path path) {
         g_snap_graphics = json.value("snapGraphics").toBool(true);
         g_graphics_tools_split =
             std::clamp(json.value("graphicsToolsSplit").toDouble(0.55), 0.0, 1.0);
+        g_edit_page = json.value("editPage").toObject().toVariantMap();
     }
     export_budget();
 }
@@ -171,6 +176,16 @@ bool Preferences::setSnapGraphics(bool on) {
     }
     emit changed();
     return true;
+}
+
+QVariantMap Preferences::editPage() const { return g_edit_page; }
+
+void Preferences::setEditPage(const QString& key, const QVariant& value) {
+    if (g_edit_page.value(key) == value)
+        return;
+    g_edit_page[key] = value;
+    save();
+    emit changed();
 }
 
 double Preferences::graphicsToolsSplit() const { return g_graphics_tools_split; }

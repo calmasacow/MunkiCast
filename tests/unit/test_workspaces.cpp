@@ -258,6 +258,62 @@ LTEST_CASE(a_file_claiming_a_built_in_is_removable_is_not_believed) {
     CHECK(!back->validate().has_value());
 }
 
+LTEST_CASE(an_untouched_edit_page_is_given_its_new_arrangement) {
+    // As the first build with an Edit page wrote it, with a divider moved, which does not make
+    // it anybody's own arrangement.
+    const std::string before = R"([[workspace]]
+name = "Edit"
+root = 1
+[[workspace.node]]
+id = 1
+kind = "split"
+axis = "v"
+children = [2, 3]
+fractions = [0.6, 0.4]
+[[workspace.node]]
+id = 2
+kind = "split"
+axis = "h"
+children = [4, 5, 6, 7]
+fractions = [0.22, 0.28, 0.28, 0.22]
+[[workspace.node]]
+id = 3
+kind = "split"
+axis = "h"
+children = [8, 9]
+fractions = [0.72, 0.28]
+)";
+    const auto tabs = [](int id, const std::string& names) {
+        return "[[workspace.node]]\nid = " + std::to_string(id) +
+               "\nkind = \"tabs\"\nactive = 0\npanels = [" + names + "]\n";
+    };
+    const std::string version = to_toml(Workspaces::defaults());
+    const std::size_t at = version.find("version = ");
+    const std::string head = version.substr(at, version.find('\n', at) - at + 1);
+    const auto file = [&](const std::string& inspector) {
+        return head + before + tabs(4, "\"edit-bins\"") + tabs(5, "\"edit-source\"") +
+               tabs(6, "\"edit-program\"") + tabs(7, inspector) + tabs(8, "\"edit-timeline\"") +
+               tabs(9, "\"edit-audio\"");
+    };
+    const auto edit = [](const Workspaces& w) {
+        for (const auto& item : w.items())
+            if (item.name == Workspaces::kEdit)
+                return item.layout;
+        return Layout{};
+    };
+
+    const auto untouched =
+        workspaces_from_toml(file("\"edit-properties\", \"edit-effects\""));
+    REQUIRE_MSG(untouched.has_value(), "{}", untouched ? std::string{} : untouched.error());
+    CHECK(edit(*untouched) == Layout::default_edit());
+
+    // With a panel moved or closed it is somebody's own, and stays so.
+    const auto theirs = workspaces_from_toml(file("\"edit-properties\""));
+    REQUIRE(theirs.has_value());
+    CHECK(!(edit(*theirs) == Layout::default_edit()));
+    CHECK(!edit(*theirs).has_panel("edit-effects"));
+}
+
 LTEST_CASE(a_set_missing_a_built_in_is_refused) {
     // Added one at a time: every built-in is required, so the set is invalid until the last
     // one is in. Driven off the real list rather than a copy of it, so adding a built-in

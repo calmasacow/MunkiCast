@@ -9,6 +9,7 @@
 #include "llayout/workspaces.hpp"
 
 #include <QAbstractItemModel>
+#include <QHash>
 #include <QObject>
 #include <QPointF>
 #include <QtQml/qqmlregistration.h>
@@ -167,6 +168,8 @@ public:
     Q_INVOKABLE void activate(const QString& panel);
     Q_INVOKABLE void closePanel(const QString& panel);
     Q_INVOKABLE void openPanel(const QString& panel);
+    /// Close it if it is open and open it if it is closed, back where it was.
+    Q_INVOKABLE void togglePanel(const QString& panel);
     Q_INVOKABLE [[nodiscard]] QString title(const QString& panel) const;
 
     /// Tell the workspace which canvases exist, so it can keep a Scenes and a Sources panel
@@ -241,6 +244,12 @@ signals:
     void notice(const QString& text);
 
 private:
+    /// Open a panel where it was closed from, or failing that on the side of the page it
+    /// belongs. False when it has no such place.
+    bool open_at_home(const QString& panel);
+    /// The arrangement without each panel closed, and the one with it.
+    QHash<QString, std::pair<llayout::Layout, llayout::Layout>> put_away_;
+
     QVariantList browser_docks_;
     QString browser_dock_error_;
     [[nodiscard]] QString browser_docks_path() const;

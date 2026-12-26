@@ -305,6 +305,35 @@ namespace {
 
 /// Add any built-in the file did not have, with the layout it ships with.
 ///
+/// The arrangement alone: what is beside, under or behind what, and not how wide.
+std::string shape(const Layout& l, NodeId id) {
+    const Node* n = l.find(id);
+    if (!n)
+        return {};
+    std::string out;
+    if (n->is_tabs()) {
+        for (const std::string& tab : n->tabs)
+            out += tab + "|";
+        return out;
+    }
+    out = n->axis == Axis::Horizontal ? "(-" : "(/";
+    for (const NodeId child : n->children)
+        out += " " + shape(l, child);
+    return out + ")";
+}
+
+/// The Edit page was rearranged after people had already saved it, and a workspace is saved
+/// whether or not it was ever touched. One that is still laid out as it first shipped is taken
+/// to the new arrangement; one that anybody has moved a panel in is theirs.
+bool first_edit_layout(const Layout& l) {
+    return shape(l, l.root()) ==
+           "(/ (- edit-bins| (- edit-source| edit-program|) edit-properties|edit-effects|)"
+           " (- edit-timeline| edit-audio|))" ||
+           shape(l, l.root()) ==
+               "(/ (- edit-bins| edit-source| edit-program| edit-properties|edit-effects|)"
+               " (- edit-timeline| edit-audio|))";
+}
+
 /// Reached by every file written by an older build, which is the common case rather than the
 /// exceptional one: a build that adds a built-in has to be able to open yesterday's file.
 std::expected<void, std::string> backfill_builtins(Workspaces& w) {
@@ -377,6 +406,8 @@ std::expected<Workspaces, std::string> workspaces_from_toml(std::string_view tex
         // marked every workspace as removable, or marked a new one as built in, would otherwise
         // be able to leave no known arrangement to return to.
         const bool builtin = Workspaces::is_builtin_name(*name);
+        if (*name == Workspaces::kEdit && first_edit_layout(*layout))
+            layout = Layout::default_edit();
         if (builtin) {
             if (const auto r = w.add(*name, std::move(*layout)); !r)
                 return std::unexpected(r.error());

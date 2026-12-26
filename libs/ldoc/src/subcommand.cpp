@@ -3,6 +3,8 @@
 
 #include "ldoc/subcommand.hpp"
 
+#include "ldoc/edits.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -180,7 +182,8 @@ std::expected<AppliedTo<TimelineCommand>, std::string> apply(Timeline& timeline,
                 SetTrack inverse{c.track,          (*track)->name,  (*track)->enabled,
                                  (*track)->locked, (*track)->muted, (*track)->solo,
                                  (*track)->gain_db, (*track)->pan,  (*track)->automation,
-                                 (*track)->patched, (*track)->armed};
+                                 (*track)->patched, (*track)->armed,
+                                 (*track)->auto_select, (*track)->color, (*track)->height};
                 const std::string description = std::format("Change track '{}'", c.name);
                 (*track)->name = c.name;
                 (*track)->enabled = c.enabled;
@@ -192,6 +195,9 @@ std::expected<AppliedTo<TimelineCommand>, std::string> apply(Timeline& timeline,
                 (*track)->automation = c.automation;
                 (*track)->patched = c.patched;
                 (*track)->armed = c.armed;
+                (*track)->auto_select = c.auto_select;
+                (*track)->color = c.color;
+                (*track)->height = c.height;
                 return AppliedTo<TimelineCommand>{std::move(inverse), description};
 
             } else if constexpr (std::is_same_v<T, AddClip>) {
@@ -306,11 +312,9 @@ std::expected<AppliedTo<TimelineCommand>, std::string> apply(Timeline& timeline,
 
                 // The right-hand piece carries the media window on from where the left one
                 // stops, so the two together show exactly what the one clip showed.
-                Clip right = *clip;
+                Clip right = head_trimmed(*clip, c.at - was_start);
                 right.id = c.new_clip;
-                right.start = c.at;
-                right.duration = clip->end() - c.at;
-                right.source_in = clip->source_at(c.at);
+                right.transition = {};
                 clip->duration = c.at - was_start;
 
                 const auto at = std::ranges::upper_bound((*track)->clips, right.start, {},
@@ -412,6 +416,40 @@ std::expected<AppliedTo<TimelineCommand>, std::string> apply(Timeline& timeline,
                 SetMasterGain inverse{timeline.master_gain_db};
                 timeline.master_gain_db = c.gain_db;
                 return AppliedTo<TimelineCommand>{inverse, "Set the mix level"};
+
+            } else if constexpr (std::is_same_v<T, SetTrackClips>) {
+                auto track = find_track(timeline, c.track);
+                if (!track)
+                    return std::unexpected(track.error());
+                if ((*track)->locked)
+                    return std::unexpected(std::format("track '{}' is locked", (*track)->name));
+                // Checked by the document's own rules, on a timeline holding nothing else: the
+                // same ones a file has to pass to be opened again.
+                Timeline alone;
+                alone.name = timeline.name;
+                alone.tracks.push_back(Track{});
+                alone.tracks.front().name = (*track)->name;
+                alone.tracks.front().clips = c.clips;
+                if (const auto bad = alone.validate())
+                    return std::unexpected(*bad);
+                SetTrackClips inverse{c.track, std::move((*track)->clips)};
+                (*track)->clips = c.clips;
+                return AppliedTo<TimelineCommand>{
+                    std::move(inverse), std::format("Change track '{}'", (*track)->name)};
+
+            } else if constexpr (std::is_same_v<T, MoveTrack>) {
+                const auto it = std::ranges::find(timeline.tracks, c.track, &Track::id);
+                if (it == timeline.tracks.end())
+                    return std::unexpected("there is no such track");
+                const auto from =
+                    static_cast<std::size_t>(std::distance(timeline.tracks.begin(), it));
+                const std::size_t to = std::min(c.index, timeline.tracks.size() - 1);
+                Track moved = std::move(*it);
+                const std::string description = std::format("Move track '{}'", moved.name);
+                timeline.tracks.erase(it);
+                timeline.tracks.insert(timeline.tracks.begin() + static_cast<std::ptrdiff_t>(to),
+                                       std::move(moved));
+                return AppliedTo<TimelineCommand>{MoveTrack{c.track, from}, description};
 
             } else if constexpr (std::is_same_v<T, TimelineBatch>) {
                 if (!c.body)
@@ -678,6 +716,10 @@ std::string_view command_name(const TimelineCommand& command) {
                 return "timeline.setTransition";
             else if constexpr (std::is_same_v<T, SetMasterGain>)
                 return "timeline.setMasterGain";
+            else if constexpr (std::is_same_v<T, SetTrackClips>)
+                return "timeline.setTrackClips";
+            else if constexpr (std::is_same_v<T, MoveTrack>)
+                return "timeline.moveTrack";
             else
                 return "timeline.batch";
         },

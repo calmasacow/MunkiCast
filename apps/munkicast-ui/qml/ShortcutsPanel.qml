@@ -126,28 +126,29 @@ Item {
             }
 
             // "global" is the fact worth seeing at a glance: it is the one that follows you out
-            // of the application.
+            // of the application. "edit page" is the other way about: a key that does nothing
+            // anywhere else.
             Rectangle {
                 id: scopeTag
 
                 anchors.right: triggerBox.left
                 anchors.rightMargin: 8
                 anchors.verticalCenter: parent.verticalCenter
-                visible: row.scope === "global"
+                visible: row.scope === "global" || row.scope === "edit-page"
                 width: scopeLabel.implicitWidth + 10
                 height: 14
                 radius: 2
                 color: "transparent"
                 border.width: 1
-                border.color: Theme.c.accent
+                border.color: row.scope === "global" ? Theme.c.accent : Theme.c.textMuted
 
                 Text {
                     id: scopeLabel
 
                     anchors.centerIn: parent
-                    text: qsTr("global")
+                    text: row.scope === "global" ? qsTr("global") : qsTr("edit page")
                     font.pixelSize: 9
-                    color: Theme.c.accent
+                    color: scopeTag.border.color
                 }
             }
 

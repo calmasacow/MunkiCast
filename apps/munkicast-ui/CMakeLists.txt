@@ -46,7 +46,20 @@ qt_add_executable(munkicast-ui
     media.cpp
     media.hpp
     edit.cpp
+    edit_actions.cpp
+    edit_inspector.cpp
     edit.hpp
+    editconvert.hpp
+    deliver.cpp
+    editcheck.cpp
+    editengine.cpp
+    deliver.hpp
+    editcheck.hpp
+    editengine.hpp
+    editpaint.cpp
+    editpaint.hpp
+    timelineview.cpp
+    timelineview.hpp
     graphics.cpp
     graphics.hpp
     graphicpages.cpp
@@ -170,6 +183,23 @@ qt_add_qml_module(munkicast-ui
         qml/EditEffectsPanel.qml
         qml/EditAudioPanel.qml
         qml/EditTimelinePanel.qml
+        qml/EditIcon.qml
+        qml/EditDrop.qml
+        qml/EditIndexPanel.qml
+        qml/EditKey.qml
+        qml/EditNumber.qml
+        qml/EditRow.qml
+        qml/EditScrub.qml
+        qml/EditSection.qml
+        qml/EditSlideRow.qml
+        qml/EditTopBar.qml
+        qml/EditTransformBox.qml
+        qml/EditTransport.qml
+        qml/EditTrackFlag.qml
+        qml/EditButton.qml
+        qml/EditSlider.qml
+        qml/EditMenus.qml
+        qml/EditDialogs.qml
         qml/GraphicsToolsPanel.qml
         qml/GraphicsLivePanel.qml
         qml/GraphicsTabs.qml
@@ -219,6 +249,7 @@ target_link_libraries(munkicast-ui PRIVATE
     munkicast::lcapture
     munkicast::lcomp
     munkicast::lcore
+    munkicast::lcut
     munkicast::llayout
     munkicast::limport
     munkicast::lsession
@@ -272,6 +303,9 @@ if(MUNKICAST_BUILD_TESTS AND NOT WIN32)
     set_tests_properties(subdocument_self_check PROPERTIES TIMEOUT 60 LABELS "needs-qt-threads"
         ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
     # The stage against the exported page, pixel for pixel, and its handles under a real pointer.
+    add_test(NAME edit_page_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-edit)
+    set_tests_properties(edit_page_self_check PROPERTIES TIMEOUT 180 LABELS "needs-qt-threads"
+        ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
     add_test(NAME graphics_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-graphics)
     set_tests_properties(graphics_self_check PROPERTIES TIMEOUT 150 LABELS "needs-qt-threads"
         ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")

@@ -79,6 +79,31 @@ void Theme::apply(const ltheme::Palette& p, QString theme_name) {
     emit changed();
 }
 
+void Theme::setRoom(bool on) {
+    if (on == room_)
+        return;
+    if (room_colors_.isEmpty())
+        room_colors_ = {
+            {QStringLiteral("window"), QColor(0x1D, 0x1D, 0x21)},
+            {QStringLiteral("panelBackground"), QColor(0x26, 0x26, 0x2B)},
+            {QStringLiteral("panelHeader"), QColor(0x21, 0x21, 0x26)},
+            {QStringLiteral("panelHeaderActive"), QColor(0x38, 0x38, 0x3F)},
+            {QStringLiteral("border"), QColor(0x3A, 0x3A, 0x41)},
+            {QStringLiteral("divider"), QColor(0x12, 0x12, 0x15)},
+            {QStringLiteral("dividerHover"), QColor(0x4A, 0x4A, 0x52)},
+            {QStringLiteral("text"), QColor(0xD6, 0xD6, 0xDA)},
+            {QStringLiteral("textMuted"), QColor(0x8B, 0x8B, 0x93)},
+            {QStringLiteral("accent"), QColor(0xE8, 0x4B, 0x3C)},
+            {QStringLiteral("dropFill"), QColor(0xE8, 0x4B, 0x3C, 0x38)},
+            {QStringLiteral("dropBorder"), QColor(0xE8, 0x4B, 0x3C)},
+            {QStringLiteral("good"), QColor(0x43, 0xC5, 0x59)},
+            {QStringLiteral("warning"), QColor(0xE5, 0xB0, 0x3C)},
+            {QStringLiteral("error"), QColor(0xE8, 0x4B, 0x3C)},
+        };
+    room_ = on;
+    emit changed();
+}
+
 void Theme::reload() {
     debounce_.stop();
     rewatch();

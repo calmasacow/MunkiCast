@@ -55,6 +55,9 @@ struct SetTrack {
     AutomationMode automation = AutomationMode::Read;
     bool patched = true;
     bool armed = false;
+    bool auto_select = true;
+    std::uint32_t color = 0;
+    std::int32_t height = 0;
     friend bool operator==(const SetTrack&, const SetTrack&) = default;
 };
 
@@ -154,6 +157,25 @@ struct SetTimelineFormat {
     friend bool operator==(const SetTimelineFormat&, const SetTimelineFormat&) = default;
 };
 
+/// Replace everything on one track.
+///
+/// What the edits in `ldoc/edits.hpp` come down to. A ripple, an overwrite or a slide touches
+/// any number of clips in an order that matters; working out the finished track and putting it
+/// here in one step means none of the states in between has to be legal, and that the inverse is
+/// simply the track as it was. `timeline_change` writes these.
+struct SetTrackClips {
+    Id track;
+    std::vector<Clip> clips;
+    friend bool operator==(const SetTrackClips&, const SetTrackClips&) = default;
+};
+
+/// Reorder the tracks. `index` counts within the whole list, once the track has been lifted out.
+struct MoveTrack {
+    Id track;
+    std::size_t index = 0;
+    friend bool operator==(const MoveTrack&, const MoveTrack&) = default;
+};
+
 struct TimelineBatchBody;
 
 struct TimelineBatch {
@@ -168,7 +190,8 @@ struct TimelineBatch {
 using TimelineCommand =
     std::variant<SetTimelineName, AddTrack, RemoveTrack, SetTrack, AddClip, RemoveClip, MoveClip,
                  TrimClip, SetClip, SplitClip, AddMarker, RemoveMarker, SetTimelineRange,
-                 SetTimelineFormat, SetTransition, SetMasterGain, TimelineBatch>;
+                 SetTimelineFormat, SetTransition, SetMasterGain, SetTrackClips, MoveTrack,
+                 TimelineBatch>;
 
 struct TimelineBatchBody {
     std::vector<TimelineCommand> commands;

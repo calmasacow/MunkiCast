@@ -80,12 +80,13 @@ constexpr std::array kKnownPanels = {
 
     // Edit.
     KnownPanel{"edit-bins", "Media Pool", "Edit"},
-    KnownPanel{"edit-source", "Source", "Edit"},
-    KnownPanel{"edit-program", "Program", "Edit"},
-    KnownPanel{"edit-properties", "Properties", "Edit"},
-    KnownPanel{"edit-effects", "Effects", "Edit"},
+    KnownPanel{"edit-source", "Source Viewer", "Edit"},
+    KnownPanel{"edit-program", "Timeline Viewer", "Edit"},
+    KnownPanel{"edit-properties", "Inspector", "Edit"},
+    KnownPanel{"edit-effects", "Effects Library", "Edit"},
     KnownPanel{"edit-timeline", "Timeline", "Edit"},
-    KnownPanel{"edit-audio", "Mix", "Edit"},
+    KnownPanel{"edit-audio", "Mixer", "Edit"},
+    KnownPanel{"edit-index", "Edit Index", "Edit"},
 
     // Graphics.
     KnownPanel{"graphics-tools", "Tools", "Graphics"},
@@ -1012,8 +1013,86 @@ void Workspace::closePanel(const QString& panel) {
     llayout::Layout next = history_.current();
     if (!next.close_panel(to_std(panel)))
         return;
+    // Where it was, so that opening it again before anything else has moved puts it back.
+    put_away_[panel] = {next, history_.current()};
     if (history_.commit(std::move(next)))
         touch();
+}
+
+void Workspace::togglePanel(const QString& panel) {
+    if (layout().has_panel(to_std(panel)))
+        closePanel(panel);
+    else
+        openPanel(panel);
+}
+
+bool Workspace::open_at_home(const QString& panel) {
+    if (const auto it = put_away_.constFind(panel);
+        it != put_away_.constEnd() && it->first == history_.current()) {
+        if (history_.commit(llayout::Layout{it->second}))
+            touch();
+        return true;
+    }
+    // The Edit page's side panels each have a side they live on. Beside what, and on which
+    // side of it, the first of these that is open; and how much of the page they take.
+    struct Home {
+        const char* panel;
+        std::vector<std::pair<const char*, llayout::Zone>> beside;
+        double share;
+    };
+    using Z = llayout::Zone;
+    static const std::vector<Home> homes{
+        {"edit-bins",
+         {{"edit-effects", Z::Top}, {"edit-index", Z::Top}, {"edit-source", Z::Left},
+          {"edit-program", Z::Left}, {"edit-timeline", Z::Left}},
+         0.20},
+        {"edit-effects",
+         {{"edit-index", Z::Center}, {"edit-timeline", Z::Left}, {"edit-bins", Z::Bottom}},
+         0.20},
+        {"edit-index",
+         {{"edit-effects", Z::Center}, {"edit-timeline", Z::Left}, {"edit-bins", Z::Bottom}},
+         0.20},
+        {"edit-source", {{"edit-program", Z::Left}, {"edit-timeline", Z::Top}}, 0.32},
+        {"edit-program", {{"edit-source", Z::Right}, {"edit-timeline", Z::Top}}, 0.32},
+        {"edit-properties",
+         {{"edit-program", Z::Right}, {"edit-source", Z::Right}, {"edit-timeline", Z::Right}},
+         0.18},
+        {"edit-audio",
+         {{"edit-timeline", Z::Right}, {"edit-program", Z::Right}}, 0.16},
+    };
+    const auto home = std::ranges::find_if(
+        homes, [&](const Home& h) { return panel == QLatin1String(h.panel); });
+    if (home == homes.end())
+        return false;
+    for (const auto& [near, zone] : home->beside) {
+        llayout::Layout next = history_.current();
+        const llayout::NodeId target = next.node_of_panel(near);
+        if (target == llayout::kInvalidNode)
+            continue;
+        const llayout::DockResult r =
+            next.dock(to_std(panel), target, zone, vp_, constraints_);
+        if (!r.ok())
+            continue;
+        // It was given half of what it was put beside, which is far more than it wants.
+        const auto rect = next.rect_of(r.node, vp_, constraints_);
+        if (rect && (zone == Z::Left || zone == Z::Right)) {
+            const double extra = rect->w - vp_.bounds.w * home->share;
+            for (const llayout::DividerHandle& d : next.dividers(vp_, constraints_)) {
+                const double edge = zone == Z::Left ? rect->x + rect->w : rect->x;
+                if (d.axis != llayout::Axis::Horizontal || d.rect.y > rect->y + 1 ||
+                    d.rect.y + d.rect.h < rect->y + rect->h - 1 ||
+                    std::abs(d.rect.x + d.rect.w / 2 - edge) > d.rect.w + 1)
+                    continue;
+                next.move_divider(d.split, d.index, zone == Z::Left ? -extra : extra, vp_,
+                                  constraints_);
+                break;
+            }
+        }
+        if (history_.commit(std::move(next)))
+            touch();
+        return true;
+    }
+    return false;
 }
 
 void Workspace::openPanel(const QString& panel) {
@@ -1021,6 +1100,8 @@ void Workspace::openPanel(const QString& panel) {
         panel.isEmpty() || layout().has_panel(to_std(panel)))
         return;
 
+    if (open_at_home(panel))
+        return;
     llayout::Layout next = history_.current();
     // Put it where there is most room, as a tab. Guessing a split would be a layout decision the
     // operator did not make; a tab in the largest group is the least destructive answer, and the

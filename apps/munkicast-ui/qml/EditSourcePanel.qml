@@ -32,6 +32,8 @@ Item {
 
     /// Which halves a drag out of the picture carries. Both, until told otherwise.
     property bool dragVideo: true
+    /// 0 fits the picture to the viewer.
+    property real zoom: 0
     property bool dragAudio: true
 
     onSrcChanged: panel.load()
@@ -70,13 +72,38 @@ Item {
         output: output
     }
 
-    TransportKeys {
-        panelId: "edit-source"
-        onReverse: shuttle.reverse()
-        onStop: shuttle.stop()
-        onForward: shuttle.forward()
-        onToggle: shuttle.toggle()
+    // The page's keys come through `Edit`, which knows which viewer they are for.
+    Connections {
+        target: Edit
+
+        function onSourceRequested(what) {
+            if (!panel.hasSource)
+                return;
+            if (what === "reverse")
+                shuttle.reverse();
+            else if (what === "stop")
+                shuttle.stop();
+            else if (what === "forward")
+                shuttle.forward();
+            else if (what === "toggle")
+                shuttle.toggle();
+            else {
+                shuttle.stop();
+                const fps = panel.src.fps || 30;
+                if (what.startsWith("step:"))
+                    panel.seekTo(panel.position + Number(what.slice(5)) / fps);
+                else if (what.startsWith("seek:"))
+                    panel.seekTo(Number(what.slice(5)) / fps);
+                else if (what === "go-in")
+                    panel.seekTo((panel.src.in || 0) / fps);
+                else if (what === "go-out")
+                    panel.seekTo((panel.src.out || 0) / fps);
+                else
+                    panel.seekTo(what === "end" ? panel.seconds : 0);
+            }
+        }
     }
+    onPositionChanged: Edit.sourcePosition = panel.frameOf(panel.position)
 
     Rectangle {
         anchors.fill: parent
@@ -120,9 +147,12 @@ Item {
         id: player
 
         videoOutput: output
-        audioOutput: AudioOutput {}
+        audioOutput: AudioOutput {
+            volume: Edit.monitorVolume
+            muted: Edit.monitorMuted
+        }
         onPositionChanged: {
-            if (!scrubMouse.pressed)
+            if (!scrub.pressed)
                 panel.position = player.position / 1000;
         }
         // A freshly set source draws nothing until it is played: the old picture stayed up and
@@ -222,23 +252,67 @@ Item {
         border.color: Theme.c.accent
     }
 
-    // Which file this is. The picture alone cannot say when two takes look alike, and a
-    // drop that replaced one with the other otherwise changed nothing anyone could see.
-    Text {
-        id: fileName
+    EditMenus { id: menus; home: panel }
 
-        objectName: "sourceName"
-        anchors.left: parent.left
-        anchors.leftMargin: 8
-        anchors.right: parent.right
-        anchors.rightMargin: 8
-        anchors.top: parent.top
-        anchors.topMargin: 5
-        visible: panel.hasSource
-        text: panel.src.name || ""
-        font.pixelSize: 11
-        color: Theme.c.text
-        elide: Text.ElideMiddle
+    // ---- the line over the picture ----
+    //
+    // Which file this is belongs here: the picture alone cannot say when two takes look alike.
+    Rectangle {
+        id: head
+
+        anchors { left: parent.left; right: parent.right; top: parent.top }
+        height: 26
+        color: Theme.c.panelHeader
+
+        Row {
+            id: headLeft
+            anchors { left: parent.left; leftMargin: 6; verticalCenter: parent.verticalCenter }
+            spacing: 6
+
+            EditDrop {
+                text: panel.zoom === 0 ? qsTr("Fit") : Math.round(panel.zoom * 100) + "%"
+                enabled: panel.hasSource
+                onPressed: menus.show(this, 0, height, [0, 0.5, 1, 2].map(z => ({
+                    text: z === 0 ? qsTr("Fit") : Math.round(z * 100) + "%",
+                    checked: panel.zoom === z, action: () => panel.zoom = z})))
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: panel.hasSource && head.width > 330
+                text: Edit.durationCode((panel.src.out || 0) - (panel.src.in || 0))
+                font.pixelSize: 11
+                font.features: ({"tnum": 1})
+                color: Theme.c.text
+            }
+        }
+        Text {
+            id: fileName
+
+            objectName: "sourceName"
+            anchors.centerIn: parent
+            width: Math.min(implicitWidth,
+                            head.width - 2 * Math.max(headLeft.width, clock.width) - 40)
+            visible: panel.hasSource
+            text: panel.src.name || ""
+            font.pixelSize: 11
+            color: Theme.c.text
+            elide: Text.ElideMiddle
+        }
+        Text {
+            id: clock
+
+            objectName: "sourceTimecode"
+            anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
+            text: panel.hasSource ? Edit.durationCode(panel.frameOf(panel.position)) : ""
+            font.pixelSize: 11
+            font.features: ({"tnum": 1})
+            color: Theme.c.text
+        }
+    }
+
+    Rectangle {
+        anchors { left: parent.left; right: parent.right; top: head.bottom; bottom: scrub.top }
+        color: "#161618"
     }
 
     VideoOutput {
@@ -247,245 +321,102 @@ Item {
 
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: fileName.bottom
+        anchors.top: head.bottom
         anchors.bottom: scrub.top
-        anchors.margins: 8
-        anchors.topMargin: 4
         fillMode: VideoOutput.PreserveAspectFit
+        scale: {
+            if (panel.zoom === 0 || output.sourceRect.width <= 0 || output.contentRect.width <= 0)
+                return 1;
+            return panel.zoom * output.sourceRect.width
+                   / (output.contentRect.width * Screen.devicePixelRatio);
+        }
         visible: panel.hasSource
     }
 
     Text {
         anchors.centerIn: output
         visible: !panel.hasSource
-        text: qsTr("Double-click a recording in the Media Browser to open it here")
+        text: qsTr("Double-click a clip in the Media Pool to open it here")
         font.pixelSize: 11
         color: Theme.c.textMuted
     }
 
-    // The scrub bar, with the marked range shaded on it. An editor judges a range by looking
-    // at where it sits in the whole file, so the marks belong on the bar rather than only in
-    // a pair of numbers.
-    Item {
+    EditScrub {
         id: scrub
 
         objectName: "sourceScrub"
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: transport.top
-        anchors.leftMargin: 8
-        anchors.rightMargin: 8
-        anchors.bottomMargin: 6
-        height: 18
-        visible: panel.hasSource
-
-        readonly property real headX: panel.seconds > 0
-            ? Math.max(0, Math.min(track.width * (panel.position / panel.seconds), track.width)) : 0
-
-        Rectangle {
-            id: track
-            anchors.verticalCenter: parent.verticalCenter
-            width: parent.width
-            height: 4
-            radius: 2
-            color: Theme.c.panelHeader
-        }
-
-        Rectangle {
-            readonly property real frames: panel.src.frames || 0
-            visible: frames > 0
-            anchors.verticalCenter: parent.verticalCenter
-            x: frames > 0 ? track.width * (panel.src.in / frames) : 0
-            width: frames > 0 ? Math.max(1, track.width * ((panel.src.out - panel.src.in) / frames)) : 0
-            height: 4
-            radius: 2
-            color: Theme.c.accent
-            opacity: 0.55
-        }
-
-        // The handle: big enough to take hold of. The line it rides is all one target, so
-        // a press anywhere on it jumps there and dragging scrubs -- playing or not.
-        Rectangle {
-            objectName: "sourcePlayhead"
-            x: scrub.headX - width / 2
-            anchors.verticalCenter: parent.verticalCenter
-            width: 8
-            height: parent.height
-            radius: 2
-            color: scrubMouse.pressed ? Theme.c.accent : Theme.c.text
-        }
-
-        MouseArea {
-            id: scrubMouse
-            anchors.fill: parent
-            anchors.topMargin: -4
-            anchors.bottomMargin: -4
-            preventStealing: true
-            cursorShape: Qt.PointingHandCursor
-            onPressed: (mouse) => panel.seekTo(mouse.x / track.width * panel.seconds)
-            onPositionChanged: (mouse) => {
-                if (pressed)
-                    panel.seekTo(mouse.x / track.width * panel.seconds);
-            }
-        }
+        anchors { left: parent.left; right: parent.right; bottom: transport.top
+                  leftMargin: 10; rightMargin: 10 }
+        handleName: "sourcePlayhead"
+        total: panel.hasSource ? panel.seconds : 0
+        position: panel.position
+        readonly property real each: panel.src.frames > 0 ? panel.seconds / panel.src.frames : 0
+        inPoint: (panel.src.in || 0) > 0 ? panel.src.in * scrub.each : -1
+        outPoint: panel.hasSource && panel.src.out < panel.src.frames
+                  ? panel.src.out * scrub.each : -1
+        onScrubbed: to => panel.seekTo(to)
     }
 
-    Rectangle {
+    EditTransport {
         id: transport
 
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        // Two rows: the deck's buttons on their own, centred, and the clock beside the
-        // marking and drag tools under them. One row overlapped as soon as the bigger
-        // transport met the right-hand tools in a panel of ordinary width.
-        height: 66
-        color: Theme.c.panelHeader
-
-        Text {
-            objectName: "sourceTimecode"
-            anchors.left: parent.left
-            anchors.leftMargin: 10
-            anchors.verticalCenter: tools.verticalCenter
-            text: panel.hasSource ? Edit.timecode(panel.frameOf(panel.position)) : "--:--:--:--"
-            font.pixelSize: 11
-            font.family: "monospace"
-            color: Theme.c.text
-
-            // The shuttle gear, while it is not plain play.
-            Text {
-                anchors.left: parent.right
-                anchors.leftMargin: 8
-                anchors.verticalCenter: parent.verticalCenter
-                visible: shuttle.rate !== 0 && shuttle.rate !== 1
-                text: (shuttle.rate < 0 ? "◀ " : "▶ ") + Math.abs(shuttle.rate) + "×"
-                font.pixelSize: 11
-                color: Theme.c.accent
-            }
+        objectName: "sourceTransport"
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        enabled: panel.hasSource
+        rate: shuttle.rate
+        canLoop: false
+        onPressed: verb => {
+            Workspace.focusPanel("edit-source");
+            if (verb === "first") { shuttle.stop(); panel.seekTo(0); }
+            else if (verb === "last") { shuttle.stop(); panel.seekTo(panel.seconds); }
+            else if (verb === "stop") shuttle.stop();
+            else if (verb === "play") shuttle.toggle();
+            else if (verb === "reverse") shuttle.reverse();
         }
 
-        // |◀◀ ◀◀ ▶ ▶▶ ▶▶|, the order every deck has. Drawn from plain triangles: the ⏮ ⏭
-        // code points fall back to the colour emoji font, which paints them as blue tiles.
-        Row {
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.top: parent.top
-            anchors.topMargin: 4
-            spacing: 6
-
-            ToolButton {
-                width: 34; height: 30; glyphSize: 18
-                label: "|◀◀"
-                tip: qsTr("Go to the start of the file")
-                enabled: panel.hasSource
-                onClicked: { shuttle.stop(); panel.seekTo(0); }
-            }
-
-            ToolButton {
-                width: 34; height: 30; glyphSize: 18
-                label: "◀◀"
-                tip: qsTr("Rewind — again for faster (J)")
-                enabled: panel.hasSource
-                onClicked: shuttle.reverse()
-            }
-
-            ToolButton {
-                width: 34; height: 30; glyphSize: 18
-                label: shuttle.rate !== 0 ? "❚❚" : "▶"
-                tip: qsTr("Play or stop (space)")
-                enabled: panel.hasSource
-                onClicked: shuttle.toggle()
-            }
-
-            ToolButton {
-                width: 34; height: 30; glyphSize: 18
-                label: "▶▶"
-                tip: qsTr("Fast forward — again for faster (L)")
-                enabled: panel.hasSource
-                onClicked: shuttle.forward()
-            }
-
-            ToolButton {
-                width: 34; height: 30; glyphSize: 18
-                label: "▶▶|"
-                tip: qsTr("Go to the end of the file")
-                enabled: panel.hasSource
-                onClicked: { shuttle.stop(); panel.seekTo(panel.seconds); }
+        // Which halves a drag out of the picture carries. A mode rather than a gesture: laying
+        // picture over a soundtrack that is already there is an ordinary edit, and the choice
+        // has to survive the press that starts the drag.
+        EditButton {
+            objectName: "sourceVideoOnly"
+            icon: "picture"; iconSize: 14
+            tip: qsTr("Drag only the video")
+            active: panel.dragVideo && !panel.dragAudio; activeColor: Theme.c.accent
+            onClicked: {
+                const only = panel.dragVideo && !panel.dragAudio;
+                panel.dragVideo = true;
+                panel.dragAudio = only;
             }
         }
-
-        Row {
-            id: tools
-            anchors.right: parent.right
-            anchors.rightMargin: 6
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: 5
-            spacing: 4
-
-            ToolButton {
-                label: "{"
-                tip: qsTr("Mark in on the source")
-                enabled: panel.hasSource
+        EditButton {
+            objectName: "sourceAudioOnly"
+            icon: "note"; iconSize: 14
+            tip: qsTr("Drag only the sound")
+            active: panel.dragAudio && !panel.dragVideo; activeColor: Theme.c.accent
+            onClicked: {
+                const only = panel.dragAudio && !panel.dragVideo;
+                panel.dragAudio = true;
+                panel.dragVideo = only;
+            }
+        }
+        trailing: [
+            EditButton {
+                visible: transport.width > 330
+                icon: "match-frame"; iconSize: 14; tip: qsTr("Match frame"); action: "match-frame"
+                onClicked: Edit.perform("match-frame")
+            },
+            EditButton {
+                objectName: "sourceMarkIn"
+                icon: "mark-in"; iconSize: 14; tip: qsTr("Mark in"); action: "mark-in"
+                active: scrub.inPoint >= 0
                 onClicked: Edit.setSourceIn(panel.frameOf(panel.position))
-            }
-
-            ToolButton {
-                label: "}"
-                tip: qsTr("Mark out on the source")
-                enabled: panel.hasSource
+            },
+            EditButton {
+                objectName: "sourceMarkOut"
+                icon: "mark-out"; iconSize: 14; tip: qsTr("Mark out"); action: "mark-out"
+                active: scrub.outPoint >= 0
                 onClicked: Edit.setSourceOut(panel.frameOf(panel.position))
             }
-
-            ToolButton {
-                label: "✕"
-                tip: qsTr("Clear the marked range")
-                enabled: panel.hasSource
-                onClicked: Edit.clearSourceRange()
-            }
-
-            // The two ways a marked range reaches the sequence. Insert pushes what is there
-            // along; overwrite replaces it. Every NLE has both, and which one is wanted is
-            // never guessable from the gesture.
-            // Which halves a drag out of the picture carries. A mode rather than a gesture:
-            // every source monitor has these three, because laying picture over an existing
-            // soundtrack is an ordinary edit, and the choice has to survive the press that
-            // starts the drag.
-            ToolButton {
-                label: "V"
-                tip: qsTr("Drag video only")
-                enabled: panel.hasSource
-                active: panel.dragVideo && !panel.dragAudio
-                onClicked: { panel.dragVideo = true; panel.dragAudio = false; }
-            }
-
-            ToolButton {
-                label: "A"
-                tip: qsTr("Drag audio only")
-                enabled: panel.hasSource
-                active: panel.dragAudio && !panel.dragVideo
-                onClicked: { panel.dragVideo = false; panel.dragAudio = true; }
-            }
-
-            ToolButton {
-                label: "V+A"
-                tip: qsTr("Drag video and audio")
-                enabled: panel.hasSource
-                active: panel.dragVideo && panel.dragAudio
-                onClicked: { panel.dragVideo = true; panel.dragAudio = true; }
-            }
-
-            ToolButton {
-                label: "⇥"
-                tip: qsTr("Insert the marked range at the playhead")
-                enabled: panel.hasSource && Edit.hasTimeline
-                onClicked: Edit.insertSourceRange(false)
-            }
-
-            ToolButton {
-                label: "⇥̶"
-                tip: qsTr("Overwrite at the playhead with the marked range")
-                enabled: panel.hasSource && Edit.hasTimeline
-                onClicked: Edit.insertSourceRange(true)
-            }
-        }
+        ]
     }
 }

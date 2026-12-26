@@ -18,6 +18,8 @@
 
 namespace munkicast::ui {
 
+struct Delivery;
+
 /// One row of the media table.
 struct MediaItem {
     QString path;
@@ -48,6 +50,11 @@ struct ExportJob {
     QString state;
     double progress = 0.0;
     QString error;
+    /// A timeline being exported rather than a file being converted: where its plan was
+    /// written, and how long it is.
+    QString plan;
+    double seconds = 0.0;
+    bool cancelled = false;
 };
 
 /// The Media workspace's model: what is in the project's folders, and what is being made.
@@ -172,6 +179,9 @@ public:
     /// name and the preset, inside the project's Exports folder.
     Q_INVOKABLE void enqueue(const QString& sourcePath, const QString& preset);
     /// Queue every file currently listed.
+    /// Queue a timeline, under `name`. Empty if there is nowhere for it to go; otherwise the
+    /// job's id.
+    QString enqueueTimeline(Delivery delivery, const QString& name);
     Q_INVOKABLE void enqueueAll(const QString& preset);
     Q_INVOKABLE void cancelJob(const QString& id);
     /// Drop everything that has finished, failed or been cancelled.
@@ -202,6 +212,8 @@ private:
     void probeNext();
     void applyProbe(const QString& path, const MediaItem& found);
     void startNextJob();
+    /// A path in Exports that nothing is using.
+    [[nodiscard]] QString freeDestination(const QString& name, const QString& suffix) const;
     void finishJob(const QString& state, const QString& error);
 
     QString projectDir_;

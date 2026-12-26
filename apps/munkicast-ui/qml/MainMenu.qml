@@ -14,6 +14,9 @@ Controls.MenuBar {
     required property var collectionDialog
     required property var projectDialog
     property bool statusBarVisible: true
+    /// The Edit page is in front: Undo, Copy and Paste mean its timeline, and it has menus of
+    /// its own.
+    property bool editActive: false
     readonly property bool editable: Document.selectedNode !== "" && !Document.nodeProperties.locked
     // Invokables do not notify bindings. Use revision in control flow here and in checked
     // states below; a discarded read otherwise leaves dock menus stale after layout edits.
@@ -70,6 +73,8 @@ Controls.MenuBar {
 
     component Entry: Controls.MenuItem {
         id: entry
+        /// The key that does the same, written at the right.
+        property string keys: ""
         implicitHeight: 28
         font.pixelSize: 12
         contentItem: Text {
@@ -80,6 +85,12 @@ Controls.MenuBar {
             color: entry.enabled ? Theme.c.text : Theme.c.textMuted
             opacity: entry.enabled ? 1 : 0.55
             verticalAlignment: Text.AlignVCenter
+            Text {
+                anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
+                text: entry.keys
+                font.pixelSize: 11
+                color: Theme.c.textMuted
+            }
         }
         indicator: Text {
             x: 8
@@ -100,6 +111,18 @@ Controls.MenuBar {
             border.color: Theme.c.border
             radius: 3
         }
+    }
+    /// One of the Edit page's actions. `act` is its name, and its title, its key and whether
+    /// it can be done now all come from there.
+    component PageEntry: Entry {
+        id: act
+        required property string verb
+        // Asked again when any of these changes: what can be done depends on what is picked.
+        readonly property bool can: Edit.hasTimeline && (Edit.selection, Edit.timeline, Edit.source,
+                                                         Edit.canPerform(act.verb))
+        enabled: act.can
+        keys: Shortcuts.keyFor("timeline." + act.verb)
+        onTriggered: Edit.perform(act.verb)
     }
     component Pending: Entry { enabled: false }
     component Divider: Controls.MenuSeparator {
@@ -185,11 +208,27 @@ Controls.MenuBar {
     }
     Menu {
         title: qsTr("&Edit")
-        Entry { objectName: "menuUndo"; text: qsTr("Undo"); enabled: Document.canUndo; onTriggered: Document.undo() }
-        Entry { text: qsTr("Redo"); enabled: Document.canRedo; onTriggered: Document.redo() }
+        Entry {
+            objectName: "menuUndo"
+            text: qsTr("Undo")
+            enabled: bar.editActive ? Edit.canUndo : Document.canUndo
+            onTriggered: bar.editActive ? Edit.undo() : Document.undo()
+        }
+        Entry {
+            text: qsTr("Redo")
+            enabled: bar.editActive ? Edit.canRedo : Document.canRedo
+            onTriggered: bar.editActive ? Edit.redo() : Document.redo()
+        }
         Divider {}
-        Entry { text: qsTr("Copy"); enabled: Document.selectedNode !== ""; onTriggered: Document.copySelectedNode() }
-        Entry { text: qsTr("Paste"); onTriggered: Document.paste() }
+        Entry {
+            text: qsTr("Copy")
+            enabled: bar.editActive ? Edit.selection.length > 0 : Document.selectedNode !== ""
+            onTriggered: bar.editActive ? Edit.perform("copy") : Document.copySelectedNode()
+        }
+        Entry {
+            text: qsTr("Paste")
+            onTriggered: bar.editActive ? Edit.perform("paste") : Document.paste()
+        }
         Pending { text: qsTr("Paste (Duplicate)") }
         Divider {}
         Pending { text: qsTr("Copy Filters") }
@@ -224,7 +263,8 @@ Controls.MenuBar {
         Entry { text: qsTr("Advanced Audio Properties"); onTriggered: bar.showPanel("audio-mixer") }
     }
     Menu {
-        title: qsTr("&View")
+        // Alt+V is Paste Attributes on the Edit page, and a menu's letter takes the key first.
+        title: bar.editActive ? qsTr("View") : qsTr("&View")
         Entry { text: qsTr("Reset UI"); onTriggered: Workspace.resetLayout() }
         Entry {
             text: qsTr("Fullscreen Interface")
@@ -325,6 +365,73 @@ Controls.MenuBar {
         Pending { text: qsTr("Stream Info") }
         Pending { text: qsTr("Overlays") }
     }
+    // The Edit page's own menus, there while it is in front and gone when it is not.
+    Instantiator {
+        active: bar.editActive
+        model: [
+            {title: qsTr("Trim"), rows: [
+                [qsTr("Selection Mode"), "select-mode"], [qsTr("Trim Edit Mode"), "trim-mode"],
+                [qsTr("Blade Edit Mode"), "blade-mode"], [qsTr("Dynamic Trim Mode"), "dynamic-trim"], [],
+                [qsTr("Razor"), "razor"], [qsTr("Join Clips"), "join"], [],
+                [qsTr("Select Nearest Edit Point"), "select-edit"], [qsTr("Edit Point Type"), "edit-type"],
+                [qsTr("Toggle Video, Audio or Both"), "edit-side"], [],
+                [qsTr("Trim Start to Playhead"), "trim-start"], [qsTr("Trim End to Playhead"), "trim-end"],
+                [qsTr("Extend Edit"), "extend-edit"], [],
+                [qsTr("Nudge One Frame Left"), "nudge-left"], [qsTr("Nudge One Frame Right"), "nudge-right"]]},
+            {title: qsTr("Timeline"), rows: [
+                [qsTr("Insert"), "insert"], [qsTr("Overwrite"), "overwrite"], [qsTr("Replace"), "replace"],
+                [qsTr("Place on Top"), "place-on-top"], [qsTr("Append at End"), "append"],
+                [qsTr("Ripple Overwrite"), "ripple-overwrite"], [qsTr("Fit to Fill"), "fit-to-fill"], [],
+                [qsTr("Add Transition"), "transition"], [],
+                [qsTr("Snapping"), "snapping"], [qsTr("Linked Selection"), "linked-selection"], [],
+                [qsTr("Add Video Track"), "add-video-track"], [qsTr("Add Audio Track"), "add-audio-track"],
+                [qsTr("Delete Empty Tracks"), "delete-empty-tracks"], [qsTr("Delete Gaps"), "close-gaps"], [],
+                [qsTr("Zoom to Fit"), "zoom-fit"], [qsTr("Export Timeline…"), "deliver"]]},
+            {title: qsTr("Clip"), rows: [
+                [qsTr("Enable Clip"), "enable"], [qsTr("Link or Unlink Clips"), "link"],
+                [qsTr("Change Clip Speed…"), "change-speed"], [qsTr("Add Speed Point"), "speed-point"],
+                [qsTr("Reset Speed"), "clear-speed-points"], [qsTr("Freeze Frame"), "freeze"],
+                [qsTr("Paste Attributes…"), "paste-attributes"], [qsTr("Rename Clip…"), "rename"], [],
+                [qsTr("Move Clip Up a Track"), "clip-up"], [qsTr("Move Clip Down a Track"), "clip-down"],
+                [qsTr("Swap Towards Left"), "swap-left"], [qsTr("Swap Towards Right"), "swap-right"], [],
+                [qsTr("New Compound Clip…"), "compound"], [qsTr("Decompose in Place"), "decompose"],
+                [qsTr("Open in Timeline"), "open-in-timeline"], [],
+                [qsTr("Add Flag"), "flag"], [qsTr("Clear Flags"), "clear-flags"]]},
+            {title: qsTr("Mark"), rows: [
+                [qsTr("Mark In"), "mark-in"], [qsTr("Mark Out"), "mark-out"],
+                [qsTr("Clear In and Out"), "clear-range"], [qsTr("Mark Clip"), "mark-clip"],
+                [qsTr("Mark Selection"), "mark-selection"], [],
+                [qsTr("Add Marker"), "marker"], [qsTr("Modify Marker…"), "modify-marker"],
+                [qsTr("Delete Marker"), "delete-marker"], [],
+                [qsTr("Previous Marker"), "previous-marker"], [qsTr("Next Marker"), "next-marker"],
+                [qsTr("Match Frame"), "match-frame"]]}
+        ]
+        delegate: Menu {
+            id: page
+            required property var modelData
+            required property int index
+            title: page.modelData.title
+            Instantiator {
+                model: page.modelData.rows
+                delegate: PageRow { required property var modelData; row: modelData }
+                onObjectAdded: (index, object) => page.insertItem(index, object.made)
+            }
+        }
+        onObjectAdded: (index, object) => bar.insertMenu(2 + index, object)
+        onObjectRemoved: (index, object) => {
+            // Taken, not removed: removing would destroy it, and it is not the bar's to destroy.
+            for (let i = 0; i < bar.count; ++i)
+                if (bar.menuAt(i) === object)
+                    bar.takeMenu(i);
+        }
+    }
+    component PageRow: QtObject {
+        id: line
+        property var row: []
+        readonly property Item made: line.row.length > 0 ? line.entry : line.rule
+        property PageEntry entry: PageEntry { text: line.row[0] || ""; verb: line.row[1] || "" }
+        property Divider rule: Divider {}
+    }
     // Top-level rather than inside Edit, because what it governs is the whole show: whether
     // this machine plays from local copies at all. The directory it keeps them in is in
     // Preferences, where the other machine-wide settings are.
@@ -404,7 +511,8 @@ Controls.MenuBar {
         }
     }
     Menu {
-        title: qsTr("&Tools")
+        // Alt+T is a transition on the Edit page.
+        title: bar.editActive ? qsTr("Tools") : qsTr("&Tools")
         Pending { text: qsTr("Auto-Configuration Wizard") }
         Pending { text: qsTr("Plugin Manager") }
         Divider {}

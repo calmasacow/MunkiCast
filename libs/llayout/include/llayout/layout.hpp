@@ -159,8 +159,8 @@ public:
     /// media table, and the file's details beside the export queue.
     [[nodiscard]] static Layout default_media();
 
-    /// The arrangement for the Edit workspace: bins, the program monitor and the clip's
-    /// properties across the top, the timeline across the bottom.
+    /// The arrangement for the Edit workspace: the media pool, the two viewers and the
+    /// inspector across the top; the effects library, the timeline and the mixer below.
     [[nodiscard]] static Layout default_edit();
 
     /// The arrangement for the Graphics workspace: the stage with the properties and library

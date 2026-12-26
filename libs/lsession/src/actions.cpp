@@ -11,6 +11,13 @@
 namespace lsession {
 namespace {
 
+/// An action of the Edit page. The keys are the ones editors already have in their hands, and
+/// they are live only there: A is a tool on that page and nothing anywhere else.
+ActionDef edit_page(const char* verb, const char* title, const char* trigger) {
+    return {std::string{"timeline."} + verb, title,           "Edit Page", Scope::EditPage,
+            ArgumentKind::None,              trigger};
+}
+
 /// The catalogue.
 ///
 /// Every Global action ships with no default trigger. A default for "start streaming" that
@@ -136,6 +143,156 @@ const std::vector<ActionDef>& catalogue() {
         {"workspace.edge-down", "Dock Panel to Bottom Edge", "Workspace", Scope::Application,
          ArgumentKind::None, ""},
 
+        // --- the Edit page ----------------------------------------------------------------
+        edit_page("select-mode", "Selection Mode", "A"),
+        edit_page("trim-mode", "Trim Edit Mode", "T"),
+        edit_page("blade-mode", "Blade Edit Mode", "B"),
+        edit_page("range-mode", "Range Selection Mode", "R"),
+        edit_page("dynamic-trim", "Dynamic Trim Mode", "W"),
+        edit_page("slip-slide", "Switch Slip or Slide", "S"),
+        edit_page("snapping", "Snapping", "N"),
+        edit_page("linked-selection", "Linked Selection", "Ctrl+Shift+L"),
+        edit_page("link", "Link or Unlink Clips", "Ctrl+Alt+L"),
+        edit_page("insert", "Insert", "F9"),
+        edit_page("overwrite", "Overwrite", "F10"),
+        edit_page("replace", "Replace", "F11"),
+        edit_page("place-on-top", "Place on Top", "F12"),
+        edit_page("ripple-overwrite", "Ripple Overwrite", "Shift+F10"),
+        edit_page("fit-to-fill", "Fit to Fill", "Shift+F11"),
+        edit_page("append", "Append at End", "Shift+F12"),
+        edit_page("razor", "Razor", "Ctrl+B"),
+        edit_page("split", "Split Clip", "Ctrl+\\"),
+        edit_page("join", "Join Clips", "Alt+\\"),
+        edit_page("lift", "Delete Selected", "Backspace"),
+        edit_page("ripple-delete", "Ripple Delete", "Delete"),
+        edit_page("close-gaps", "Delete Gaps", ""),
+        edit_page("cut", "Cut", "Ctrl+X"),
+        edit_page("ripple-cut", "Ripple Cut", "Ctrl+Shift+X"),
+        edit_page("copy", "Copy", "Ctrl+C"),
+        edit_page("paste", "Paste", "Ctrl+V"),
+        edit_page("paste-insert", "Paste Insert", "Ctrl+Shift+V"),
+        edit_page("paste-attributes", "Paste Attributes", "Alt+V"),
+        edit_page("duplicate", "Duplicate", ""),
+        edit_page("select-all", "Select All", "Ctrl+A"),
+        edit_page("deselect", "Deselect All", "Ctrl+Shift+A"),
+        edit_page("select-edit", "Select Nearest Edit Point", "V"),
+        edit_page("select-clip", "Select Nearest Clip", "Shift+V"),
+        edit_page("edit-type", "Edit Point Type", "U"),
+        edit_page("edit-side", "Toggle Video, Audio or Both", "Alt+U"),
+        edit_page("select-forward", "Select Clips Forward", "Y"),
+        edit_page("select-forward-all", "Select Clips Forward on All Tracks", "Alt+Y"),
+        edit_page("select-backward", "Select Clips Backward", "Ctrl+Y"),
+        edit_page("select-backward-all", "Select Clips Backward on All Tracks", "Ctrl+Alt+Y"),
+        edit_page("enable", "Enable Clip", "D"),
+        edit_page("swap-left", "Swap Clips Towards Left", "Ctrl+Shift+,"),
+        edit_page("swap-right", "Swap Clips Towards Right", "Ctrl+Shift+."),
+        edit_page("clip-up", "Move Clip Up a Track", "Alt+Up"),
+        edit_page("clip-down", "Move Clip Down a Track", "Alt+Down"),
+        edit_page("flag", "Add Flag", "G"),
+        edit_page("clear-flags", "Clear Flags", ""),
+        edit_page("compound", "New Compound Clip", ""),
+        edit_page("decompose", "Decompose in Place", ""),
+        edit_page("open-in-timeline", "Open in Timeline", ""),
+        edit_page("rename", "Rename Clip", ""),
+        edit_page("change-speed", "Change Clip Speed", "Ctrl+R"),
+        edit_page("freeze", "Freeze Frame", "Shift+R"),
+        edit_page("speed-point", "Add Speed Point", ""),
+        edit_page("clear-speed-points", "Reset Speed", ""),
+        edit_page("fade-in", "Trim Fade In to Playhead", "Alt+["),
+        edit_page("fade-out", "Trim Fade Out to Playhead", "Alt+]"),
+        edit_page("volume-up", "Clip Volume Up 1 dB", "Ctrl+Alt+="),
+        edit_page("volume-down", "Clip Volume Down 1 dB", "Ctrl+Alt+-"),
+        edit_page("transition", "Add Transition", "Ctrl+T"),
+        edit_page("transition-video", "Add Video Only Transition", "Alt+T"),
+        edit_page("transition-audio", "Add Audio Only Transition", "Shift+T"),
+        edit_page("nudge-left", "Nudge One Frame Left", ","),
+        edit_page("nudge-right", "Nudge One Frame Right", "."),
+        edit_page("nudge-left-more", "Nudge Five Frames Left", "Shift+,"),
+        edit_page("nudge-right-more", "Nudge Five Frames Right", "Shift+."),
+        edit_page("trim-start", "Trim Start to Playhead", "Shift+["),
+        edit_page("trim-end", "Trim End to Playhead", "Shift+]"),
+        edit_page("extend-edit", "Extend Edit", "E"),
+        edit_page("mark-in", "Mark In", "I"),
+        edit_page("mark-out", "Mark Out", "O"),
+        edit_page("clear-in", "Clear In", "Alt+I"),
+        edit_page("clear-out", "Clear Out", "Alt+O"),
+        edit_page("clear-range", "Clear In and Out", "Alt+X"),
+        edit_page("mark-clip", "Mark Clip", "X"),
+        edit_page("mark-selection", "Mark Selection", "Shift+A"),
+        edit_page("go-in", "Go to In", "Shift+I"),
+        edit_page("go-out", "Go to Out", "Shift+O"),
+        edit_page("marker", "Add Marker", "M"),
+        edit_page("modify-marker", "Modify Marker", "Shift+M"),
+        edit_page("delete-marker", "Delete Marker", "Alt+M"),
+        edit_page("reverse", "Play Reverse", "J"),
+        edit_page("stop", "Stop", "K"),
+        edit_page("forward", "Play Forward", "L"),
+        edit_page("play", "Play or Stop", "Space"),
+        edit_page("fast-reverse", "Fast Reverse", "Shift+J"),
+        edit_page("fast-forward", "Fast Forward", "Shift+L"),
+        edit_page("play-around", "Play Around Current Frame", "/"),
+        edit_page("loop", "Loop", "Ctrl+/"),
+        edit_page("play-in-out", "Play In to Out", "Alt+/"),
+        edit_page("step-left", "Step One Frame Left", "Left"),
+        edit_page("step-right", "Step One Frame Right", "Right"),
+        edit_page("second-left", "Step One Second Left", "Shift+Left"),
+        edit_page("second-right", "Step One Second Right", "Shift+Right"),
+        edit_page("previous-edit", "Previous Edit", "Up"),
+        edit_page("next-edit", "Next Edit", "Down"),
+        edit_page("clip-first", "First Frame of Clip", ";"),
+        edit_page("clip-last", "Last Frame of Clip", "'"),
+        edit_page("previous-marker", "Previous Marker", "Shift+Up"),
+        edit_page("next-marker", "Next Marker", "Shift+Down"),
+        edit_page("previous-key", "Previous Keyframe", "["),
+        edit_page("next-key", "Next Keyframe", "]"),
+        edit_page("previous-gap", "Previous Gap", "Ctrl+Alt+;"),
+        edit_page("next-gap", "Next Gap", "Ctrl+Alt+'"),
+        edit_page("start", "Go to Start", "Home"),
+        edit_page("end", "Go to End", "End"),
+        edit_page("match-frame", "Match Frame", "F"),
+        edit_page("zoom-in", "Zoom In", "Ctrl+="),
+        edit_page("zoom-out", "Zoom Out", "Ctrl+-"),
+        edit_page("zoom-fit", "Zoom to Fit", "Shift+Z"),
+        edit_page("viewer-toggle", "Source or Timeline Viewer", "Q"),
+        edit_page("full-screen", "Full Screen Viewer", "Ctrl+F"),
+        edit_page("add-video-track", "Add Video Track", ""),
+        edit_page("add-audio-track", "Add Audio Track", ""),
+        edit_page("delete-empty-tracks", "Delete Empty Tracks", ""),
+        edit_page("deliver", "Export Timeline", "Ctrl+E"),
+        edit_page("video-destination-1", "Video Destination V1", "Alt+1"),
+        edit_page("video-destination-2", "Video Destination V2", "Alt+2"),
+        edit_page("video-destination-3", "Video Destination V3", "Alt+3"),
+        edit_page("video-destination-4", "Video Destination V4", "Alt+4"),
+        edit_page("video-destination-5", "Video Destination V5", "Alt+5"),
+        edit_page("video-destination-6", "Video Destination V6", "Alt+6"),
+        edit_page("video-destination-7", "Video Destination V7", "Alt+7"),
+        edit_page("video-destination-8", "Video Destination V8", "Alt+8"),
+        edit_page("audio-destination-1", "Audio Destination A1", "Ctrl+Alt+1"),
+        edit_page("audio-destination-2", "Audio Destination A2", "Ctrl+Alt+2"),
+        edit_page("audio-destination-3", "Audio Destination A3", "Ctrl+Alt+3"),
+        edit_page("audio-destination-4", "Audio Destination A4", "Ctrl+Alt+4"),
+        edit_page("audio-destination-5", "Audio Destination A5", "Ctrl+Alt+5"),
+        edit_page("audio-destination-6", "Audio Destination A6", "Ctrl+Alt+6"),
+        edit_page("audio-destination-7", "Audio Destination A7", "Ctrl+Alt+7"),
+        edit_page("audio-destination-8", "Audio Destination A8", "Ctrl+Alt+8"),
+        edit_page("lock-1", "Lock Track V1", "Alt+Shift+1"),
+        edit_page("lock-2", "Lock Track V2", "Alt+Shift+2"),
+        edit_page("lock-3", "Lock Track V3", "Alt+Shift+3"),
+        edit_page("lock-4", "Lock Track V4", "Alt+Shift+4"),
+        edit_page("lock-5", "Lock Track V5", "Alt+Shift+5"),
+        edit_page("lock-6", "Lock Track V6", "Alt+Shift+6"),
+        edit_page("lock-7", "Lock Track V7", "Alt+Shift+7"),
+        edit_page("lock-8", "Lock Track V8", "Alt+Shift+8"),
+        edit_page("auto-select-1", "Auto Select V1", "Alt+F1"),
+        edit_page("auto-select-2", "Auto Select V2", "Alt+F2"),
+        edit_page("auto-select-3", "Auto Select V3", "Alt+F3"),
+        // Alt+F4 closes windows nearly everywhere, so this one is left for the user to choose.
+        edit_page("auto-select-4", "Auto Select V4", ""),
+        edit_page("auto-select-5", "Auto Select V5", "Alt+F5"),
+        edit_page("auto-select-6", "Auto Select V6", "Alt+F6"),
+        edit_page("auto-select-7", "Auto Select V7", "Alt+F7"),
+        edit_page("auto-select-8", "Auto Select V8", "Alt+F8"),
+
         // --- the show, global scope -------------------------------------------------------
         {"scene.switch", "Switch to Scene", "Scenes", Scope::Global, ArgumentKind::Scene, ""},
         {"deck.transition", "Transition", "Scenes", Scope::Global, ArgumentKind::None, ""},
@@ -177,12 +334,19 @@ constexpr std::string_view kSeparator = ":";
 } // namespace
 
 std::string_view to_string(Scope s) {
-    return s == Scope::Application ? "application" : "global";
+    switch (s) {
+    case Scope::Application: return "application";
+    case Scope::EditPage:    return "edit-page";
+    case Scope::Global:      break;
+    }
+    return "global";
 }
 
 std::optional<Scope> scope_from_string(std::string_view s) {
     if (s == "application")
         return Scope::Application;
+    if (s == "edit-page")
+        return Scope::EditPage;
     if (s == "global")
         return Scope::Global;
     return std::nullopt;
@@ -269,7 +433,7 @@ Resolved resolve(const ActionRef& ref, const ldoc::Project& project) {
 
     // Workspace actions do not touch the document at all -- the layout is not part of it
     // (ADR-0021) -- so they resolve to nothing here and are performed by the shell.
-    if (ref.action.starts_with("workspace."))
+    if (ref.action.starts_with("workspace.") || ref.action.starts_with("timeline."))
         return Resolved{Outcome::Workspace, std::nullopt, {}};
 
     return Resolved{Outcome::NotYetAvailable, std::nullopt,
@@ -356,7 +520,8 @@ std::optional<ActionRef> Bindings::conflict(const ActionRef& ref, std::string_vi
         const ActionDef* other_def = find_action(other.action);
         // Only within a scope. An application shortcut and a global one can share a key: they
         // are delivered by different things, in different circumstances, and refusing that would
-        // make the global list needlessly cramped.
+        // make the global list needlessly cramped. The Edit page's own keys come before the
+        // application's while it is on screen, so sharing one with it is not a clash either.
         if (!other_def || other_def->scope != def->scope)
             continue;
         if (trigger_for(other) == trigger)

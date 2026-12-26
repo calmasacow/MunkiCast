@@ -12,6 +12,8 @@
 #include <QThread>
 #include <QVector>
 
+#include <array>
+
 namespace munkicast::ui {
 
 /// Filmstrips and waveforms for the clips on a timeline.
@@ -60,6 +62,13 @@ public:
     /// nothing when the file has not been looked at yet.
     Q_INVOKABLE [[nodiscard]] double peakAt(const QString& path, double seconds) const;
 
+    /// The filmstrip itself: `kFrames` pictures side by side, evenly spaced over the file.
+    static constexpr int kFrames = 24;
+    [[nodiscard]] QImage strip(const QString& path) const;
+    /// How loud the file is, `kEnvelopeRate` numbers a second from 0 to 1. Empty until built.
+    static constexpr int kEnvelopeRate = 100;
+    [[nodiscard]] QVector<float> envelope(const QString& path) const;
+
 signals:
     void ready();
 
@@ -70,8 +79,8 @@ private:
                const QVector<float>& envelope);
 
     class Worker;
-    QThread thread_;
-    Worker* worker_ = nullptr;
+    std::array<QThread, 2> threads_;
+    std::array<Worker*, 2> workers_{};
     QHash<QString, QImage> cache_;
     /// Media length in seconds, by path, learned while building artwork.
     QHash<QString, double> durations_;

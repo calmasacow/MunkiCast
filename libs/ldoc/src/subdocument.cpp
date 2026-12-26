@@ -28,30 +28,42 @@ std::optional<TrackKind> track_kind_from_string(std::string_view s) {
     return std::nullopt;
 }
 
+namespace {
+constexpr std::pair<TransitionKind, std::string_view> kTransitions[] = {
+    {TransitionKind::Cut, "cut"},
+    {TransitionKind::CrossDissolve, "cross-dissolve"},
+    {TransitionKind::DipToBlack, "dip-to-black"},
+    {TransitionKind::DipToWhite, "dip-to-white"},
+    {TransitionKind::Push, "push"},
+    {TransitionKind::Slide, "slide"},
+    {TransitionKind::Zoom, "zoom"},
+    {TransitionKind::WipeRight, "wipe-right"},
+    {TransitionKind::WipeLeft, "wipe-left"},
+    {TransitionKind::WipeDown, "wipe-down"},
+    {TransitionKind::WipeUp, "wipe-up"},
+    {TransitionKind::Iris, "iris"},
+    {TransitionKind::ClockWipe, "clock-wipe"},
+};
+} // namespace
+
 std::string_view to_string(TransitionKind k) {
-    switch (k) {
-    case TransitionKind::Cut:
-        return "cut";
-    case TransitionKind::CrossDissolve:
-        return "cross-dissolve";
-    case TransitionKind::DipToBlack:
-        return "dip-to-black";
-    case TransitionKind::Push:
-        return "push";
-    }
-    return "cut";
+    const auto it = std::ranges::find(kTransitions, k, [](const auto& p) { return p.first; });
+    return it == std::end(kTransitions) ? "cut" : it->second;
 }
 
 std::optional<TransitionKind> transition_kind_from_string(std::string_view s) {
-    if (s == "cut")
-        return TransitionKind::Cut;
-    if (s == "cross-dissolve")
-        return TransitionKind::CrossDissolve;
-    if (s == "dip-to-black")
-        return TransitionKind::DipToBlack;
-    if (s == "push")
-        return TransitionKind::Push;
-    return std::nullopt;
+    const auto it = std::ranges::find(kTransitions, s, [](const auto& p) { return p.second; });
+    return it == std::end(kTransitions) ? std::nullopt : std::optional{it->first};
+}
+
+const std::vector<TransitionKind>& transition_kinds() {
+    static const std::vector<TransitionKind> all = [] {
+        std::vector<TransitionKind> out;
+        for (const auto& [kind, name] : kTransitions)
+            out.push_back(kind);
+        return out;
+    }();
+    return all;
 }
 
 std::string_view to_string(AutomationMode m) {
@@ -174,6 +186,90 @@ double Ease::shape(double t) const {
     return t;
 }
 
+// ---- Clip ------------------------------------------------------------------------------------
+
+const std::vector<ClipParam>& clip_params() {
+    // Positions are pixels of the timeline's own frame, from its middle; crops are pixels of it
+    // too. Ratios are 1 for "as it is". The limits are what the inspector's sliders cover.
+    static const std::vector<ClipParam> all = {
+        {"zoom_x", 1.0, 0.0, 10.0},      {"zoom_y", 1.0, 0.0, 10.0},
+        {"pos_x", 0.0, -8192.0, 8192.0}, {"pos_y", 0.0, -8192.0, 8192.0},
+        {"rotation", 0.0, -3600.0, 3600.0},
+        {"anchor_x", 0.0, -8192.0, 8192.0}, {"anchor_y", 0.0, -8192.0, 8192.0},
+        {"opacity", 100.0, 0.0, 100.0},
+        {"crop_left", 0.0, 0.0, 8192.0}, {"crop_right", 0.0, 0.0, 8192.0},
+        {"crop_top", 0.0, 0.0, 8192.0},  {"crop_bottom", 0.0, 0.0, 8192.0},
+        {"crop_soft", 0.0, 0.0, 500.0},
+        {"volume", 0.0, -100.0, 30.0},   {"pan", 0.0, -100.0, 100.0},
+    };
+    return all;
+}
+
+const ClipParam* clip_param(std::string_view name) {
+    const auto it = std::ranges::find(clip_params(), name, &ClipParam::name);
+    return it == clip_params().end() ? nullptr : &*it;
+}
+
+std::string_view param_title(std::string_view name) {
+    if (name.starts_with("zoom"))
+        return "zoom";
+    if (name.starts_with("pos"))
+        return "position";
+    if (name.starts_with("anchor"))
+        return "anchor point";
+    if (name.starts_with("crop"))
+        return "cropping";
+    return name;
+}
+
+bool Clip::bypassed(std::string_view group) const {
+    const auto it = settings.find("bypass_" + std::string{group});
+    const bool* on = it == settings.end() ? nullptr : std::get_if<bool>(&it->second);
+    return on && *on;
+}
+
+double Clip::param(std::string_view which, Frame at) const {
+    if (!settings.empty()) {
+        const std::string_view group = which == "opacity"          ? "composite"
+                                       : which.starts_with("crop") ? "crop"
+                                       : which == "volume" || which == "pan" ? "audio"
+                                                                             : "transform";
+        if (bypassed(group)) {
+            const ClipParam* info = clip_param(which);
+            return info ? info->standard : 0.0;
+        }
+    }
+    return param_set(which, at);
+}
+
+double Clip::param_set(std::string_view which, Frame at) const {
+    if (const auto it = params.find(which); it != params.end())
+        return it->second.value_at(at - start);
+    const ClipParam* info = clip_param(which);
+    return info ? info->standard : 0.0;
+}
+
+double Clip::media_at(Frame at) const {
+    double position = static_cast<double>(source_in) + source_sub;
+    const Frame into = at - start;
+    // Each stretch of the clip runs at one speed; the position is the sum of what each covered.
+    Frame from = 0;
+    double pace = speed;
+    for (const SpeedPoint& point : ramp) {
+        if (point.at >= into)
+            break;
+        position += static_cast<double>(point.at - from) * pace;
+        from = point.at;
+        pace = point.speed;
+    }
+    return position + static_cast<double>(into - from) * pace;
+}
+
+Frame Clip::source_at(Frame at) const {
+    // A hair is added before rounding down: 0.1 ten times over is a shade under 1.
+    return static_cast<Frame>(std::floor(media_at(at) + 1e-6));
+}
+
 // ---- Track -----------------------------------------------------------------------------------
 
 const Clip* Track::clip(const Id& wanted) const {
@@ -273,6 +369,27 @@ std::optional<std::string> Timeline::validate() const {
                 return std::format("clips '{}' and later overlap or are out of order on track "
                                    "'{}'",
                                    c.name, t.name);
+            if (c.fade_in < 0 || c.fade_out < 0)
+                return std::format("clip '{}' has a fade of negative length", c.name);
+            if (!std::isfinite(c.speed) || !std::isfinite(c.source_sub) || c.source_sub < 0.0 ||
+                c.source_sub >= 1.0)
+                return std::format("clip '{}' has a speed that is not a number", c.name);
+            Frame last = 0;
+            for (const SpeedPoint& p : c.ramp) {
+                if (p.at <= last || !std::isfinite(p.speed))
+                    return std::format("clip '{}' has speed changes out of order", c.name);
+                last = p.at;
+            }
+            for (const auto& [key, channel] : c.params) {
+                if (!clip_param(key))
+                    return std::format("clip '{}' has an unknown setting '{}'", c.name, key);
+                if (!std::isfinite(channel.constant) ||
+                    std::ranges::any_of(channel.keys,
+                                        [](const Keyframe& k) { return !std::isfinite(k.value); }) ||
+                    std::ranges::adjacent_find(channel.keys, std::ranges::greater_equal{},
+                                               &Keyframe::at) != channel.keys.end())
+                    return std::format("clip '{}' has '{}' keyframes out of order", c.name, key);
+            }
             previous_end = c.end();
             first = false;
         }

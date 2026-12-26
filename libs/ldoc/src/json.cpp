@@ -1234,6 +1234,41 @@ Channel dec_channel(Rd& rd, const Jv& parent, const char* key, std::string_view 
     return c;
 }
 
+Jv enc_markers(const std::vector<Marker>& markers) {
+    Jv out{Json::arrayValue};
+    for (const Marker& m : markers) {
+        Jv o{Json::objectValue};
+        o["id"] = enc(m.id);
+        o["at"] = static_cast<Json::Int64>(m.at);
+        o["name"] = m.name;
+        o["color"] = static_cast<Json::UInt>(m.color);
+        if (!m.note.empty())
+            o["note"] = m.note;
+        if (m.duration != 0)
+            o["duration"] = static_cast<Json::Int64>(m.duration);
+        out.append(o);
+    }
+    return out;
+}
+
+std::vector<Marker> dec_markers(Rd& rd, const Jv& parent, std::string_view path) {
+    std::vector<Marker> out;
+    if (const Jv* markers = rd.array(parent, "markers", path)) {
+        for (const Jv& mv : *markers) {
+            Marker m;
+            m.id = rd.id(mv, "id", "marker");
+            m.at = rd.integer(mv, "at", "marker", 0);
+            m.name = rd.text(mv, "name", "marker");
+            m.color = static_cast<std::uint32_t>(rd.integer(mv, "color", "marker", 0xFFCC00));
+            if (mv.isObject() && mv.isMember("note"))
+                m.note = rd.text(mv, "note", "marker");
+            m.duration = rd.integer(mv, "duration", "marker", 0);
+            out.push_back(std::move(m));
+        }
+    }
+    return out;
+}
+
 Jv enc_clip(const Clip& c) {
     Jv o{Json::objectValue};
     o["id"] = enc(c.id);
@@ -1258,7 +1293,81 @@ Jv enc_clip(const Clip& c) {
     }
     if (!c.effects.empty())
         o["effects"] = enc_array(c.effects);
+    // Everything below is written only when it has been set. Most clips are a plain cut, and a
+    // plain cut should read as one.
+    if (!c.link.is_nil())
+        o["link"] = enc(c.link);
+    if (!c.enabled)
+        o["enabled"] = false;
+    if (c.color != 0)
+        o["color"] = static_cast<Json::UInt>(c.color);
+    for (const std::uint32_t flag : c.flags)
+        o["flags"].append(static_cast<Json::UInt>(flag));
+    if (!c.markers.empty())
+        o["markers"] = enc_markers(c.markers);
+    if (!c.generator.empty())
+        o["generator"] = c.generator;
+    if (!c.settings.empty())
+        o["settings"] = enc(c.settings);
+    for (const auto& [key, channel] : c.params)
+        o["params"][key] = enc_channel(channel);
+    if (c.blend != BlendMode::Normal)
+        o["blend"] = std::string{to_string(c.blend)};
+    if (c.flip_x)
+        o["flip_x"] = true;
+    if (c.flip_y)
+        o["flip_y"] = true;
+    if (c.fade_in != 0)
+        o["fade_in"] = static_cast<Json::Int64>(c.fade_in);
+    if (c.fade_out != 0)
+        o["fade_out"] = static_cast<Json::Int64>(c.fade_out);
+    if (c.speed != 1.0)
+        o["speed"] = c.speed;
+    if (c.source_sub != 0.0)
+        o["source_sub"] = c.source_sub;
+    for (const SpeedPoint& p : c.ramp) {
+        Jv point{Json::objectValue};
+        point["at"] = static_cast<Json::Int64>(p.at);
+        point["speed"] = p.speed;
+        o["ramp"].append(point);
+    }
     return o;
+}
+
+/// The settings a clip gained after the first timelines were written. Absent means the default.
+void dec_clip_look(Rd& rd, const Jv& cv, Clip& clip) {
+    if (!cv.isObject())
+        return;
+    if (cv.isMember("link"))
+        clip.link = rd.id(cv, "link", "clip");
+    clip.enabled = rd.boolean(cv, "enabled", "clip", true);
+    clip.color = static_cast<std::uint32_t>(rd.integer(cv, "color", "clip", 0)) & 0xFFFFFFU;
+    if (const Jv* flags = cv.isMember("flags") ? rd.array(cv, "flags", "clip") : nullptr)
+        for (const Jv& f : *flags)
+            if (f.isUInt())
+                clip.flags.push_back(f.asUInt() & 0xFFFFFFU);
+    if (cv.isMember("markers"))
+        clip.markers = dec_markers(rd, cv, "clip");
+    if (cv.isMember("generator"))
+        clip.generator = rd.text(cv, "generator", "clip");
+    if (cv.isMember("settings"))
+        clip.settings = dec_params(rd, cv, "settings", "clip");
+    if (const Jv* params = cv.isMember("params") ? rd.object(cv, "params", "clip") : nullptr)
+        for (const std::string& key : params->getMemberNames())
+            if (clip_param(key)) // a setting only a newer build knows is left behind, not fatal
+                clip.params.emplace(key, dec_channel(rd, *params, key.c_str(), "clip"));
+    if (cv.isMember("blend"))
+        clip.blend = rd.enumerated(cv, "blend", "clip", blend_mode_from_string, BlendMode::Normal);
+    clip.flip_x = rd.boolean(cv, "flip_x", "clip", false);
+    clip.flip_y = rd.boolean(cv, "flip_y", "clip", false);
+    clip.fade_in = rd.integer(cv, "fade_in", "clip", 0);
+    clip.fade_out = rd.integer(cv, "fade_out", "clip", 0);
+    clip.speed = rd.number(cv, "speed", "clip", 1.0);
+    clip.source_sub = rd.number(cv, "source_sub", "clip", 0.0);
+    if (const Jv* ramp = cv.isMember("ramp") ? rd.array(cv, "ramp", "clip") : nullptr)
+        for (const Jv& p : *ramp)
+            clip.ramp.push_back(
+                SpeedPoint{rd.integer(p, "at", "clip", 0), rd.number(p, "speed", "clip", 1.0)});
 }
 
 Jv enc_track(const Track& t) {
@@ -1275,6 +1384,12 @@ Jv enc_track(const Track& t) {
     o["automation"] = std::string{to_string(t.automation)};
     o["patched"] = t.patched;
     o["armed"] = t.armed;
+    if (!t.auto_select)
+        o["auto_select"] = false;
+    if (t.color != 0)
+        o["color"] = static_cast<Json::UInt>(t.color);
+    if (t.height != 0)
+        o["height"] = t.height;
     Jv clips{Json::arrayValue};
     for (const Clip& c : t.clips)
         clips.append(enc_clip(c));
@@ -1396,6 +1511,8 @@ std::string timeline_to_json(const Timeline& timeline, std::uint64_t generation)
     root["height"] = timeline.height;
     root["playhead"] = static_cast<Json::Int64>(timeline.playhead);
     root["master_gain_db"] = timeline.master_gain_db;
+    if (timeline.first_timecode != 0)
+        root["first_timecode"] = static_cast<Json::Int64>(timeline.first_timecode);
     if (timeline.in_point)
         root["in_point"] = static_cast<Json::Int64>(*timeline.in_point);
     if (timeline.out_point)
@@ -1406,16 +1523,7 @@ std::string timeline_to_json(const Timeline& timeline, std::uint64_t generation)
         tracks.append(enc_track(t));
     root["tracks"] = tracks;
 
-    Jv markers{Json::arrayValue};
-    for (const Marker& m : timeline.markers) {
-        Jv o{Json::objectValue};
-        o["id"] = enc(m.id);
-        o["at"] = static_cast<Json::Int64>(m.at);
-        o["name"] = m.name;
-        o["color"] = static_cast<Json::UInt>(m.color);
-        markers.append(o);
-    }
-    root["markers"] = markers;
+    root["markers"] = enc_markers(timeline.markers);
     return write(root);
 }
 
@@ -1490,6 +1598,7 @@ std::expected<SubdocFile<Timeline>, std::string> timeline_from_json(std::string_
     t.height = rd.integer32(*root, "height", "timeline", t.height);
     t.playhead = rd.integer(*root, "playhead", "timeline", 0);
     t.master_gain_db = rd.number(*root, "master_gain_db", "timeline", 0.0);
+    t.first_timecode = rd.integer(*root, "first_timecode", "timeline", 0);
     if (root->isMember("in_point"))
         t.in_point = rd.integer(*root, "in_point", "timeline", 0);
     if (root->isMember("out_point"))
@@ -1512,6 +1621,10 @@ std::expected<SubdocFile<Timeline>, std::string> timeline_from_json(std::string_
             track.armed = rd.boolean(tv, "armed", "track", false);
             track.automation = rd.enumerated(tv, "automation", "track",
                                              automation_mode_from_string, AutomationMode::Read);
+            track.auto_select = rd.boolean(tv, "auto_select", "track", true);
+            track.color =
+                static_cast<std::uint32_t>(rd.integer(tv, "color", "track", 0)) & 0xFFFFFFU;
+            track.height = rd.integer32(tv, "height", "track", 0);
             if (const Jv* clips = rd.array(tv, "clips", "track")) {
                 for (const Jv& cv : *clips) {
                     Clip clip;
@@ -1542,6 +1655,7 @@ std::expected<SubdocFile<Timeline>, std::string> timeline_from_json(std::string_
                             rd.enumerated(*tr, "align", "clip", transition_align_from_string,
                                           TransitionAlign::Centre);
                     }
+                    dec_clip_look(rd, cv, clip);
                     track.clips.push_back(std::move(clip));
                 }
             }
@@ -1549,16 +1663,7 @@ std::expected<SubdocFile<Timeline>, std::string> timeline_from_json(std::string_
         }
     }
 
-    if (const Jv* markers = rd.array(*root, "markers", "timeline")) {
-        for (const Jv& mv : *markers) {
-            Marker m;
-            m.id = rd.id(mv, "id", "marker");
-            m.at = rd.integer(mv, "at", "marker", 0);
-            m.name = rd.text(mv, "name", "marker");
-            m.color = static_cast<std::uint32_t>(rd.integer(mv, "color", "marker", 0xFFCC00));
-            t.markers.push_back(std::move(m));
-        }
-    }
+    t.markers = dec_markers(rd, *root, "timeline");
 
     if (!rd.ok())
         return std::unexpected(rd.error());

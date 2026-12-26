@@ -6,30 +6,53 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import MunkiCast
 
-/// The Audio Track Mixer: one strip per audio track, and the master.
+/// The Mixer: a strip for each audio track, and the main output.
 ///
-/// Separate from the show's Audio Mixer panel, which meters buses going to air. This meters an
-/// edit being reviewed, and its levels belong to the `.mtime` document rather than to the show
-/// -- a cut carries its own balance to whatever machine opens it.
+/// Separate from the show's Audio Mixer panel, which meters buses going to air. This one is
+/// the timeline's, and its levels are kept in the timeline -- a cut carries its own balance to
+/// whatever machine opens it.
 Item {
     id: panel
 
     readonly property var levels: Edit.levels
     readonly property bool ready: Edit.hasTimeline
+    readonly property real stripWidth: Math.max(46, Math.min(58,
+        (panel.width - 1) / Math.max(1, panel.levels.length + 1)))
 
-    /// dB to a 0..1 fraction of the meter's height.
-    ///
-    /// -60 at the bottom, 0 at the top, and the scale deliberately not linear in dB: the top
-    /// twelve decibels are where mixing decisions are made, so they get a third of the height.
-    function meterFraction(db) {
-        const clamped = Math.max(-60, Math.min(6, db));
-        return Math.pow((clamped + 60) / 66, 1.8);
+    /// How far up a strip a level is. Even in decibels down to -20 and tighter below: the top
+    /// of the range is where mixing is done.
+    function share(db) {
+        const marks = [[-100, 0], [-60, 0.06], [-40, 0.2], [-20, 0.45], [-10, 0.63], [0, 0.84], [10, 1]];
+        if (db <= marks[0][0])
+            return 0;
+        for (let i = 1; i < marks.length; ++i)
+            if (db <= marks[i][0]) {
+                const a = marks[i - 1], b = marks[i];
+                return a[1] + (b[1] - a[1]) * (db - a[0]) / (b[0] - a[0]);
+            }
+        return 1;
+    }
+    /// The same backwards, for a fader to land under the pointer.
+    function level(share) {
+        const marks = [[-100, 0], [-60, 0.06], [-40, 0.2], [-20, 0.45], [-10, 0.63], [0, 0.84], [10, 1]];
+        for (let i = 1; i < marks.length; ++i)
+            if (share <= marks[i][1]) {
+                const a = marks[i - 1], b = marks[i];
+                return a[0] + (b[0] - a[0]) * (share - a[1]) / (b[1] - a[1]);
+            }
+        return 10;
     }
 
     Rectangle {
         anchors.fill: parent
-        color: Theme.c.window
+        color: Theme.c.panelBackground
     }
+    MouseArea {
+        anchors.fill: parent
+        onPressed: event => { Workspace.focusPanel("edit-audio"); event.accepted = false; }
+    }
+
+    EditMenus { id: menus; home: panel }
 
     Text {
         anchors.centerIn: parent
@@ -42,22 +65,266 @@ Item {
         color: Theme.c.textMuted
     }
 
-    Text {
-        anchors.centerIn: parent
-        width: parent.width - 20
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.WordWrap
-        visible: panel.ready && panel.levels.length === 0
-        text: qsTr("No audio tracks. Add one from the timeline.")
-        font.pixelSize: 11
-        color: Theme.c.textMuted
+    /// One colour's worth of a meter bar.
+    component Part: Rectangle {
+        required property real level
+        required property real from
+        required property real to
+        readonly property real upper: Math.min(panel.share(to), panel.share(level))
+        width: 5
+        y: parent.height * (1 - upper)
+        height: Math.max(0, parent.height * (upper - panel.share(from)))
     }
 
-    // The strips scroll sideways: a mix with eight tracks does not fit a docked panel, and
-    // squeezing the strips would cost the meters the height that makes them readable.
+    component Strip: Item {
+        id: strip
+
+        property string number: ""
+        property string name: ""
+        property bool main: false
+        property real gain: 0
+        property real pan: 0
+        property real leftDb: -100
+        property real rightDb: -100
+        property real peak: -100
+        property bool muted: false
+        property bool solo: false
+        property bool audible: true
+        property color tint: Theme.c.accent
+
+        signal gained(real db)
+        signal panned(real pan)
+        signal mutePressed
+        signal soloPressed
+        signal menuAsked(var item, real x, real y)
+
+        width: panel.stripWidth
+
+        Rectangle {
+            anchors { right: parent.right; top: parent.top; bottom: parent.bottom }
+            width: 1
+            color: Theme.c.border
+        }
+        Column {
+            id: head
+            anchors { left: parent.left; right: parent.right; top: parent.top }
+
+            Item {
+                width: parent.width
+                height: 24
+                Rectangle {
+                    anchors { left: parent.left; right: parent.right; top: parent.top; rightMargin: 1 }
+                    height: 2
+                    color: strip.main ? "#c9a227" : "#4b9368"
+                }
+                Text {
+                    anchors.centerIn: parent
+                    text: strip.number
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                    color: Theme.c.text
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.RightButton
+                    onClicked: event => strip.menuAsked(this, event.x, event.y)
+                }
+            }
+            // Where it sits, left to right: a square with a spot in it.
+            Rectangle {
+                id: field
+                objectName: "mixerPan"
+                visible: !strip.main
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: strip.width - 14
+                height: 26
+                radius: 2
+                color: "#1b1b1f"
+                Rectangle {
+                    anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; bottom: parent.bottom
+                              topMargin: 4; bottomMargin: 4 }
+                    width: 1
+                    color: "#3a3a40"
+                }
+                Rectangle {
+                    x: (field.width - 6) * (strip.pan + 1) / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 6; height: 6; radius: 3
+                    color: "#4aa3df"
+                }
+                MouseArea {
+                    id: panMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    preventStealing: true
+                    function put(x) {
+                        let to = Math.max(-1, Math.min(1, (x - 3) / (field.width - 6) * 2 - 1));
+                        if (Math.abs(to) < 0.06) to = 0;
+                        strip.panned(to);
+                    }
+                    onPressed: event => panMouse.put(event.x)
+                    onPositionChanged: event => { if (panMouse.pressed) panMouse.put(event.x); }
+                    onReleased: Edit.endGesture()
+                    onDoubleClicked: { strip.panned(0); Edit.endGesture(); }
+                }
+                ToolTipText {
+                    text: Math.abs(strip.pan) < 0.005 ? qsTr("Pan: center")
+                        : (strip.pan < 0 ? qsTr("Pan: left %1") : qsTr("Pan: right %1"))
+                          .arg(Math.round(Math.abs(strip.pan) * 100))
+                    visible: panMouse.containsMouse
+                    hoverArea: panMouse
+                }
+            }
+            Item { visible: strip.main; width: 1; height: 26 }
+            Text {
+                width: parent.width
+                height: 20
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                text: strip.name
+                font.pixelSize: 10
+                color: strip.audible ? Theme.c.text : Theme.c.textMuted
+                elide: Text.ElideRight
+            }
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter
+                height: 20
+                spacing: 3
+                Repeater {
+                    model: strip.main ? [] : ["S", "M"]
+                    delegate: Rectangle {
+                        id: key
+                        required property string modelData
+                        readonly property bool on: key.modelData === "S" ? strip.solo : strip.muted
+                        objectName: "mixer" + key.modelData
+                        width: 17; height: 15; radius: 2
+                        color: key.on ? (key.modelData === "S" ? "#c9a227" : "#c4463c") : "transparent"
+                        border.width: 1
+                        border.color: key.on ? "transparent" : "#55555b"
+                        Text {
+                            anchors.centerIn: parent
+                            text: key.modelData
+                            font.pixelSize: 9
+                            color: key.on ? "#101012" : Theme.c.textMuted
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: key.modelData === "S" ? strip.soloPressed() : strip.mutePressed()
+                        }
+                    }
+                }
+            }
+            EditNumber {
+                objectName: "mixerGain"
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: strip.width - 12
+                value: strip.gain
+                decimals: 1
+                minimum: -100; maximum: 10
+                pace: 0.1
+                onMoved: v => strip.gained(v)
+                onReleased: Edit.endGesture()
+            }
+        }
+
+        Item {
+            id: run
+            anchors { left: parent.left; right: parent.right; top: head.bottom; bottom: parent.bottom
+                      topMargin: 10; bottomMargin: 10 }
+
+            Repeater {
+                model: strip.width >= 50 ? [10, 0, -10, -20, -40] : []
+                delegate: Text {
+                    required property int modelData
+                    x: strip.width / 2 - 8
+                    width: 14
+                    horizontalAlignment: Text.AlignHCenter
+                    y: run.height * (1 - panel.share(modelData)) - height / 2
+                    text: Math.abs(modelData)
+                    font.pixelSize: 8
+                    color: "#77777d"
+                }
+            }
+
+            // The fader.
+            Rectangle {
+                id: slot
+                x: 13
+                width: 2
+                height: parent.height
+                color: "#16161a"
+            }
+            Rectangle {
+                objectName: "mixerFader"
+                x: slot.x - 5
+                y: run.height * (1 - panel.share(strip.gain)) - height / 2
+                width: 12; height: 18; radius: 2
+                color: grab.pressed ? "#ffffff" : "#c9c9cf"
+                Rectangle {
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
+                    height: 2
+                    color: "#36363a"
+                }
+            }
+            MouseArea {
+                id: grab
+                objectName: "mixerFaderArea"
+                x: 2
+                width: 24
+                height: parent.height
+                preventStealing: true
+                property real off: 0
+                onPressed: event => {
+                    const cap = run.height * (1 - panel.share(strip.gain));
+                    // Taken by the cap it does not jump; anywhere else it goes there.
+                    grab.off = Math.abs(event.y - cap) < 10 ? event.y - cap : 0;
+                    if (grab.off === 0)
+                        strip.gained(panel.level(1 - event.y / run.height));
+                }
+                onPositionChanged: event => {
+                    if (grab.pressed)
+                        strip.gained(panel.level(Math.max(0, Math.min(1,
+                            1 - (event.y - grab.off) / run.height))));
+                }
+                onReleased: Edit.endGesture()
+                onDoubleClicked: { strip.gained(0); Edit.endGesture(); }
+            }
+
+            // The meter: two bars, green to -10, yellow to 0, red over.
+            Row {
+                anchors { right: parent.right; rightMargin: 7 }
+                height: parent.height
+                spacing: 1
+                Repeater {
+                    model: 2
+                    delegate: Rectangle {
+                        id: well
+                        required property int index
+                        readonly property real db: well.index === 0 ? strip.leftDb : strip.rightDb
+                        width: 5
+                        height: run.height
+                        color: "#16161a"
+
+                        Part { level: well.db; from: -100; to: -10; color: "#37b24d" }
+                        Part { level: well.db; from: -10; to: 0; color: "#e5c02a" }
+                        Part { level: well.db; from: 0; to: 10; color: "#e0382c" }
+                        Rectangle {
+                            visible: strip.peak > -60
+                            width: 5; height: 1
+                            y: well.height * (1 - panel.share(strip.peak))
+                            color: strip.peak > 0 ? "#e0382c" : "#e8e8ea"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Main stays put on the right; the tracks scroll beside it.
     Flickable {
-        anchors.fill: parent
-        visible: panel.ready && panel.levels.length > 0
+        id: tracks
+        anchors { left: parent.left; right: main.left; top: parent.top; bottom: parent.bottom }
+        visible: panel.ready
         contentWidth: strips.width
         clip: true
         boundsBehavior: Flickable.StopAtBounds
@@ -66,429 +333,50 @@ Item {
 
         Row {
             id: strips
-
-            height: parent.height
-            spacing: 1
+            height: tracks.height
 
             Repeater {
-                model: panel.levels
-
-                delegate: Item {
-                    id: strip
-
-                    required property var modelData
-
-                    // A strip is as wide as its contents need and no wider. Sharing out the
-                    // panel's width instead was tried and is wrong: one track then stretched
-                    // across the whole panel, leaving its meter stranded a hand's width from
-                    // its own fader.
-                    width: 68
+                // By number, so that a meter moving does not build every strip again.
+                model: panel.levels.length
+                delegate: Strip {
+                    id: one
+                    required property int index
+                    readonly property var lane: panel.levels[one.index] || ({})
+                    objectName: "mixerStrip"
                     height: strips.height
-
-                    Rectangle {
-                        anchors.fill: parent
-                        color: Theme.c.panelBackground
-                    }
-
-                    Column {
-                        id: head
-
-                        anchors.top: parent.top
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        spacing: 3
-                        padding: 4
-
-                        // Pan, drawn as the knob every mixer has: the angle is the value, and
-                        // dragging up or down turns it. A slider would take width the strip
-                        // does not have.
-                        Item {
-                            width: parent.width - 8
-                            height: 30
-
-                            Canvas {
-                                id: knob
-
-                                anchors.centerIn: parent
-                                width: 26
-                                height: 26
-
-                                readonly property real pan: strip.modelData.pan || 0
-
-                                onPanChanged: knob.requestPaint()
-
-                                onPaint: {
-                                    const ctx = getContext("2d");
-                                    ctx.reset();
-                                    const r = width / 2 - 2;
-                                    ctx.strokeStyle = Theme.c.border;
-                                    ctx.lineWidth = 2;
-                                    ctx.beginPath();
-                                    ctx.arc(width / 2, height / 2, r, 0, Math.PI * 2);
-                                    ctx.stroke();
-                                    // Straight up is centre; a quarter turn either way is hard
-                                    // left or hard right, which is how a pan pot reads.
-                                    const angle = -Math.PI / 2 + knob.pan * (Math.PI / 2);
-                                    ctx.strokeStyle = Theme.c.accent;
-                                    ctx.beginPath();
-                                    ctx.moveTo(width / 2, height / 2);
-                                    ctx.lineTo(width / 2 + Math.cos(angle) * r,
-                                               height / 2 + Math.sin(angle) * r);
-                                    ctx.stroke();
-                                }
-
-                                MouseArea {
-                                    property real startY: 0
-                                    property real startPan: 0
-
-                                    anchors.fill: parent
-                                    onPressed: (mouse) => {
-                                        startY = mouse.y;
-                                        startPan = knob.pan;
-                                    }
-                                    onPositionChanged: (mouse) => {
-                                        if (!pressed)
-                                            return;
-                                        Edit.setTrackPan(strip.modelData.track,
-                                                         startPan + (startY - mouse.y) / 60);
-                                    }
-                                    // Back to centre, which is the value anyone wants back
-                                    // most often and the hardest to hit by dragging.
-                                    onDoubleClicked: Edit.setTrackPan(strip.modelData.track, 0)
-                                }
-                            }
-                        }
-
-                        Text {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            text: {
-                                const p = strip.modelData.pan || 0;
-                                if (Math.abs(p) < 0.005)
-                                    return qsTr("C");
-                                return (p < 0 ? qsTr("L") : qsTr("R")) +
-                                       " " + Math.round(Math.abs(p) * 100);
-                            }
-                            font.pixelSize: 9
-                            color: Theme.c.textMuted
-                        }
-
-                        // Automation mode, cycled rather than opened as a menu: there are five
-                        // and the one in use is almost always Read.
-                        Rectangle {
-                            width: parent.width - 8
-                            height: 15
-                            radius: 2
-                            color: autoMouse.containsMouse ? Theme.c.panelHeaderActive
-                                                           : Theme.c.panelHeader
-
-                            Text {
-                                anchors.centerIn: parent
-                                text: {
-                                    const m = strip.modelData.automation || "read";
-                                    return m.charAt(0).toUpperCase() + m.slice(1);
-                                }
-                                font.pixelSize: 9
-                                color: Theme.c.text
-                            }
-
-                            MouseArea {
-                                id: autoMouse
-
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                onClicked: {
-                                    const modes = ["off", "read", "touch", "latch", "write"];
-                                    const at = modes.indexOf(strip.modelData.automation || "read");
-                                    Edit.setTrackAutomation(
-                                        strip.modelData.track,
-                                        modes[(at + 1) % modes.length]);
-                                }
-                            }
-
-                            ToolTipText {
-                                text: qsTr("Automation mode — click to change")
-                                visible: autoMouse.containsMouse
-                                hoverArea: autoMouse
-                            }
-                        }
-
-                        // Mute and solo, the two buttons a mix is actually checked with.
-                        Row {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            spacing: 3
-
-                            Rectangle {
-                                width: 20
-                                height: 15
-                                radius: 2
-                                color: strip.modelData.muted ? "#a6453c" : Theme.c.panelHeader
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "M"
-                                    font.pixelSize: 9
-                                    color: Theme.c.text
-                                }
-
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: Edit.toggleTrack(strip.modelData.track, "muted")
-                                }
-                            }
-
-                            Rectangle {
-                                width: 20
-                                height: 15
-                                radius: 2
-                                color: strip.modelData.solo ? "#b58a3c" : Theme.c.panelHeader
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "S"
-                                    font.pixelSize: 9
-                                    color: Theme.c.text
-                                }
-
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: Edit.toggleTrack(strip.modelData.track, "solo")
-                                }
-                            }
-                        }
-                    }
-
-                    // ---- the meter and its fader ----
-                    Item {
-                        id: meterArea
-
-                        anchors.top: head.bottom
-                        anchors.bottom: footer.top
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.margins: 4
-
-                        // The dB scale, so a reading is a number rather than a colour.
-                        Column {
-                            id: scale
-
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: 16
-
-                            Repeater {
-                                model: [0, -6, -12, -18, -24, -30, -42, -60]
-
-                                delegate: Item {
-                                    required property int modelData
-                                    width: scale.width
-                                    height: 1
-
-                                    y: meterArea.height *
-                                       (1 - panel.meterFraction(modelData)) - 4
-
-                                    Text {
-                                        text: modelData
-                                        font.pixelSize: 8
-                                        color: Theme.c.textMuted
-                                    }
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            id: meterWell
-
-                            anchors.left: scale.right
-                            anchors.leftMargin: 2
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: 12
-                            color: Theme.c.window
-                            border.color: Theme.c.border
-
-                            Rectangle {
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.bottom: parent.bottom
-                                anchors.margins: 1
-                                height: Math.max(
-                                    0, (parent.height - 2) *
-                                       panel.meterFraction(strip.modelData.db))
-                                // Green up to -12, amber to -3, red above: the standard
-                                // broadcast reading, so an operator does not have to learn a
-                                // new one here.
-                                color: strip.modelData.db > -3 ? "#c4524a"
-                                     : strip.modelData.db > -12 ? "#c9a227"
-                                     : "#4a9e5c"
-                            }
-                        }
-
-                        // The fader. Dragging sets track gain; double-click is unity.
-                        Item {
-                            id: fader
-
-                            anchors.left: meterWell.right
-                            anchors.leftMargin: 4
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: 16
-
-                            Rectangle {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                width: 2
-                                height: parent.height
-                                color: Theme.c.border
-                            }
-
-                            Rectangle {
-                                id: cap
-
-                                readonly property real gain: strip.modelData.gain || 0
-
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                width: 14
-                                height: 8
-                                radius: 2
-                                color: Theme.c.accent
-                                y: Math.max(0, Math.min(
-                                    fader.height - height,
-                                    (fader.height - height) *
-                                        (1 - panel.meterFraction(cap.gain))))
-                            }
-
-                            MouseArea {
-                                anchors.fill: parent
-                                onPositionChanged: (mouse) => {
-                                    if (!pressed)
-                                        return;
-                                    // Back out of the same curve the meter uses, so the cap
-                                    // lands under the pointer rather than near it.
-                                    const f = 1 - Math.max(0, Math.min(1, mouse.y / fader.height));
-                                    Edit.setTrackGain(strip.modelData.track,
-                                                      Math.pow(f, 1 / 1.8) * 66 - 60);
-                                }
-                                onDoubleClicked: Edit.setTrackGain(strip.modelData.track, 0)
-                            }
-                        }
-                    }
-
-                    Column {
-                        id: footer
-
-                        anchors.bottom: parent.bottom
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        padding: 3
-                        spacing: 1
-
-                        Text {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            text: (strip.modelData.gain || 0).toFixed(1)
-                            font.pixelSize: 9
-                            font.family: "monospace"
-                            color: Theme.c.text
-                        }
-
-                        Text {
-                            width: parent.width - 6
-                            horizontalAlignment: Text.AlignHCenter
-                            text: strip.modelData.name
-                            font.pixelSize: 9
-                            color: strip.modelData.audible ? Theme.c.text : Theme.c.textMuted
-                            elide: Text.ElideMiddle
-                        }
-                    }
-                }
-            }
-
-            // ---- the master ----
-            Item {
-                id: master
-
-                width: 54
-                height: strips.height
-
-                Rectangle {
-                    anchors.fill: parent
-                    color: Theme.c.panelHeader
-                }
-
-                Text {
-                    id: masterTitle
-
-                    anchors.top: parent.top
-                    anchors.topMargin: 6
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: qsTr("Mix")
-                    font.pixelSize: 10
-                    font.weight: Font.DemiBold
-                    color: Theme.c.text
-                }
-
-                Item {
-                    id: masterFader
-
-                    anchors.top: masterTitle.bottom
-                    anchors.topMargin: 8
-                    anchors.bottom: masterValue.top
-                    anchors.bottomMargin: 6
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    width: 18
-
-                    Rectangle {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        width: 2
-                        height: parent.height
-                        color: Theme.c.border
-                    }
-
-                    // Unity, marked: a master fader is pushed back to 0 far more often than
-                    // to any other value, and a line to aim at is what makes that quick.
-                    Rectangle {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        width: 12
-                        height: 1
-                        color: Theme.c.textMuted
-                        y: (masterFader.height - 8) * (1 - panel.meterFraction(0))
-                    }
-
-                    Rectangle {
-                        width: 16
-                        height: 8
-                        radius: 2
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        color: Theme.c.accent
-                        y: Math.max(0, Math.min(
-                            masterFader.height - height,
-                            (masterFader.height - height) *
-                                (1 - panel.meterFraction(Edit.masterGain))))
-                    }
-
-                    MouseArea {
-                        anchors.fill: parent
-                        onPositionChanged: (mouse) => {
-                            if (!pressed)
-                                return;
-                            const f = 1 - Math.max(0, Math.min(1, mouse.y / masterFader.height));
-                            Edit.setMasterGain(Math.pow(f, 1 / 1.8) * 66 - 60);
-                        }
-                        onDoubleClicked: Edit.setMasterGain(0)
-                    }
-                }
-
-                Text {
-                    id: masterValue
-
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: 6
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: Edit.masterGain.toFixed(1)
-                    font.pixelSize: 9
-                    font.family: "monospace"
-                    color: Theme.c.text
+                    number: "A" + (one.index + 1)
+                    name: one.lane.name || ""
+                    gain: one.lane.gain || 0
+                    pan: one.lane.pan || 0
+                    leftDb: one.lane.left ?? -100
+                    rightDb: one.lane.right ?? -100
+                    peak: one.lane.peak ?? -100
+                    muted: !!one.lane.muted
+                    solo: !!one.lane.solo
+                    audible: one.lane.audible !== false
+                    onGained: db => Edit.setTrackGain(one.lane.track, db)
+                    onPanned: pan => Edit.setTrackPan(one.lane.track, pan)
+                    onMutePressed: Edit.toggleTrack(one.lane.track, "muted")
+                    onSoloPressed: Edit.toggleTrack(one.lane.track, "solo")
+                    onMenuAsked: (item, x, y) => menus.show(item, x, y, [
+                        {text: qsTr("Reset Level"), action: () => Edit.setTrackGain(one.lane.track, 0)},
+                        {text: qsTr("Reset Pan"), action: () => Edit.setTrackPan(one.lane.track, 0)}])
                 }
             }
         }
+    }
+    Strip {
+        id: main
+        objectName: "mixerMain"
+        anchors { right: parent.right; top: parent.top; bottom: parent.bottom }
+        visible: panel.ready
+        main: true
+        number: "M1"
+        name: qsTr("Main 1")
+        gain: Edit.masterGain
+        leftDb: Edit.masterLevel.left
+        rightDb: Edit.masterLevel.right
+        peak: Edit.masterLevel.peak
+        onGained: db => Edit.setMasterGain(db)
     }
 }
