@@ -1433,10 +1433,10 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
                 qt_handleKeyEvent(w, QEvent::KeyRelease, k, Qt::NoModifier, QString(), false, 1);
                 hands.wait(60);
             };
-            const auto from = edit->playhead();
+            const int before = edit->playhead();
             type_there(Qt::Key_Right);
-            if (!report(edit->playhead() == from + 1, "keys drive the timeline from there"))
-                std::fprintf(stderr, "    from %d to %d\n", int(from), int(edit->playhead()));
+            if (!report(edit->playhead() == before + 1, "keys drive the timeline from there"))
+                std::fprintf(stderr, "    from %d to %d\n", before, int(edit->playhead()));
             type_there(Qt::Key_Space);
             report(edit->playing(), "Space plays from there");
             type_there(Qt::Key_Space);
