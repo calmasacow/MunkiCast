@@ -6,6 +6,18 @@
 add_library(munkicast_flags INTERFACE)
 add_library(munkicast::flags ALIAS munkicast_flags)
 
+if(MSVC)
+    target_compile_options(munkicast_flags INTERFACE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(munkicast_flags INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    if(MUNKICAST_WERROR)
+        target_compile_options(munkicast_flags INTERFACE /WX)
+    endif()
+    if(MUNKICAST_SANITIZE OR MUNKICAST_TSAN)
+        message(FATAL_ERROR "The requested sanitizer preset requires GCC or Clang on Linux")
+    endif()
+    return()
+endif()
+
 # -Wnon-virtual-dtor and -Woverloaded-virtual are C++-only, and generated Wayland protocol code
 # is C: without this guard every one of those .c files compiles with a cc1 "valid for C++ but not
 # for C" warning, which is noise in every build log on every machine.

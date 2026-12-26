@@ -10,6 +10,9 @@
 #include <lcomp/filters.hpp>
 #include <lcomp/vst.hpp>
 #include <thread>
+#ifdef _WIN32
+#include <QCoreApplication>
+#endif
 
 LTEST_CASE(audio_filters_process_real_blocks_and_preserve_disabled_samples) {
     for (const auto& info : lcomp::filter_catalog()) {
@@ -29,6 +32,34 @@ LTEST_CASE(audio_filters_process_real_blocks_and_preserve_disabled_samples) {
         samples.fill(0.25f);
         REQUIRE(processor.process(samples, std::span{&e, 1}));
         CHECK(std::ranges::all_of(samples, [](float s) { return s == 0.25f; }));
+    }
+}
+
+LTEST_CASE(native_denoisers_reduce_stationary_noise) {
+    for (const auto* method : {"rnnoise", "speex"}) {
+        lcomp::AudioFilters processor;
+        ldoc::Effect effect;
+        effect.id = ldoc::Id::generate();
+        effect.type = "filter.noise-suppression";
+        effect.params["method"] = std::string(method);
+        effect.params["suppress_level"] = std::int64_t{-30};
+        std::uint32_t seed = 1;
+        double input_energy = 0, output_energy = 0;
+        for (int block = 0; block < 200; ++block) {
+            std::array<float, 960> samples;
+            for (auto& sample : samples) {
+                seed = seed * 1664525u + 1013904223u;
+                sample = (float(seed >> 8) / 16777216 - 0.5f) * 0.02f;
+                if (block >= 100)
+                    input_energy += sample * sample;
+            }
+            REQUIRE(processor.process(samples, std::span{&effect, 1}));
+            if (block >= 100)
+                for (float sample : samples)
+                    output_energy += sample * sample;
+        }
+        CHECK_MSG(output_energy < input_energy * 0.5, "{} input={} output={}", method, input_energy,
+                  output_energy);
     }
 }
 
@@ -129,6 +160,12 @@ LTEST_CASE(vst_runs_in_a_helper_with_parameter_controls_and_crash_isolation) {
     CHECK(!worker.process(samples, effect.params));
 }
 
-int main() {
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    QCoreApplication app(argc, argv);
+#else
+    (void)argc;
+    (void)argv;
+#endif
     return ltest::run_all("filters");
 }

@@ -4,6 +4,7 @@
 
 #include "ldoc/node.hpp"
 
+#include <ldoc/document.hpp>
 #include <array>
 #include <string_view>
 

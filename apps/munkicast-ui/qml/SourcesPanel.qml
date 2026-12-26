@@ -465,6 +465,7 @@ Item {
             }
 
             ToolButton {
+                id: groupToggle
                 objectName: "sourceGroupToggle"
                 visible: row.isGroup
                 x: 4 + row.depth * 20
@@ -473,8 +474,18 @@ Item {
                 height: 18
                 label: row.expanded ? "▾" : "▸"
                 tip: row.expanded ? qsTr("Collapse group") : qsTr("Expand group")
-                Accessible.expandable: true
-                Accessible.expanded: row.expanded
+                Accessible.description: row.expanded ? qsTr("Expanded group") : qsTr("Collapsed group")
+                // Qt 6.8 exposes the action/name; newer Qt also exposes expansion state.
+                Binding {
+                    target: "expandable" in groupToggle.Accessible ? groupToggle.Accessible : null
+                    property: "expandable"
+                    value: true
+                }
+                Binding {
+                    target: "expanded" in groupToggle.Accessible ? groupToggle.Accessible : null
+                    property: "expanded"
+                    value: row.expanded
+                }
                 onClicked: Document.toggleGroupExpanded(panel.canvasId, row.nodeId)
             }
 

@@ -18,9 +18,9 @@ namespace munkicast::ui {
 
 /// Machine telemetry for the broadcast statistics panel.
 ///
-/// Everything here is measured on this machine right now: process CPU and memory from `/proc`,
-/// free space from `statvfs`, and GPU load, VRAM and *encoder* load from NVML, which is opened
-/// with `dlopen` so that it is not a build dependency and its absence is not an error.
+/// Process/system CPU, memory and recording-disk space use native platform APIs. GPU load,
+/// VRAM and encoder load use NVML loaded at runtime on Linux and Windows. No NVIDIA driver
+/// is required to start; unavailable measurements stay explicitly unavailable.
 ///
 /// Deliberately absent: frame rate, render times, dropped and skipped frames, and anything
 /// per-output. Those are the renderer's figures, they do not exist until the renderer does, and

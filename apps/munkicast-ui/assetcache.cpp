@@ -808,7 +808,8 @@ void AssetCache::finishWorker(bool cancelled, int prepared, int failed) {
     worker_ = {};
     current_item_.clear();
     item_progress_ = 0.0;
-    if (!writeIndex())
+    const bool remembered = writeIndex();
+    if (!remembered)
         // The superseded copies stay where they are. The index on disk still names them, so
         // they are the only files the next run can use; deleting them here would turn a build
         // that was merely not remembered into one that lost the previous result as well.
@@ -823,7 +824,8 @@ void AssetCache::finishWorker(bool cancelled, int prepared, int failed) {
                         .arg(failed));
     else
         emit notice(tr("Cache build finished: %n file(s) prepared.", "", prepared));
-    retireSuperseded();
+    if (remembered)
+        retireSuperseded();
     resweep();
     emit progressed();
     emit changed();

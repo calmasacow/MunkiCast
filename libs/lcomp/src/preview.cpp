@@ -3,10 +3,10 @@
 
 #include "lcomp/preview.hpp"
 
+#include "lcore/environment.hpp"
 #include "ldoc/json.hpp"
 
 #include <algorithm>
-#include <ranges>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -17,16 +17,21 @@
 #include <fcntl.h>
 #include <format>
 #include <limits>
+#include <ranges>
 #include <span>
+#ifndef _WIN32
 #include <spawn.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <utility>
 
+#ifndef _WIN32
 extern char** environ;
+#endif
 
 namespace lcomp {
 namespace {
@@ -92,56 +97,39 @@ void append_u64(std::vector<std::byte>& out, std::uint64_t v) {
     return true;
 }
 
-[[nodiscard]] std::expected<std::string, std::string> read_memfd(const lipc::Fd& fd,
+[[nodiscard]] std::expected<std::string, std::string> read_memfd(const lipc::Resource& fd,
                                                                  std::uint32_t claimed) {
     if (!fd.valid())
         return std::unexpected(std::string{"the document arrived without its buffer"});
     if (claimed > kMaxDocument)
         return std::unexpected(std::string{"a document larger than 32MB was refused"});
-    struct stat st{};
-    if (::fstat(fd.get(), &st) != 0)
-        return std::unexpected(std::format("fstat: {}", std::strerror(errno)));
-    if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) < claimed)
-        return std::unexpected(std::string{"the buffer is shorter than the message claimed"});
     if (claimed == 0)
         return std::string{};
-    void* view = ::mmap(nullptr, claimed, PROT_READ, MAP_SHARED, fd.get(), 0);
-    if (view == MAP_FAILED)
-        return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
-    std::string text{static_cast<const char*>(view), claimed};
-    ::munmap(view, claimed);
+    auto mapped = lipc::map_memory(fd, claimed, false);
+    if (!mapped)
+        return std::unexpected(mapped.error());
+    std::string text{static_cast<const char*>(*mapped), claimed};
+    lipc::unmap_memory(*mapped, claimed);
     return text;
 }
 
-[[nodiscard]] std::expected<lipc::Fd, std::string> memfd_containing(const char* name,
-                                                                    std::string_view bytes) {
+[[nodiscard]] std::expected<lipc::Resource, std::string> memfd_containing(const char* name,
+                                                                          std::string_view bytes) {
     const std::size_t n = bytes.empty() ? 1 : bytes.size();
-    auto fd = lipc::make_memfd(name, n);
+    auto fd = lipc::make_shared_memory(name, n);
     if (!fd)
         return std::unexpected(fd.error());
     if (bytes.empty())
         return std::move(*fd);
-    void* view = ::mmap(nullptr, bytes.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd->get(), 0);
-    if (view == MAP_FAILED)
-        return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
-    std::memcpy(view, bytes.data(), bytes.size());
-    ::munmap(view, bytes.size());
+    auto view = lipc::map_memory(*fd, bytes.size(), true);
+    if (!view)
+        return std::unexpected(view.error());
+    std::memcpy(*view, bytes.data(), bytes.size());
+    lipc::unmap_memory(*view, bytes.size());
     return std::move(*fd);
 }
 
-[[nodiscard]] std::expected<void, std::string> write_memfd(const lipc::Fd& fd,
-                                                           std::span<const std::uint8_t> bytes) {
-    if (bytes.empty())
-        return {};
-    void* view = ::mmap(nullptr, bytes.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
-    if (view == MAP_FAILED)
-        return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
-    std::memcpy(view, bytes.data(), bytes.size());
-    ::munmap(view, bytes.size());
-    return {};
-}
-
-[[nodiscard]] const lipc::Fd* only_fd(const lipc::Message& message) {
+[[nodiscard]] const lipc::Resource* only_fd(const lipc::Message& message) {
     return message.fds.size() == 1 ? &message.fds.front() : nullptr;
 }
 
@@ -172,39 +160,13 @@ struct Assembly {
 }
 
 struct Slot {
-    lipc::Fd fd;
-    void* view = nullptr;
-    std::size_t bytes = 0;
+    lipc::Resource fd;
+    std::shared_ptr<void> view;
     std::int32_t width = 0;
     std::int32_t height = 0;
+    std::uint32_t stride = 0;
+    std::uint8_t yuv = 0;
     bool immutable = false;
-
-    Slot() = default;
-    Slot(const Slot&) = delete;
-    Slot& operator=(const Slot&) = delete;
-    Slot(Slot&& other) noexcept
-        : fd(std::move(other.fd)), view(std::exchange(other.view, nullptr)),
-          bytes(std::exchange(other.bytes, 0)), width(other.width), height(other.height),
-          immutable(other.immutable) {}
-    Slot& operator=(Slot&& other) noexcept {
-        if (this != &other) {
-            unmap();
-            fd = std::move(other.fd);
-            view = std::exchange(other.view, nullptr);
-            bytes = std::exchange(other.bytes, 0);
-            width = other.width;
-            height = other.height;
-            immutable = other.immutable;
-        }
-        return *this;
-    }
-    ~Slot() { unmap(); }
-    void unmap() noexcept {
-        if (view != nullptr && view != MAP_FAILED)
-            ::munmap(view, bytes);
-        view = nullptr;
-        bytes = 0;
-    }
 };
 
 [[nodiscard]] std::expected<void, std::string>
@@ -214,9 +176,11 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
     if (id.size() != lc::kUlidLength)
         return std::unexpected(std::string{"a canvas id was not 26 characters"});
 
-    const auto size = static_cast<std::size_t>(picture.stride) *
-                      static_cast<std::size_t>(std::max(0, picture.height));
-    const bool immutable = picture.borrowed && picture.owner;
+    const auto rows = static_cast<std::size_t>(std::max(0, picture.height));
+    const auto size =
+        static_cast<std::size_t>(picture.stride) * rows * (picture.yuv >= 2 ? 3 : 2) / 2;
+    const bool borrowed = picture.borrowed && picture.owner;
+    const bool immutable = borrowed && picture.seal_transport;
     const bool have_pixels =
         picture.stride > 0 && picture.read_from() &&
         (picture.borrowed != nullptr || picture.pixels.size() == size);
@@ -231,41 +195,40 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
                 break;
             }
         }
-        if (immutable || slot == nullptr || slot->immutable || slot->width != picture.width ||
-            slot->height != picture.height || slot->bytes != pixels.size()) {
+        if (immutable || slot == nullptr || slot->immutable || !slot->view ||
+            slot->width != picture.width || slot->height != picture.height ||
+            slot->stride != picture.stride || slot->yuv != picture.yuv) {
             const std::string name = "preview-" + id;
-            auto created = lipc::make_memfd(name.c_str(), pixels.size());
+            auto created = lipc::make_shared_memory(name.c_str(), pixels.size());
             if (!created)
                 return std::unexpected(created.error());
             if (slot == nullptr) {
                 slots.push_back({canvas, Slot{}});
                 slot = &slots.back().second;
             }
-            slot->unmap();
+            slot->view.reset();
             slot->fd = std::move(*created);
+            auto view = lipc::map_memory(slot->fd, pixels.size(), true);
+            if (!view)
+                return std::unexpected(view.error());
+            slot->view = std::shared_ptr<void>(*view, [size = pixels.size()](void* pointer) {
+                lipc::unmap_memory(pointer, size);
+            });
             slot->width = picture.width;
             slot->height = picture.height;
+            slot->stride = picture.stride;
+            slot->yuv = picture.yuv;
             slot->immutable = immutable;
-            if (!immutable && !pixels.empty()) {
-                void* mapped = ::mmap(nullptr, pixels.size(), PROT_READ | PROT_WRITE, MAP_SHARED,
-                                      slot->fd.get(), 0);
-                if (mapped == MAP_FAILED)
-                    return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
-                slot->view = mapped;
-                slot->bytes = pixels.size();
-            }
             fresh = true;
         }
+        // Mutable previews reuse their mapping as well as their allocation. Remapping every
+        // tick puts thousands of shared-page faults back on the output clock on Windows.
+        std::memcpy(slot->view.get(), pixels.data(), pixels.size());
         if (immutable) {
-            if (auto wrote = write_memfd(slot->fd, pixels); !wrote)
-                return std::unexpected(wrote.error());
-#ifndef __APPLE__
-            if (::fcntl(slot->fd.get(), F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) != 0)
-                return std::unexpected(
-                    std::format("seal immutable frame: {}", std::strerror(errno)));
-#endif
-        } else if (!pixels.empty()) {
-            std::memcpy(slot->view, pixels.data(), pixels.size());
+            // No writable view may survive sealing an immutable worker frame.
+            slot->view.reset();
+            if (auto sealed = lipc::seal_memory(slot->fd); !sealed)
+                return std::unexpected(sealed.error());
         }
     }
 
@@ -286,6 +249,8 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
     // know the value refuses the frame, which is the whole reason it is sent rather than inferred
     // -- 16-bit pixels read as 8-bit ones would be a plausible-looking wrong picture.
     payload.push_back(static_cast<std::byte>(picture.format));
+    payload.push_back(static_cast<std::byte>(picture.yuv));
+    payload.push_back(static_cast<std::byte>(picture.yuv_matrix));
     append_u32(payload, static_cast<std::uint32_t>(picture.gaps.size()));
     append_u64(payload, picture.render_ns);
     append_u64(payload, picture.rendered_frames);
@@ -294,8 +259,8 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
     append_u32(payload, picture.fps_den);
 
     if (fresh) {
-        const int raw = slot->fd.get();
-        return channel.send(payload, std::span<const int>(&raw, 1));
+        const lipc::NativeResource raw = slot->fd.get();
+        return channel.send(payload, std::span<const lipc::NativeResource>(&raw, 1));
     }
     return channel.send(payload);
 }
@@ -341,7 +306,7 @@ std::expected<void, std::string> PreviewLink::send_project(const ldoc::Project& 
 
     struct SceneBuffer {
         std::string bytes;
-        lipc::Fd fd;
+        lipc::Resource fd;
     };
 
     std::vector<SceneBuffer> scenes;
@@ -358,12 +323,12 @@ std::expected<void, std::string> PreviewLink::send_project(const ldoc::Project& 
         scenes.push_back(std::move(buffer));
     }
 
-    const auto send_doc = [this](Kind kind, std::uint32_t length, const lipc::Fd& fd) {
+    const auto send_doc = [this](Kind kind, std::uint32_t length, const lipc::Resource& fd) {
         std::vector<std::byte> payload;
         payload.push_back(static_cast<std::byte>(kind));
         append_u32(payload, length);
-        const int raw = fd.get();
-        return channel_.send(payload, std::span<const int>(&raw, 1));
+        const lipc::NativeResource raw = fd.get();
+        return channel_.send(payload, std::span<const lipc::NativeResource>(&raw, 1));
     };
 
     if (auto sent =
@@ -617,6 +582,14 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
         return std::unexpected(
             std::string{"a frame arrived in a pixel format this build does not know"});
     const auto format = static_cast<PixelFormat>(format_byte);
+    if (at + 2 > payload.size())
+        return std::unexpected(std::string{"a frame arrived without YUV metadata"});
+    const auto yuv = std::to_integer<unsigned>(payload[at++]);
+    const auto matrix = std::to_integer<unsigned>(payload[at++]);
+    if ((yuv && !borrow_immutable_) || yuv > 3 || matrix > 3 ||
+        (yuv && (format != PixelFormat::Rgba8 || width % 2 || height % 2 ||
+                 stride != width * (yuv == 1 ? 2u : 1u))))
+        return std::unexpected(std::string{"invalid packed YUV frame metadata"});
     std::uint32_t gaps = 0;
     if (!take_u32(payload, at, gaps))
         return std::unexpected(std::string{"a frame's gap count was cut short"});
@@ -638,6 +611,8 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
     event.frame.height = static_cast<std::int32_t>(height);
     event.frame.stride = stride;
     event.frame.format = format;
+    event.frame.yuv = static_cast<std::uint8_t>(yuv);
+    event.frame.yuv_matrix = static_cast<std::uint8_t>(matrix);
     event.frame.status = static_cast<PictureStatus>(status_byte);
     event.frame.gaps = gaps;
     event.frame.render_ns = render_ns;
@@ -654,10 +629,10 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
         return std::unexpected(std::string{"a frame is larger than this preview will map"});
     // The stride rule is per-format now, not a constant 4 bytes: a 16-bit frame needs twice the
     // row, and checking it against 4 would accept a row half the size it must be.
-    if (stride < width * bytes_per_pixel(format) ||
+    if ((!yuv && stride < width * bytes_per_pixel(format)) ||
         height > (std::numeric_limits<std::size_t>::max() / stride))
         return std::unexpected(std::string{"a frame's stride does not fit its width"});
-    const std::size_t need = static_cast<std::size_t>(stride) * static_cast<std::size_t>(height);
+    const std::size_t need = static_cast<std::size_t>(stride) * height * (yuv >= 2 ? 3 : 2) / 2;
     if (borrow_immutable_ && need > 128ull * 1024 * 1024)
         return std::unexpected(std::string{"worker frame exceeds image budget"});
 
@@ -673,25 +648,11 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
             return std::unexpected(std::string{"a frame carried more than one buffer"});
         Mapping fresh;
         fresh.fd = std::move(message.fds.front());
-        struct stat st{};
-        if (::fstat(fresh.fd.get(), &st) != 0)
-            return std::unexpected(std::format("fstat: {}", std::strerror(errno)));
-        if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) < need)
-            return std::unexpected(std::string{"the frame buffer is shorter than the frame"});
-#ifdef __APPLE__
-        // Darwin cannot seal writes. Copy worker frames before acknowledging/reusing them.
-        const bool borrow = false;
-        constexpr int populate = 0;
-#else
-        const int seals = ::fcntl(fresh.fd.get(), F_GET_SEALS);
-        constexpr int immutable_seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW;
-        const bool borrow =
-            borrow_immutable_ && seals >= 0 && (seals & immutable_seals) == immutable_seals;
-        const int populate = borrow ? MAP_POPULATE : 0;
-#endif
-        fresh.view = ::mmap(nullptr, need, PROT_READ, MAP_SHARED | populate, fresh.fd.get(), 0);
-        if (fresh.view == MAP_FAILED)
-            return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
+        const bool borrow = borrow_immutable_ && lipc::memory_is_immutable(fresh.fd);
+        auto view = lipc::map_memory(fresh.fd, need, false, borrow);
+        if (!view)
+            return std::unexpected(view.error());
+        fresh.view = *view;
         fresh.bytes = need;
         if (borrow) {
             auto lease = std::make_shared<Mapping>(std::move(fresh));
@@ -971,7 +932,7 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                 total.missed += static_cast<std::uint64_t>(budgets) - 1;
             }
             ++total.frames;
-            if (static const bool bench = std::getenv("MUNKICAST_BENCHMARK") != nullptr;
+            if (static const bool bench = !lc::environment("MUNKICAST_BENCHMARK").empty();
                 bench && total.frames % 120 == 0)
                 std::fprintf(stderr, "render %s: %.3f ms average, %llu frames, %llu missed\n",
                              canvas.name.c_str(),
@@ -1088,6 +1049,10 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
             wake = output_clock->next();
         if (display_period && (!wake || next_display < *wake))
             wake = next_display;
+#ifdef _WIN32
+        auto ready =
+            channel.wait_until(wake.value_or(std::chrono::steady_clock::time_point::max()));
+#else
         std::expected<bool, std::string> ready{false};
         if (wake) {
             const auto remaining = *wake - std::chrono::steady_clock::now();
@@ -1097,6 +1062,7 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
         } else {
             ready = channel.wait(-1);
         }
+#endif
         if (!ready)
             return std::unexpected(ready.error());
         if (!*ready)
@@ -1187,7 +1153,7 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                 assembly.error = "a document message was cut short";
                 continue;
             }
-            const lipc::Fd* fd = only_fd(*message);
+            const lipc::Resource* fd = only_fd(*message);
             if (fd == nullptr) {
                 assembly.error = "a document message arrived without its buffer";
                 continue;
@@ -1285,8 +1251,9 @@ std::filesystem::path worker_executable(const std::filesystem::path& build_path)
     return build_path;
 }
 
+#ifndef _WIN32
 std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& exe,
-                                                 lipc::Fd child_end) {
+                                                 lipc::Resource child_end) {
     if (!child_end.valid())
         return std::unexpected(std::string{"there is no channel to hand the renderer"});
     if (exe.empty())
@@ -1349,5 +1316,7 @@ std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& ex
         return std::unexpected(std::format("could not start the renderer: {}", std::strerror(rc)));
     return pid;
 }
+
+#endif
 
 } // namespace lcomp

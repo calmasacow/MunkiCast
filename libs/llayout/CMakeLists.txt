@@ -7,7 +7,9 @@
 # hand-written case would reach, so it has to be testable headlessly, at thousands of gestures a
 # second, with no compositor and no window on anybody's screen.
 
-find_package(tomlplusplus CONFIG REQUIRED)
+if(NOT TARGET tomlplusplus::tomlplusplus)
+    find_package(tomlplusplus CONFIG REQUIRED)
+endif()
 
 add_library(llayout STATIC
     src/dropzone.cpp

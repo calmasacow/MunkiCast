@@ -31,7 +31,6 @@
 #include <format>
 #include <string>
 
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace ldoc;
@@ -347,7 +346,8 @@ Project golden_project() {
 class ScratchDir {
 public:
     ScratchDir() {
-        path_ = fs::temp_directory_path() / std::format("munkicast-golden-{}", ::getpid());
+        path_ = fs::temp_directory_path() /
+                std::format("munkicast-golden-{}", lc::Ulid::generate().to_string());
         std::error_code ec;
         fs::remove_all(path_, ec);
         fs::create_directories(path_, ec);

@@ -9,8 +9,10 @@
 #include <lcomp/vst.hpp>
 #include <map>
 #include <numbers>
+extern "C" {
 #include <rnnoise.h>
 #include <speex/speex_preprocess.h>
+}
 
 namespace lcomp {
 struct AudioFilters::Impl {
@@ -46,7 +48,7 @@ std::expected<void, std::string>
 AudioFilters::process(std::span<float> samples, std::span<const ldoc::Effect> effects,
                       const std::function<std::span<const float>(const ldoc::Id&)>& sidechain) {
     const auto fail = [&](std::string error) -> std::expected<void, std::string> {
-        std::ranges::fill(samples, 0);
+        std::ranges::fill(samples, 0.0f);
         return std::unexpected(std::move(error));
     };
     if (samples.size() != 960)
@@ -88,7 +90,7 @@ AudioFilters::process(std::span<float> samples, std::span<const ldoc::Effect> ef
         const auto coefficient = [](double ms) { return ms <= 0 ? 0 : std::exp(-1 / (ms * 48)); };
         if (e.type == "filter.vst") {
             if (filter_text(e, "path").empty())
-                return fail("Choose a Linux VST2 plugin");
+                return fail("Choose a native VST2 plugin");
             if (!state.vst)
                 state.vst = std::make_unique<VstWorker>(e);
             if (!state.vst->process(samples, e.params))

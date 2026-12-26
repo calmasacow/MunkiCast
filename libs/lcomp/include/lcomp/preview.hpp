@@ -11,14 +11,17 @@
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <sys/mman.h>
+#ifndef _WIN32
 #include <sys/types.h>
+#endif
+#include "lipc/process.hpp"
+
 #include <utility>
 #include <vector>
 
 namespace lcomp {
 
-/// The preview protocol. Version 13.
+/// The preview protocol. Version 15.
 ///
 /// Whole messages on a `lipc::Channel`, bulk in sealed memfds. The bytes are little-endian and
 /// carry no padding, so a reader does not depend on the writer's struct layout.
@@ -30,14 +33,13 @@ namespace lcomp {
 ///            on refresh; Ack alone means no document, capture or size change.
 ///   Quit     u8 kind. The renderer exits.
 ///   Frame    u8 kind, 26-byte canvas id, u32 width, u32 height, u32 stride, u8 status,
-///            u8 pixel format (0 = RGBA8, 1 = RGBA16), u32 gap count, u64 cumulative render ns,
-///            u64 completed frames, u64 missed render
-///            budgets, u32 canvas fps numerator, u32 denominator. The first frame for a canvas, and
-///            any frame whose size changed, carries one memfd of tightly packed pixels in that
-///            format -- straight sRGB8 for RGBA8, which is every frame sent today.
-///            Later frames of the same size reuse it: the client copies on receipt, and it does not
-///            send another snapshot until it has copied, so the renderer is not writing what is
-///            being read.
+///            u8 pixel format (0 = RGBA8, 1 = RGBA16), u8 YUV layout, u8 YUV matrix, u32 gap count,
+///            u64 cumulative render ns, u64 completed frames, u64 missed render budgets, u32 canvas
+///            fps numerator, u32 denominator. The first frame for a canvas, and any frame whose
+///            size changed, carries one memfd of tightly packed pixels in that format -- straight
+///            sRGB8 for UI previews, packed YUV for qualified workers. Later frames of the same size reuse
+///            it: the client copies on receipt, and it does not send another snapshot until it has
+///            copied, so the renderer is not writing what is being read.
 ///   Ack      u8 kind. One per commit, after that commit's frames. The client may send again.
 ///   Fault    u8 kind, the rest UTF-8. Something about the snapshot could not be drawn at all.
 ///            An ack still follows, or the client would wait forever.
@@ -64,10 +66,9 @@ namespace lcomp {
 ///
 /// An empty payload cannot be sent (ADR-0026), and every message here starts with its kind, so
 /// none of them are empty.
-// 14: the Frame header carries its pixel format. The renderer and the UI are built together and
-// check this on hello, so a mismatched pair refuses to start rather than reading the format byte
-// as a gap count.
-inline constexpr std::uint16_t kPreviewProtocol = 14;
+// 15: worker frames also carry packed YUV layout/range metadata. Only worker links accept YUV;
+// UI previews remain RGBA. All applications check this version on hello.
+inline constexpr std::uint16_t kPreviewProtocol = 15;
 /// Sentinel `max_edge` passed to `CanvasRenderer` when no preview image will be published
 /// (output-only or projector-only ticks), so GPU rendering skips preview scaling and readback.
 inline constexpr std::uint32_t kNoPreviewEdge = 0xffffffffu;
@@ -136,6 +137,7 @@ struct PreviewFrame {
     /// bytes_per_pixel(format)`. Carried on the wire, so a frame in a format this build does not
     /// know is refused rather than read at the wrong width.
     PixelFormat format = PixelFormat::Rgba8;
+    std::uint8_t yuv = 0, yuv_matrix = 0;
     PictureStatus status = PictureStatus::NoProgram;
     std::uint32_t gaps = 0;
     std::uint64_t render_ns = 0;
@@ -181,7 +183,7 @@ class PreviewLink {
 
     [[nodiscard]] bool valid() const { return channel_.valid(); }
 
-    [[nodiscard]] int poll_fd() const { return channel_.poll_fd(); }
+    [[nodiscard]] lipc::NativeResource poll_fd() const { return channel_.poll_fd(); }
 
     /// Block until the renderer's hello arrives, or `timeout_ms` passes. A negative timeout
     /// waits forever. The version has to be `kPreviewProtocol`.
@@ -216,7 +218,7 @@ class PreviewLink {
   private:
     /// A mapping of one canvas's frame buffer. Move-only: the view is unmapped exactly once.
     struct Mapping {
-        lipc::Fd fd;
+        lipc::Resource fd;
         void* view = nullptr;
         std::size_t bytes = 0;
 
@@ -241,8 +243,8 @@ class PreviewLink {
         ~Mapping() { reset(); }
 
         void reset() noexcept {
-            if (view != nullptr && view != MAP_FAILED)
-                ::munmap(view, bytes);
+            if (view != nullptr)
+                lipc::unmap_memory(view, bytes);
             view = nullptr;
             bytes = 0;
             fd.close();
@@ -324,8 +326,13 @@ serve_preview(lipc::Channel channel, FrameSource frames = {}, FramesDone done = 
 /// Locate a worker beside the running app in a macOS bundle, or use its build-tree path.
 [[nodiscard]] std::filesystem::path worker_executable(const std::filesystem::path& build_path);
 
+#ifdef _WIN32
+[[nodiscard]] std::expected<lipc::ChildProcess, std::string>
+spawn_renderer(const std::filesystem::path& exe, lipc::Resource child_end);
+#else
 [[nodiscard]] std::expected<pid_t, std::string> spawn_renderer(const std::filesystem::path& exe,
-                                                               lipc::Fd child_end);
+                                                               lipc::Resource child_end);
+#endif
 
 /// True when `send` failed because the socket buffer is full rather than because the peer died.
 /// The text is what `lipc` reports; the two are different failures and the caller has to treat

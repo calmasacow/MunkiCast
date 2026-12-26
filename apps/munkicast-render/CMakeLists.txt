@@ -1,3 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+if(WIN32)
+    add_executable(munkicast-render main_win32.cpp source_worker.cpp projectors_win32.cpp)
+    target_compile_definitions(munkicast-render PRIVATE VK_USE_PLATFORM_WIN32_KHR)
+    target_include_directories(munkicast-render PRIVATE "${PROJECT_SOURCE_DIR}/libs/lrhi/src")
+    target_link_libraries(munkicast-render PRIVATE Vulkan::Vulkan)
+    add_dependencies(munkicast-render munkicast-source)
+    target_link_libraries(munkicast-render PRIVATE munkicast::lencode munkicast::lcapture munkicast::lrhi Qt6::Core)
+    target_sources(munkicast-render PRIVATE "${PROJECT_SOURCE_DIR}/apps/munkicast-ui/windows.manifest")
+    return()
+endif()
 # SPDX-FileCopyrightText: MunkiCast contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #

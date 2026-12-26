@@ -13,6 +13,10 @@
 #include <string>
 
 #include <vulkan/vulkan.h>
+#ifdef _WIN32
+#include <d3d11.h>
+#include <wrl/client.h>
+#endif
 
 namespace munkicast::rhi {
 
@@ -49,6 +53,13 @@ struct VkCtx {
     PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_properties = nullptr;
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_modifier_properties = nullptr;
     PFN_vkGetMemoryFdKHR get_memory_fd = nullptr;
+#ifdef _WIN32
+    Microsoft::WRL::ComPtr<ID3D11Device> d3d11;
+    LUID adapter_luid{};
+    bool d3d11_encode = false;
+    PFN_vkGetMemoryWin32HandlePropertiesKHR get_win32_memory_properties = nullptr;
+    VkDebugUtilsMessengerEXT debug_messenger = VK_NULL_HANDLE;
+#endif
 
     ReadbackStaging readback;
 

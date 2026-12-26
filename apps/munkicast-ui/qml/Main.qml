@@ -19,7 +19,7 @@ Window {
     minimumWidth: 960
     minimumHeight: 620
     title: Document.projectName + (Document.dirty ? " \u2022 " : " \u2014 ") +
-           qsTr("MunkiCast")
+           qsTr("MunkiCast") + (Qt.platform.os === "windows" ? " — Windows: SDR sources, H.264/AAC recording, streaming, replay and projectors" : "")
     color: Theme.c.window
 
     // A line of text the status bar shows for a few seconds: a refused drop, a failed save, a

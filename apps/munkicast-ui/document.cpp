@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "document.hpp"
-#include <QPointer>
-#include <QJsonArray>
-#include <QJsonDocument>
+
+#ifdef _WIN32
+#include "credentials_win32.hpp"
+#endif
 
 #include "assetcache.hpp"
 #include "lcomp/composite.hpp"
@@ -17,6 +18,9 @@
 #include <QFontDatabase>
 #include <lcomp/text_metrics.hpp>
 #include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
@@ -35,6 +39,7 @@
 #include <lcore/log.hpp>
 #include <set>
 #include <span>
+#include <unordered_set>
 
 namespace munkicast::ui {
 namespace {
@@ -79,6 +84,16 @@ ldoc::Project Document::studioProject(std::string name) {
     destination.id = ldoc::Id::generate();
     destination.name = "Main";
     destination.encode = encode.id;
+#ifdef _WIN32
+    destination.name = "Recording";
+    destination.destination.kind = ldoc::DestinationKind::File;
+    ldoc::AudioEncode audio;
+    audio.id = ldoc::Id::generate();
+    audio.name = "AAC Program";
+    audio.bus = p.buses.front().id;
+    destination.audio_encode = audio.id;
+    p.audio_encodes.push_back(audio);
+#endif
     p.encodes.push_back(std::move(encode));
     p.outputs.push_back(std::move(destination));
     return p;
@@ -1589,6 +1604,9 @@ ldoc::Encode Document::defaultEncode(const ldoc::Canvas& canvas) {
     e.id = ldoc::Id::generate();
     e.canvas = canvas.id;
     e.name = canvas.name + " Output";
+#ifdef _WIN32
+    e.encoder.implementation = "mediafoundation";
+#else
     e.encoder.preset = "medium";
     e.encoder.extra = {{"x264.custom_buffer", false}, {"x264.buffer_kbps", std::int64_t{6000}},
         {"x264.profile", std::string{"main"}}, {"x264.tune", std::string{"film"}},
@@ -1599,6 +1617,7 @@ ldoc::Encode Document::defaultEncode(const ldoc::Canvas& canvas) {
                                   (vertical ? 1920.0 : 1080.0) / canvas.height});
     e.rescale = ldoc::Vec2{std::max(2.0, std::floor(canvas.width * scale / 2) * 2),
                           std::max(2.0, std::floor(canvas.height * scale / 2) * 2)};
+#endif
     return e;
 }
 
@@ -2101,11 +2120,19 @@ constexpr FieldSpec kMedia[] = {
     {"hardwareDecode", "Use hardware decoding when available", "bool", "", true},
     {"restartOnActivate", "Restart playback when source becomes active", "bool", "", true},
     {"closeWhenInactive", "Close file when inactive (slower scene switches)", "bool", "", false},
+#ifdef _WIN32
+    {"",
+     "Windows Qt playback supports installed codecs. Transparent WebM alpha is not supported by "
+     "this decoder.",
+     "note"},
+#else
     {"", "Transparent VP8/VP9 WebM uses software decoding to preserve alpha.", "note"},
+#endif
     {"speedPercent", "Speed", "int", "", false, 100, "", "%"},
     {"width", "Output width", "int", "", false, 1920, "", "px"},
     {"height", "Output height", "int", "", false, 1080, "", "px"},
-    {"", "Inactive media stays loaded by default. Video keeps its aspect ratio inside the output box.",
+    {"",
+     "Inactive media stays loaded by default. Video keeps its aspect ratio inside the output box.",
      "note"},
 };
 
@@ -2127,7 +2154,14 @@ constexpr FieldSpec kPlaylist[] = {
     {"hardwareDecode", "Use hardware decoding when available", "bool", "", true},
     {"restartOnActivate", "Restart playback when source becomes active", "bool", "", true},
     {"closeWhenInactive", "Close file when inactive (slower scene switches)", "bool", "", false},
+#ifdef _WIN32
+    {"",
+     "Windows Qt playback supports installed codecs. Transparent WebM alpha is not supported by "
+     "this decoder.",
+     "note"},
+#else
     {"", "Transparent VP8/VP9 WebM uses software decoding to preserve alpha.", "note"},
+#endif
     {"speedPercent", "Speed", "int", "", false, 100, "", "%"},
     {"width", "Output width", "int", "", false, 1920, "", "px"},
     {"height", "Output height", "int", "", false, 1080, "", "px"},
@@ -2173,6 +2207,17 @@ constexpr FieldSpec kColour[] = {
 // chosen here: a Wayland client is not told what is on the machine and may not pick for itself
 // (ADR-0003). That is a property of the platform, not a gap in this build, so it is stated as
 // such rather than left as an empty dropdown.
+#ifdef _WIN32
+constexpr FieldSpec kScreen[] = {
+    {"",
+     "Windows Desktop Duplication: select an SDR display. Rotation and cursor composition are "
+     "supported. Capture stops while this source is hidden.",
+     "note"},
+    {"output", "Screen", "choice"},
+    {"captureConsent", "Allow this project to capture the selected screen", "bool", "", false},
+    {"showCursor", "Show the cursor", "bool", "", true},
+};
+#else
 constexpr FieldSpec kScreen[] = {
     // The note this replaces said a Wayland client cannot choose a screen for itself. That was
     // true when the portal was the only backend; ADR-0011 then measured both and made
@@ -2189,6 +2234,19 @@ constexpr FieldSpec kScreen[] = {
     {"pauseWhenHidden", "Stop capturing while the source is not on screen", "bool", "", true},
 };
 
+#endif
+
+#ifdef _WIN32
+constexpr FieldSpec kWindow[] = {
+    {"",
+     "Windows Graphics Capture selects one window. Game Capture uses the same path; exclusive "
+     "fullscreen hooking is unavailable. Duplicate window titles must be made unique. Reselect a "
+     "closed window.",
+     "note"},
+    {"window", "Window", "choice"},
+    {"captureConsent", "Allow this project to capture the selected window", "bool", "", false},
+};
+#else
 constexpr FieldSpec kWindow[] = {
 #ifdef __APPLE__
     {"", "Capture one window, or a game, through ScreenCaptureKit, including while it is covered "
@@ -2203,6 +2261,23 @@ constexpr FieldSpec kWindow[] = {
     {"showCursor", "Show the cursor", "bool", "", true},
 };
 
+#endif
+
+#ifdef _WIN32
+constexpr FieldSpec kCamera[] = {
+    {"",
+     "Windows camera/capture-card driver. Select the exact device and audio input. Auto uses the "
+     "driver mode; explicit modes must be supported. Audio never falls back to the microphone.",
+     "note"},
+    {"device", "Video device", "choice"},
+    {"audioDevice", "Audio input", "choice", "default"},
+    {"videoFormat", "Video format", "choice", "Auto", false, 0, "Auto"},
+    {"resolution", "Resolution", "choice", "Auto", false, 0,
+     "Auto|3840x2160|2560x1440|1920x1080|1280x720|960x540|640x480"},
+    {"frameRate", "Frame rate", "choice", "Auto", false, 0, "Auto|120|60|59.94|50|30|29.97|25|24"},
+    {"deactivateWhenHidden", "Deactivate when hidden", "bool", "", false},
+};
+#else
 constexpr FieldSpec kCamera[] = {
 #ifdef __APPLE__
     {"", "Capture video from a camera or HDMI capture device. Allow Camera and Microphone "
@@ -2252,19 +2327,31 @@ constexpr FieldSpec kCamera[] = {
 #endif
 };
 
+#endif
+
 constexpr FieldSpec kBrowser[] = {
     {"url", "URL", "text", "https://"},
     {"ignoreAudio", "Ignore Audio", "bool", "", false},
-    {"", "A browser engine runs as a worker process of its own and is never loaded into ours "
-         "(ADR-0004), so a page that wedges costs this source and nothing else.", "note"},
+    {"",
+     "A browser engine runs as a worker process of its own and is never loaded into ours "
+     "(ADR-0004), so a page that wedges costs this source and nothing else.",
+     "note"},
     {"width", "Width", "int", "", false, 1920, "", "px"},
     {"height", "Height", "int", "", false, 1080, "", "px"},
     {"fps", "Frame rate", "int", "", false, 30, "", "fps"},
     {"css", "Custom CSS", "multiline"},
     {"transparentBackground", "Transparent background", "bool", "", true},
     {"shutdownWhenHidden", "Shut down source when not visible", "bool", "", false},
-    {"", "The page stays loaded while hidden unless shutdown is enabled. Unless Ignore Audio is "
-         "enabled, its audio uses a private sound-server output and enters the mixer.", "note"},
+    {"",
+     "The page stays loaded while hidden unless shutdown is enabled. Unless Ignore Audio is "
+#ifdef _WIN32
+     "enabled, its process audio enters the mixer (Windows build 20348+). Browser playback also "
+     "uses the system output; avoid monitoring it twice."
+#else
+     "enabled, its audio uses a private sound-server output and enters the mixer."
+#endif
+     ,
+     "note"},
 };
 
 constexpr FieldSpec kGraphic[] = {
@@ -2291,6 +2378,7 @@ constexpr FieldSpec kAudioInput[] = {
          "Use Monitor to hear it locally; bus gain, mute and sends control the mix.", "note"},
 };
 
+#ifndef _WIN32
 constexpr FieldSpec kBlackmagic[] = {
     {"deviceIndex", "Device index", "int", "", false, 0},
     {"mode", "Display mode name", "text", "HD 1080p60"},
@@ -2299,6 +2387,8 @@ constexpr FieldSpec kBlackmagic[] = {
     {"", "Requires Blackmagic Desktop Video and a capture device. Mode name must match the "
          "device's supported progressive mode. SDR video and stereo audio; hardware validation pending.", "note"},
 };
+
+#endif
 
 constexpr FieldSpec kAudioOutput[] = {
 #ifdef __APPLE__
@@ -2445,7 +2535,12 @@ std::span<const FieldSpec> schema_for(std::string_view type) {
     if (type == "source.screen")       return kScreen;
     if (type == "source.window" || type == "source.game") return kWindow;
     if (type == "source.v4l2")         return kCamera;
+#ifdef _WIN32
+    if (type == "source.blackmagic")
+        return kCamera;
+#else
     if (type == "source.blackmagic")   return kBlackmagic;
+#endif
     if (type == "source.browser")      return kBrowser;
     if (type == "source.graphic")      return kGraphic;
     if (type == "source.audio-input")  return kAudioInput;
@@ -2520,6 +2615,15 @@ ldoc::ParamMap default_settings(std::string_view type) {
                 out["useCoreMediaIO"] = munkicast::capture::cmio_by_default(*path);
 #endif
     }
+#ifdef _WIN32
+    if (type == "source.blackmagic")
+        for (const auto& device : videos_now())
+            if (qstr(device.name).contains("Blackmagic", Qt::CaseInsensitive) ||
+                qstr(device.name).contains("DeckLink", Qt::CaseInsensitive)) {
+                out["device"] = device.path;
+                break;
+            }
+#endif
     return out;
 }
 
@@ -2591,6 +2695,13 @@ QVariantList Document::sourceTypes() const {
         m["title"] = QString::fromLatin1(e.title);
         m["icon"] = QString::fromUtf8(e.icon);
         m["selfContained"] = ldoc::is_self_contained(e.id);
+#ifdef _WIN32
+        m["available"] = true;
+        if (std::string_view(e.id) == "source.game")
+            m["title"] = QStringLiteral("Game Capture (Windows window)");
+        if (std::string_view(e.id) == "source.blackmagic")
+            m["title"] = QStringLiteral("Blackmagic Device (Windows driver)");
+#endif
         out.append(m);
     }
     return out;
@@ -2620,6 +2731,7 @@ const ldoc::AudioRouting* source_audio(const ldoc::Project& project, const ldoc:
 } // namespace
 
 void Document::addNewSourceToScene(const QString& name, const QString& type, bool visible) {
+
     const ldoc::Scene* scene = current_scene();
     if (!scene) {
         emit notice(QStringLiteral("There is no scene to add a source to."));
@@ -2860,7 +2972,12 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
         m["label"] = QString::fromUtf8(f.label);
         m["value"] = is_note(f) ? QVariant{QString{}} : default_of(f);
         m["suffix"] = QString::fromLatin1(f.suffix);
-        if (type == QLatin1String("source.v4l2") && std::string_view{f.key} == "timeoutFrames") {
+        if ((type == QLatin1String("source.v4l2")
+#ifdef _WIN32
+             || type == QLatin1String("source.blackmagic")
+#endif
+                 ) &&
+            std::string_view{f.key} == "timeoutFrames") {
             m["minimum"] = 2;
             m["maximum"] = 120;
         }
@@ -2880,7 +2997,11 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
                     "uses the device's range metadata.");
         }
 #endif
-        if (type == QLatin1String("source.v4l2") &&
+        if ((type == QLatin1String("source.v4l2")
+#ifdef _WIN32
+             || type == QLatin1String("source.blackmagic")
+#endif
+                 ) &&
             (std::string_view{f.key} == "resolution" || std::string_view{f.key} == "frameRate"))
             m["choiceLabels"] = QVariantMap{{"Leave unchanged", QStringLiteral("Use current device mode")}};
         if (type == QLatin1String("source.clone") && std::string_view{f.key} == "target") {
@@ -2927,13 +3048,23 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
             // placeholder row would offer a screen that cannot be captured.
             m["value"] = options.isEmpty() ? QString{} : options.front();
         }
-        if (std::string_view{f.key} == "device" && type == QLatin1String("source.v4l2")) {
+        if (std::string_view{f.key} == "device" && (type == QLatin1String("source.v4l2")
+#ifdef _WIN32
+                                                    || type == QLatin1String("source.blackmagic")
+#endif
+                                                        )) {
             options.clear();
             QVariantMap labels;
             for (const auto& device : videos_now()) {
-                const auto id = QString::fromStdString(device.path);
-                options.append(id);
-                labels[id] = QString::fromStdString(device.name);
+#ifdef _WIN32
+                if (type == QLatin1String("source.blackmagic") &&
+                    !qstr(device.name).contains("Blackmagic", Qt::CaseInsensitive) &&
+                    !qstr(device.name).contains("DeckLink", Qt::CaseInsensitive))
+                    continue;
+#endif
+                const auto key = QString::fromStdString(device.path);
+                options.append(key);
+                labels[key] = QString::fromStdString(device.name);
             }
             m["choiceLabels"] = labels;
             m["value"] = options.isEmpty() ? QString{} : options.front();
@@ -2950,11 +3081,20 @@ QVariantList Document::sourceSettingsSchema(const QString& type) const {
         if ((std::string_view{f.key} == "device" &&
              (type == QLatin1String("source.audio-input") ||
               type == QLatin1String("source.audio-output"))) ||
-            (type == QLatin1String("source.v4l2") && std::string_view{f.key} == "audioDevice")) {
+            ((type == QLatin1String("source.v4l2")
+#ifdef _WIN32
+              || type == QLatin1String("source.blackmagic")
+#endif
+                  ) &&
+             std::string_view{f.key} == "audioDevice")) {
             options = {QStringLiteral("default")};
             QVariantMap labels;
             labels["default"] = QStringLiteral("System default");
-            if (type == QLatin1String("source.v4l2")) {
+            if ((type == QLatin1String("source.v4l2")
+#ifdef _WIN32
+                 || type == QLatin1String("source.blackmagic")
+#endif
+                     )) {
                 options.prepend(QStringLiteral("none"));
                 labels["none"] = QStringLiteral("None");
                 labels["default"] = QStringLiteral("Default (matching capture device)");
@@ -3088,6 +3228,12 @@ void Document::applySourceSettings(const QString& id, const QString& name,
         }
     }
 
+#ifdef _WIN32
+    if (copy.type == "source.screen") {
+        copy.settings.insert_or_assign("pauseWhenHidden", true);
+    }
+#endif
+
     if (copy.type == "source.clone") {
         auto candidate = session_->project();
         for (auto& source : candidate.sources)
@@ -3131,6 +3277,7 @@ void Document::applySourceSettings(const QString& id, const QString& name,
 }
 
 void Document::addSource(const QString& name, const QString& type) {
+
     if (type.isEmpty())
         return;
     ldoc::Source src;
@@ -3826,16 +3973,21 @@ QVariantList Document::codecs() const {
         const char* impl;
         const char* title;
     };
+
     static constexpr Entry kCodecs[] = {
+#ifdef _WIN32
+        {"h264", "mediafoundation", "H.264 (Windows Media Foundation; checked at start)"},
+#else
 #ifdef __APPLE__
         {"h264", "videotoolbox", "H.264 (Apple Hardware)"},
         {"hevc", "videotoolbox", "HEVC (Apple Hardware)"},
 #endif
-        {"h264", "nvenc", "H.264 (NVENC)"},    {"h264", "qsv", "H.264 (QuickSync)"},
-        {"h264", "vaapi", "H.264 (VAAPI)"},    {"h264", "x264", "H.264 (x264)"},
-        {"hevc", "nvenc", "HEVC (NVENC)"},     {"hevc", "qsv", "HEVC (QuickSync)"},
-        {"av1", "nvenc", "AV1 (NVENC)"},       {"av1", "qsv", "AV1 (QuickSync)"},
+        {"h264", "nvenc", "H.264 (NVENC)"}, {"h264", "qsv", "H.264 (QuickSync)"},
+        {"h264", "vaapi", "H.264 (VAAPI)"}, {"h264", "x264", "H.264 (x264)"},
+        {"hevc", "nvenc", "HEVC (NVENC)"},  {"hevc", "qsv", "HEVC (QuickSync)"},
+        {"av1", "nvenc", "AV1 (NVENC)"},    {"av1", "qsv", "AV1 (QuickSync)"},
         {"av1", "svt-av1", "AV1 (SVT)"},
+#endif
     };
     QVariantList out;
     for (const Entry& e : kCodecs) {
@@ -3879,6 +4031,7 @@ void Document::setStingerTiming(const QString& deckId, int cutMs, int durationMs
 
 bool Document::saveStinger(const QString& deckId, const QString& name, const QString& path,
                             int cutMs, int durationMs, const QString& sourceId) {
+
     const auto id = parse_id(deckId);
     const auto& project = session_->project();
     const auto deck = std::ranges::find(project.decks, id.value_or(ldoc::Id{}), &ldoc::Deck::id);
@@ -4222,8 +4375,14 @@ QString Document::recordingEncodeId() const {
         if (o.destination.kind != ldoc::DestinationKind::File)
             continue;
         const auto* video = p.encode(o.encode);
+#ifdef _WIN32
+        const auto* audio = o.audio_encode ? p.audio_encode(*o.audio_encode) : nullptr;
+        if (video && p.canvas(video->canvas) &&
+            (!o.audio_encode || (audio && audio->codec == "aac" && p.bus(audio->bus))))
+#else
         const auto* audio = o.audio_encode ? p.audio_encode(*o.audio_encode) : nullptr;
         if (video && p.canvas(video->canvas) && audio && p.bus(audio->bus))
+#endif
             return id_str(o.encode);
         return {};
     }
@@ -4744,7 +4903,8 @@ QString Document::replayPath() const {
     for (const auto& output : session_->project().outputs) {
         if (output.destination.kind != ldoc::DestinationKind::Replay) continue;
         auto path = recordingPathFor(id_str(output.encode));
-        if (!path.isEmpty()) path.insert(path.size() - 4, QStringLiteral("_clip"));
+        if (!path.isEmpty())
+            path = path.chopped(4) + QStringLiteral("_clip.mkv");
         return path;
     }
     return {};
@@ -4763,9 +4923,13 @@ QString Document::recordingPathFor(const QString& encodeId) const {
     name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("-"));
     if (name.isEmpty())
         name = QStringLiteral("recording");
-    // ponytail: MKV is the recording container; expose a format choice when another is needed.
-    return qstr((base / QStringLiteral("%1-%2-%3.mkv")
-                           .arg(name, stamp, id_str(ldoc::Id::generate())).toStdString()).string());
+#ifdef _WIN32
+    const auto filename = QStringLiteral("%1-%2-%3.mp4");
+#else
+    const auto filename = QStringLiteral("%1-%2-%3.mkv");
+#endif
+    return qstr(
+        (base / filename.arg(name, stamp, id_str(ldoc::Id::generate())).toStdString()).string());
 }
 
 QString Document::encodeCanvasOf(const QString& encodeId) const {
@@ -5121,6 +5285,17 @@ void Document::saveOutputKey(const QString& id, const QString& key) {
     }
     if (ref.isEmpty())
         ref = QStringLiteral("munkicast-output-%1").arg(id_str(ldoc::Id::generate()));
+#ifdef _WIN32
+    QString error;
+    auto secret = key.toUtf8();
+    const bool stored = store_stream_key(ref, secret, error);
+    secret.fill('\0');
+    if (stored)
+        setOutputCredentialRef(id, ref);
+    emit notice(stored ? QStringLiteral("Stream key saved in Windows Credential Manager.") : error);
+    emit outputKeySaveFinished(id, stored);
+    return;
+#endif
     const auto helper = QStandardPaths::findExecutable(QStringLiteral("secret-tool"));
     if (helper.isEmpty()) {
         emit notice(QStringLiteral("Install secret-tool and unlock a Secret Service keyring to save keys."));

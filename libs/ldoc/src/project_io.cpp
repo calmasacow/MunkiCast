@@ -17,8 +17,15 @@
 #include <utility>
 
 #include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#include <share.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
 #include <sys/file.h>
 #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -40,7 +47,8 @@ constexpr std::string_view kTimelineExt = ".mtime";
 constexpr std::string_view kGraphicExt = ".manim";
 
 std::string why(std::string_view what, const fs::path& p) {
-    return std::format("{} {}: {}", what, p.string(), std::strerror(errno));
+    return std::format("{} {}: {}", what, p.string(),
+                       std::error_code(errno, std::generic_category()).message());
 }
 
 fs::path private_dir(const fs::path& dir) { return dir / kPrivateDir; }
@@ -57,14 +65,30 @@ fs::path scene_file(const fs::path& scenes, const Id& id) {
 /// fsync a directory, so the renames and links inside it are durable. Skipping this is the
 /// classic way to lose a file that was reported as saved.
 void sync_dir(const fs::path& dir) {
+#ifdef _WIN32
+    // Windows has no unprivileged directory fsync equivalent. Each installed file is flushed
+    // by write_atomic instead; request a directory flush where the filesystem permits one.
+    const HANDLE handle =
+        ::CreateFileW(dir.c_str(), GENERIC_READ | GENERIC_WRITE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        (void)::FlushFileBuffers(handle);
+        ::CloseHandle(handle);
+    }
+#else
     const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
         return;
     (void)::fsync(fd);
     ::close(fd);
+#endif
 }
 
 std::expected<void, std::string> write_sync(const fs::path& path, std::string_view data) {
+#ifdef _WIN32
+    return lc::write_atomic(path, data);
+#else
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0)
         return std::unexpected(why("open", path));
@@ -90,6 +114,7 @@ std::expected<void, std::string> write_sync(const fs::path& path, std::string_vi
     if (::close(fd) != 0)
         return std::unexpected(why("close", path));
     return {};
+#endif
 }
 
 /// Install one staged file at `to`, atomically, without emptying staging.
@@ -98,6 +123,14 @@ std::expected<void, std::string> write_sync(const fs::path& path, std::string_vi
 /// interrupted install resumable. Filesystems that cannot link fall back to a copy; the result
 /// is the same, only slower.
 std::expected<void, std::string> install(const fs::path& from, const fs::path& to) {
+#ifdef _WIN32
+    // Retain the staged generation for roll-forward recovery, including on volumes without
+    // hard links. write_atomic preserves the target DACL and supports concurrent readers.
+    const auto data = lc::read_file(from);
+    if (!data)
+        return std::unexpected(data.error());
+    return lc::write_atomic(to, *data);
+#else
     fs::path tmp = to;
     tmp += ".installing";
     std::error_code ec;
@@ -118,6 +151,7 @@ std::expected<void, std::string> install(const fs::path& from, const fs::path& t
             std::format("rename {} -> {}: {}", tmp.string(), to.string(), ec.message()));
     }
     return {};
+#endif
 }
 
 bool call(const SaveHook& hook, SaveStep step) { return hook ? hook(step) : true; }
@@ -244,7 +278,11 @@ ProjectLock& ProjectLock::operator=(ProjectLock&& other) noexcept {
 
 void ProjectLock::release() {
     if (fd_ >= 0)
+#ifdef _WIN32
+        ::_close(fd_);
+#else
         ::close(fd_); // dropping the fd drops the lock
+#endif
     fd_ = -1;
 }
 
@@ -256,6 +294,28 @@ std::expected<ProjectLock, std::string> ProjectLock::acquire(const fs::path& dir
             std::format("create {}: {}", private_dir(dir).string(), ec.message()));
 
     const fs::path path = private_dir(dir) / kLockFile;
+#ifdef _WIN32
+    int fd = -1;
+    const auto opened =
+        ::_wsopen_s(&fd, path.c_str(), _O_RDWR | _O_CREAT | _O_BINARY | _O_NOINHERIT, _SH_DENYNO,
+                    _S_IREAD | _S_IWRITE);
+    if (opened != 0)
+        errno = opened;
+    if (fd < 0)
+        return std::unexpected(why("open lock", path));
+    OVERLAPPED offset{};
+    if (!::LockFileEx(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)),
+                      LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD,
+                      &offset)) {
+        const auto error = ::GetLastError();
+        ::_close(fd);
+        return std::unexpected(std::format("lock {}: {} (Win32 {})", path.string(),
+                                           error == ERROR_LOCK_VIOLATION ? "project is already open"
+                                                                         : "LockFileEx failed",
+                                           error));
+    }
+    return ProjectLock{fd};
+#else
     const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0)
         return std::unexpected(why("open", path));
@@ -282,6 +342,7 @@ std::expected<ProjectLock, std::string> ProjectLock::acquire(const fs::path& dir
         return std::unexpected(std::format("lock {}: {}", path.string(), std::strerror(err)));
     }
     return ProjectLock{fd};
+#endif
 }
 
 // ---- open -----------------------------------------------------------------------------------

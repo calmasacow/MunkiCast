@@ -5,8 +5,13 @@
 # session process and the OBS importer. No Qt, no GPU, no FFmpeg -- the model has to be usable
 # from a headless importer and testable without any of them.
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
+if(WIN32)
+    set(jsoncpp_target JsonCpp::JsonCpp)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
+    set(jsoncpp_target PkgConfig::JSONCPP)
+endif()
 
 add_library(ldoc STATIC
     src/command.cpp
@@ -29,5 +34,5 @@ add_library(munkicast::ldoc ALIAS ldoc)
 target_include_directories(ldoc PUBLIC include)
 target_link_libraries(ldoc
     PUBLIC munkicast::flags munkicast::lcore
-    PRIVATE PkgConfig::JSONCPP
+    PRIVATE ${jsoncpp_target}
 )

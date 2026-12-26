@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _WIN32
 extern "C" {
 #include <libavformat/avformat.h>
 }
+#endif
 #include <chrono>
 #include <QFont>
 #include <QFontMetrics>
@@ -795,6 +797,10 @@ struct Converter {
             if (!fs::is_regular_file(file, file_error)) {
                 result.warnings.push_back(name + ": stinger file unavailable; uses Cut"); continue;
             }
+#ifdef _WIN32
+            result.warnings.push_back(name + ": stinger playback unavailable on Windows; uses Cut");
+            continue;
+#else
             auto cut = static_cast<std::int64_t>(integer(settings, "transition_point", 0, 0, 600000));
             const bool frame_timing = integer(settings, "tp_type", 0, 0, 1) == 1;
             auto* input = avformat_alloc_context();
@@ -843,6 +849,7 @@ struct Converter {
             }
             result.project.sources.push_back(std::move(source));
             result.warnings.push_back(name + ": stinger imported; audio uses a cut at transition point (no crossfade)");
+#endif
         }
     }
 

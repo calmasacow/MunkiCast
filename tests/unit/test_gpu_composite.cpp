@@ -1013,7 +1013,8 @@ LTEST_CASE(shared_compositor_reuses_yuv_uploads_and_supports_borrowed_or_skipped
     const auto plan2 = lcomp::plan_canvas(p2, p2.canvases[0].id, make_frame(planes));
     const auto owned1 = gpu->render(plan1, 32, error);
     REQUIRE_MSG(owned1, "{}", error);
-    const auto borrowed1 = gpu->render(plan1, 32, error, nullptr, {}, false, true, true);
+    const auto borrowed1 = gpu->render(plan1, 32, error, nullptr, {}, false, false, false, false, nullptr,
+                                       true, true);
     REQUIRE_MSG(borrowed1, "{}", error);
     REQUIRE(borrowed1->borrowed != nullptr);
     REQUIRE(borrowed1->pixels.empty());
@@ -1024,7 +1025,7 @@ LTEST_CASE(shared_compositor_reuses_yuv_uploads_and_supports_borrowed_or_skipped
     CHECK(owned2->pixels[0] > 180);
     // Output-only tick skips preview readback cleanly.
     lcomp::Picture full;
-    const auto no_preview = gpu->render(plan1, 0, error, &full, {}, false, false, false);
+    const auto no_preview = gpu->render(plan1, 0, error, &full, {}, false, false, false, false, nullptr, false);
     REQUIRE_MSG(no_preview, "{}", error);
     CHECK(no_preview->pixels.empty());
     CHECK(no_preview->borrowed == nullptr);

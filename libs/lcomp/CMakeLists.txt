@@ -6,6 +6,19 @@
 # No Qt or capture. Shared scene plans feed the CPU executor, the native macOS Metal executor,
 # or the Vulkan executor in lrhi. Each renderer owns its executor and device (ADR-0042).
 
+if(WIN32)
+    include(WindowsAudioEffects)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Gui)
+    add_library(lcomp STATIC src/composite.cpp src/filters.cpp src/lut.cpp src/image.cpp
+        src/preview.cpp src/process_win32.cpp src/vst.cpp src/audio_filters.cpp)
+    add_library(munkicast::lcomp ALIAS lcomp)
+    target_include_directories(lcomp PUBLIC include)
+    target_link_libraries(lcomp PUBLIC munkicast::flags munkicast::ldoc munkicast::lipc
+        PRIVATE Qt6::Gui Qt6::Core windows_rnnoise windows_speexdsp)
+    add_dependencies(lcomp munkicast-vst)
+    return()
+endif()
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBPNG  REQUIRED IMPORTED_TARGET libpng)
 pkg_check_modules(LIBJPEG REQUIRED IMPORTED_TARGET libjpeg)

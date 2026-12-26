@@ -14,11 +14,16 @@
 #include <cerrno>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace ldoc;
@@ -28,7 +33,8 @@ namespace {
 class ScratchDir {
 public:
     explicit ScratchDir(std::string_view tag) {
-        path_ = fs::temp_directory_path() / std::format("munkicast-io-{}-{}", ::getpid(), tag);
+        path_ = fs::temp_directory_path() /
+                std::format("munkicast-io-{}-{}", lc::Ulid::generate().to_string(), tag);
         std::error_code ec;
         fs::remove_all(path_, ec);
         fs::create_directories(path_, ec);
@@ -391,6 +397,25 @@ LTEST_CASE(a_project_lock_is_released_when_its_process_exits_without_cleanup) {
     const ScratchDir sd{"lock-process-exit"};
     REQUIRE(create_project(two_scene_project(), sd.project()).has_value());
 
+#ifdef _WIN32
+    std::wstring executable(32768, L'\0');
+    const auto length =
+        GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    REQUIRE(length > 0 && length < executable.size());
+    executable.resize(length);
+    auto command = L"\"" + executable + L"\" --lock-child \"" + sd.project().wstring() + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION child{};
+    REQUIRE(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child));
+    std::unique_ptr<void, decltype(&CloseHandle)> process{child.hProcess, CloseHandle};
+    std::unique_ptr<void, decltype(&CloseHandle)> thread{child.hThread, CloseHandle};
+    REQUIRE(WaitForSingleObject(process.get(), 5000) == WAIT_OBJECT_0);
+    DWORD status = 1;
+    REQUIRE(GetExitCodeProcess(process.get(), &status));
+    REQUIRE(status == 0);
+#else
     const pid_t child = ::fork();
     REQUIRE(child >= 0);
     if (child == 0) {
@@ -406,6 +431,7 @@ LTEST_CASE(a_project_lock_is_released_when_its_process_exits_without_cleanup) {
     REQUIRE(waited == child);
     REQUIRE(WIFEXITED(status));
     REQUIRE(WEXITSTATUS(status) == 0);
+#endif
     CHECK(ProjectLock::acquire(sd.project()).has_value());
 }
 
@@ -468,4 +494,14 @@ LTEST_CASE(repeated_saves_advance_the_generation_and_stay_readable) {
     CHECK_EQ(count_files(sd.project() / "scenes"), std::size_t{2});
 }
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--lock-child") {
+        const auto lock = ProjectLock::acquire(argv[2]);
+        ExitProcess(lock.has_value() ? 0 : 1); // Exercise kernel cleanup, without destructors.
+    }
+    return ltest::run_all("project-io");
+}
+#else
 LTEST_MAIN("project-io")
+#endif

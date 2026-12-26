@@ -4,16 +4,15 @@
 // Layout persistence: ADR-0015 rule 4 (proportions only) and rule 5 (atomic, versioned, and it
 // says so when it falls back).
 
-#include "llayout/serialize.hpp"
-
 #include "lcore/atomic_file.hpp"
+#include "lcore/ulid.hpp"
+#include "llayout/serialize.hpp"
 #include "ltest.hpp"
 
 #include <filesystem>
 #include <format>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 
 using namespace llayout;
 
@@ -30,7 +29,7 @@ class ScratchDir {
 public:
     ScratchDir() {
         path_ = std::filesystem::temp_directory_path() /
-                std::format("munkicast-llayout-{}", ::getpid());
+                std::format("munkicast-llayout-{}", lc::Ulid::generate().to_string());
         std::error_code ec;
         std::filesystem::remove_all(path_, ec);
         std::filesystem::create_directories(path_, ec);

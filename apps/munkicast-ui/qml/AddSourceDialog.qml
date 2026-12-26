@@ -244,6 +244,7 @@ Item {
 
             ListView {
                 id: typeList
+                objectName: "addSourceTypeList"
 
                 anchors.fill: parent
                 anchors.topMargin: 4
@@ -266,6 +267,8 @@ Item {
 
                     readonly property bool chosen: dialog.selectedType === typeRow.modelData.id
 
+                    enabled: typeRow.modelData.available !== false
+                    opacity: enabled ? 1 : 0.45
                     objectName: "addSourceType"
                     width: typeList.width
                     height: 30

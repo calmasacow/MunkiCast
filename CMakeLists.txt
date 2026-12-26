@@ -37,6 +37,11 @@ option(MUNKICAST_MACOS_CORE_ONLY "Build portable project core on macOS" OFF)
 set(MUNKICAST_DEPS "auto" CACHE STRING "Dependency strategy: system|vcpkg|auto")
 option(MUNKICAST_USE_SYSTEM_FFMPEG "Use system FFmpeg instead of the pinned local build" OFF)
 
+if(WIN32)
+    include(WindowsProduct)
+    return()
+endif()
+
 # FindPkgConfig caches results across environment changes. Switching engines must re-probe.
 if(NOT "${MUNKICAST_CONFIGURED_SYSTEM_FFMPEG}" STREQUAL "${MUNKICAST_USE_SYSTEM_FFMPEG}")
     get_cmake_property(pkg_cache_variables CACHE_VARIABLES)
@@ -91,7 +96,7 @@ endif()
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR
-        "MunkiCast requires Linux or macOS.")
+        "MunkiCast requires Linux, macOS or Windows.")
 endif()
 
 if(MUNKICAST_BUILD_TESTS)

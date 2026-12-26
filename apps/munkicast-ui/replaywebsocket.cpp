@@ -20,11 +20,17 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <msgpack.h>
 #include <optional>
+#ifdef _WIN32
+#include <QStandardPaths>
+#include <QWebSocket>
+#include <QWebSocketServer>
+#else
 #undef signals
 #include <cstring>
 #include <libsoup/soup.h>
-#include <msgpack.h>
+#endif
 
 namespace munkicast::ui {
 namespace {
@@ -128,10 +134,31 @@ void packValue(msgpack_packer& packer, const QJsonValue& value) {
         msgpack_pack_nil(&packer);
 }
 
+#ifdef _WIN32
+bool binary(QWebSocket* connection) {
+    return connection->subprotocol() == "obswebsocket.msgpack";
+}
+#else
 bool binary(SoupWebsocketConnection* connection) {
     const auto* protocol = soup_websocket_connection_get_protocol(connection);
     return protocol && std::strcmp(protocol, "obswebsocket.msgpack") == 0;
 }
+
+#endif
+
+#ifdef _WIN32
+using WebsocketConnection = QWebSocket;
+
+void close_connection(WebsocketConnection* connection, int code, const char* reason) {
+    connection->close(static_cast<QWebSocketProtocol::CloseCode>(code), QString::fromUtf8(reason));
+}
+#else
+using WebsocketConnection = SoupWebsocketConnection;
+
+void close_connection(WebsocketConnection* connection, int code, const char* reason) {
+    soup_websocket_connection_close(connection, static_cast<gushort>(code), reason);
+}
+#endif
 
 QString id(const ldoc::Id& value) {
     return QString::fromStdString(value.to_string());
@@ -167,9 +194,13 @@ class ReplayWebsocket : public QObject {
         qint64 deadline = 0;
     };
 
+#ifdef _WIN32
+    QWebSocketServer* server_ = nullptr;
+#else
     SoupServer* server_ = nullptr;
+#endif
     quint64 nextClient_ = 0;
-    std::map<SoupWebsocketConnection*, Client> clients_;
+    std::map<WebsocketConnection*, Client> clients_;
     Preview& preview_;
     Document& document_;
     RemoteControl api_;
@@ -180,9 +211,14 @@ class ReplayWebsocket : public QObject {
     bool stream_ = false, record_ = false, replay_ = false;
     std::map<QString, qint64> started_;
 
-    void send(SoupWebsocketConnection* connection, const QJsonObject& data) {
+    void send(WebsocketConnection* connection, const QJsonObject& data) {
+#ifdef _WIN32
+        if (connection->state() != QAbstractSocket::ConnectedState)
+            return;
+#else
         if (soup_websocket_connection_get_state(connection) != SOUP_WEBSOCKET_STATE_OPEN)
             return;
+#endif
         if (auto found = clients_.find(connection); found != clients_.end())
             ++found->second.outgoing;
         if (binary(connection)) {
@@ -191,11 +227,20 @@ class ReplayWebsocket : public QObject {
             msgpack_packer packer;
             msgpack_packer_init(&packer, &buffer, msgpack_sbuffer_write);
             packValue(packer, data);
+#ifdef _WIN32
+            connection->sendBinaryMessage(
+                QByteArray(buffer.data, static_cast<qsizetype>(buffer.size)));
+#else
             soup_websocket_connection_send_binary(connection, buffer.data, buffer.size);
+#endif
             msgpack_sbuffer_destroy(&buffer);
         } else {
             const auto bytes = QJsonDocument(data).toJson(QJsonDocument::Compact);
+#ifdef _WIN32
+            connection->sendTextMessage(QString::fromUtf8(bytes));
+#else
             soup_websocket_connection_send_text(connection, bytes.constData());
+#endif
         }
     }
 
@@ -213,7 +258,7 @@ class ReplayWebsocket : public QObject {
             event("MunkiCastStateChanged", 512, api_.state());
     }
 
-    void reply(SoupWebsocketConnection* connection, const Request& request, int code,
+    void reply(WebsocketConnection* connection, const Request& request, int code,
                const QString& comment = {}, const QJsonObject& data = {}) {
         const QJsonObject result{
             {"requestType", request.type},
@@ -236,7 +281,7 @@ class ReplayWebsocket : public QObject {
             send(connection, {{"op", 7}, {"d", result}});
     }
 
-    void nextBatch(SoupWebsocketConnection* connection) {
+    void nextBatch(WebsocketConnection* connection) {
         auto found = clients_.find(connection);
         if (found == clients_.end() || !found->second.batch)
             return;
@@ -314,7 +359,7 @@ class ReplayWebsocket : public QObject {
         nativeEvent();
     }
 
-    void dispatch(SoupWebsocketConnection* connection, Request request) {
+    void dispatch(WebsocketConnection* connection, Request request) {
         auto found = clients_.find(connection);
         if (found == clients_.end())
             return;
@@ -590,17 +635,16 @@ class ReplayWebsocket : public QObject {
         reply(connection, request, result.code, result.comment, result.data);
     }
 
-    void receive(SoupWebsocketConnection* connection, SoupWebsocketDataType type, GBytes* bytes) {
+    void receive(WebsocketConnection* connection, bool is_binary, const char* raw,
+                 std::size_t size) {
         auto found = clients_.find(connection);
         if (found == clients_.end())
             return;
         auto& client = found->second;
         ++client.incoming;
-        gsize size = 0;
-        const auto* raw = static_cast<const char*>(g_bytes_get_data(bytes, &size));
-        if (size > 1048576 || (binary(connection) ? type != SOUP_WEBSOCKET_DATA_BINARY
-                                                  : type != SOUP_WEBSOCKET_DATA_TEXT)) {
-            soup_websocket_connection_close(connection, 4002, "Invalid message");
+        const bool expects_binary = binary(connection);
+        if (size > 1048576 || is_binary != expects_binary) {
+            close_connection(connection, 4002, "Invalid message");
             return;
         }
         QJsonObject message;
@@ -624,7 +668,7 @@ class ReplayWebsocket : public QObject {
                 message = json.object();
         }
         if (!message["d"].isObject()) {
-            soup_websocket_connection_close(connection, 4002, "Invalid message envelope");
+            close_connection(connection, 4002, "Invalid message envelope");
             return;
         }
         const auto payload = message["d"].toObject();
@@ -635,21 +679,21 @@ class ReplayWebsocket : public QObject {
              payload["eventSubscriptions"].toDouble() > 2147483647 ||
              payload["eventSubscriptions"].toDouble() !=
                  std::trunc(payload["eventSubscriptions"].toDouble()))) {
-            soup_websocket_connection_close(connection, 4002, "Invalid event subscription mask");
+            close_connection(connection, 4002, "Invalid event subscription mask");
             return;
         }
         if (!client.identified) {
             if (op != 1) {
-                soup_websocket_connection_close(connection, 4003, "Not identified");
+                close_connection(connection, 4003, "Not identified");
                 return;
             }
             if (payload.contains("rpcVersion") &&
                 (!payload["rpcVersion"].isDouble() || payload["rpcVersion"].toDouble() != 1)) {
-                soup_websocket_connection_close(connection, 4006, "Unsupported RPC version");
+                close_connection(connection, 4006, "Unsupported RPC version");
                 return;
             }
             if (!authenticated(payload["authentication"].toString().toUtf8(), client.expected)) {
-                soup_websocket_connection_close(connection, 4009, "Authentication failed");
+                close_connection(connection, 4009, "Authentication failed");
                 return;
             }
             client.expected.clear();
@@ -659,7 +703,7 @@ class ReplayWebsocket : public QObject {
             return;
         }
         if (op == 1) {
-            soup_websocket_connection_close(connection, 4008, "Already identified");
+            close_connection(connection, 4008, "Already identified");
             return;
         }
         if (op == 3) {
@@ -674,9 +718,9 @@ class ReplayWebsocket : public QObject {
                 (payload.contains("executionType") && (!payload["executionType"].isDouble() ||
                                                        payload["executionType"].toDouble() != 0)) ||
                 (payload.contains("haltOnFailure") && !payload["haltOnFailure"].isBool())) {
-                soup_websocket_connection_close(connection, 4007,
-                                                "Use a batch ID, 1–128 requests, SerialRealtime "
-                                                "execution, one batch at a time");
+                close_connection(connection, 4007,
+                                 "Use a batch ID, 1–128 requests, SerialRealtime "
+                                 "execution, one batch at a time");
                 return;
             }
             for (const auto v : list) {
@@ -684,7 +728,7 @@ class ReplayWebsocket : public QObject {
                     (v.toObject().contains("requestData") &&
                      !v.toObject()["requestData"].isObject() &&
                      !v.toObject()["requestData"].isNull())) {
-                    soup_websocket_connection_close(connection, 4007, "Invalid batch request");
+                    close_connection(connection, 4007, "Invalid batch request");
                     return;
                 }
             }
@@ -694,7 +738,7 @@ class ReplayWebsocket : public QObject {
             return;
         }
         if (op != 6) {
-            soup_websocket_connection_close(connection, 4005, "Unknown opcode");
+            close_connection(connection, 4005, "Unknown opcode");
             return;
         }
         if (payload.contains("requestData") && !payload["requestData"].isObject() &&
@@ -947,6 +991,67 @@ class ReplayWebsocket : public QObject {
           persistentPath_(persistentPath), shortcuts_(shortcuts),
           previous_(document.projectForBindings()), stream_(preview.streaming()),
           record_(preview.recording()), replay_(preview.replayActive()) {
+#ifdef _WIN32
+        server_ = new QWebSocketServer("MunkiCast", QWebSocketServer::NonSecureMode, this);
+        QStringList protocols{"obswebsocket.json", "obswebsocket.msgpack"};
+        if (!obs)
+            protocols.append("munkicastwebsocket.json");
+        server_->setSupportedSubprotocols(protocols);
+        server_->setMaxPendingConnections(8);
+        connect(server_, &QWebSocketServer::newConnection, this, [this] {
+            auto* connection = server_->nextPendingConnection();
+            if (!connection)
+                return;
+            connection->setParent(this);
+            if (clients_.size() >= 8 || connection->requestUrl().path() != "/" ||
+                connection->subprotocol().isEmpty()) {
+                close_connection(connection, 1008,
+                                 "Unsupported endpoint or connection limit reached");
+                connection->deleteLater();
+                return;
+            }
+            connection->setMaxAllowedIncomingFrameSize(1048576);
+            connection->setMaxAllowedIncomingMessageSize(1048576);
+            const auto salt = QUuid::createUuid().toByteArray(QUuid::Id128);
+            const auto challenge = QUuid::createUuid().toByteArray(QUuid::Id128);
+            clients_[connection].expected = hash(hash(password_ + salt) + challenge);
+            const auto serial = clients_[connection].serial = ++nextClient_;
+            connect(connection, &QWebSocket::textMessageReceived, this,
+                    [this, connection](const QString& message) {
+                        const auto bytes = message.toUtf8();
+                        receive(connection, false, bytes.constData(), bytes.size());
+                    });
+            connect(connection, &QWebSocket::binaryMessageReceived, this,
+                    [this, connection](const QByteArray& bytes) {
+                        receive(connection, true, bytes.constData(), bytes.size());
+                    });
+            connect(connection, &QWebSocket::disconnected, this, [this, connection] {
+                clients_.erase(connection);
+                connection->deleteLater();
+            });
+            send(connection, {{"op", 0},
+                              { "d",
+                                QJsonObject {
+                                    {"obsWebSocketVersion", "5.6.3"},
+                                    {"rpcVersion", 1},
+                                    { "authentication",
+                                      QJsonObject {
+                                          {"salt", QString::fromLatin1(salt)},
+                                          { "challenge",
+                                            QString::fromLatin1(challenge) }
+                                      } }
+                                } }});
+            QTimer::singleShot(10000, this, [this, connection, serial] {
+                const auto found = clients_.find(connection);
+                if (found != clients_.end() && found->second.serial == serial &&
+                    !found->second.identified)
+                    close_connection(connection, 4009, "Authentication timed out");
+            });
+        });
+        listening = server_->listen(QStandardPaths::isTestModeEnabled() ? QHostAddress::LocalHost
+                                                                        : QHostAddress::AnyIPv4,
+                                    static_cast<quint16>(port));
+#else
         server_ = soup_server_new(nullptr, nullptr);
         char obsProtocol[] = "obswebsocket.json", nativeProtocol[] = "munkicastwebsocket.json",
              msgpackProtocol[] = "obswebsocket.msgpack";
@@ -954,11 +1059,11 @@ class ReplayWebsocket : public QObject {
         char* protocols[] = {obsProtocol, msgpackProtocol, obs ? nullptr : nativeProtocol, nullptr};
         soup_server_add_websocket_handler(
             server_, "/", nullptr, protocols,
-            +[](SoupServer*, SoupServerMessage*, const char*, SoupWebsocketConnection* connection,
+            +[](SoupServer*, SoupServerMessage*, const char*, WebsocketConnection* connection,
                 gpointer owner_data) {
                 auto* self = static_cast<ReplayWebsocket*>(owner_data);
                 if (self->clients_.size() >= 8) {
-                    soup_websocket_connection_close(connection, 1013, "Connection limit reached");
+                    close_connection(connection, 1013, "Connection limit reached");
                     return;
                 }
                 g_object_ref(connection);
@@ -968,15 +1073,17 @@ class ReplayWebsocket : public QObject {
                 self->clients_[connection].expected =
                     hash(hash(self->password_ + salt) + challenge);
                 const auto serial = self->clients_[connection].serial = ++self->nextClient_;
-                g_signal_connect(connection, "message",
-                                 G_CALLBACK(+[](SoupWebsocketConnection* c, int type, GBytes* bytes,
-                                                gpointer data) {
-                                     static_cast<ReplayWebsocket*>(data)->receive(
-                                         c, static_cast<SoupWebsocketDataType>(type), bytes);
-                                 }),
-                                 self);
+                g_signal_connect(
+                    connection, "message",
+                    G_CALLBACK(+[](WebsocketConnection* c, int type, GBytes* bytes, gpointer data) {
+                        gsize size = 0;
+                        const auto* raw = static_cast<const char*>(g_bytes_get_data(bytes, &size));
+                        static_cast<ReplayWebsocket*>(data)->receive(
+                            c, type == SOUP_WEBSOCKET_DATA_BINARY, raw, size);
+                    }),
+                    self);
                 g_signal_connect(connection, "closed",
-                                 G_CALLBACK(+[](SoupWebsocketConnection* c, gpointer data) {
+                                 G_CALLBACK(+[](WebsocketConnection* c, gpointer data) {
                                      auto* owner = static_cast<ReplayWebsocket*>(data);
                                      owner->clients_.erase(c);
                                      g_object_unref(c);
@@ -995,8 +1102,7 @@ class ReplayWebsocket : public QObject {
                     const auto found = self->clients_.find(connection);
                     if (found != self->clients_.end() && found->second.serial == serial &&
                         !found->second.identified)
-                        soup_websocket_connection_close(connection, 4009,
-                                                        "Authentication timed out");
+                        close_connection(connection, 4009, "Authentication timed out");
                 });
             },
             this, nullptr);
@@ -1004,10 +1110,13 @@ class ReplayWebsocket : public QObject {
         listening =
             soup_server_listen_all(server_, port, SOUP_SERVER_LISTEN_IPV4_ONLY, &listenError);
         g_clear_error(&listenError);
+#endif
         auto* timer = new QTimer(this);
         connect(timer, &QTimer::timeout, this, [this] {
+#ifndef _WIN32
             for (int i = 0; i < 16 && g_main_context_pending(nullptr); ++i)
                 g_main_context_iteration(nullptr, false);
+#endif
             const auto now = QDateTime::currentMSecsSinceEpoch();
             for (auto& [connection, client] : clients_)
                 if (client.pending && client.family != "Sleep" && now >= client.deadline) {
@@ -1036,14 +1145,23 @@ class ReplayWebsocket : public QObject {
     }
 
     ~ReplayWebsocket() override {
+#ifdef _WIN32
+        server_->close();
+        for (auto& [connection, client] : clients_) {
+            (void)client;
+            connection->disconnect(this);
+            close_connection(connection, 1001, "Studio closed");
+        }
+#else
         for (auto& [connection, client] : clients_) {
             (void)client;
             g_signal_handlers_disconnect_by_data(connection, this);
-            soup_websocket_connection_close(connection, 1001, "Studio closed");
+            close_connection(connection, 1001, "Studio closed");
             g_object_unref(connection);
         }
         soup_server_disconnect(server_);
         g_object_unref(server_);
+#endif
     }
 };
 } // namespace
@@ -1058,7 +1176,11 @@ void WebsocketServer::initialize(Preview& preview, Document& document,
     preview_ = &preview;
     document_ = &document;
     shortcuts_ = shortcuts;
+#ifdef _WIN32
+    path_ = QString::fromStdWString(path.wstring());
+#else
     path_ = QString::fromStdString(path.string());
+#endif
     QFile file(path_);
     if (file.open(QIODevice::ReadOnly) && file.size() <= 8192) {
         const auto settings = QJsonDocument::fromJson(file.readAll()).object();

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fcntl.h>
+#include <format>
 #include <fstream>
 #include <json/json.h>
 #include <lcomp/composite.hpp>
@@ -17,7 +18,11 @@
 #include <map>
 #include <set>
 #include <sstream>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace limport {
 namespace {
@@ -556,12 +561,21 @@ std::expected<void, std::string> writeNew(const fs::path& path, const std::strin
     auto written = lc::write_atomic(temporary, bytes);
     if (!written)
         return written;
+#ifdef _WIN32
+    const int result = ::MoveFileExW(std::filesystem::path{temporary}.c_str(), path.c_str(),
+                                     MOVEFILE_WRITE_THROUGH)
+                           ? 0
+                           : -1;
+    const auto why = std::format("Win32 {}", ::GetLastError());
+#else
     const int result = ::link(temporary.c_str(), path.c_str());
     const auto why = std::error_code(errno, std::generic_category()).message();
+#endif
     std::error_code ec;
     fs::remove(temporary, ec);
     if (result != 0)
         return std::unexpected("Cannot create " + path.string() + ": " + why);
+#ifndef _WIN32
     const int fd = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
         return std::unexpected("Cannot sync export directory.");
@@ -569,6 +583,7 @@ std::expected<void, std::string> writeNew(const fs::path& path, const std::strin
     ::close(fd);
     if (synced != 0)
         return std::unexpected("Cannot sync export directory.");
+#endif
     return {};
 }
 } // namespace

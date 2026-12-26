@@ -13,6 +13,11 @@
 #ifdef __APPLE__
 struct __CVBuffer;
 #endif
+#ifdef _WIN32
+namespace munkicast::capture {
+struct D3d11Frame;
+}
+#endif
 
 namespace lcomp {
 
@@ -115,9 +120,9 @@ struct Picture {
     std::int32_t height = 0;
     /// What `pixels` holds. Every compositor path writes `Rgba8` today.
     PixelFormat format = PixelFormat::Rgba8;
-    /// Bytes from one row to the next. Width times 4; there is no padding to discover.
+    /// Bytes from one row to the next. Width times 4 for RGBA; plane pitch for host NV12.
     std::uint32_t stride = 0;
-    /// `stride * height` bytes, R, G, B, A in that order. Empty when `status` is Unsupported.
+    /// RGBA rows, or NV12 planes when `host_nv12` is set. Empty when `status` is Unsupported.
     std::vector<std::uint8_t> pixels;
     /// When set, the pixels to read are these rather than `pixels` -- a buffer owned by someone
     /// else for the length of one call. Used for a captured frame, which is 33 MB at 4K and must
@@ -125,8 +130,20 @@ struct Picture {
     const std::uint8_t* borrowed = nullptr;
     /// Retains an immutable borrowed source image through transport.
     std::shared_ptr<const void> owner{};
+    /// Workers seal retained borrowed frames. UI-only previews may reuse transport mappings;
+    /// their receivers copy pixels before acknowledging the message.
+    bool seal_transport = true;
     /// Set instead of `pixels` when the frame never left the GPU.
     std::shared_ptr<const DeviceNv12> nv12{};
+    /// Host NV12 encoder output: luma at 0, interleaved chroma at `stride * height`,
+    /// both with `stride` bytes per row. Preview pictures remain RGBA.
+    bool host_nv12 = false;
+    /// Worker-only packed YUV (1 YUYV, 2 I420, 3 NV12); matrix bits: 1 BT.709, 2 full range.
+    std::uint8_t yuv = 0, yuv_matrix = 0;
+#ifdef _WIN32
+    /// RGBA shared with a native D3D11 video processor/encoder, without host readback.
+    std::shared_ptr<const munkicast::capture::D3d11Frame> windows_frame{};
+#endif
 #ifdef __APPLE__
     /// Metal-written, IOSurface-backed NV12. The lease prevents reuse during hardware encode.
     /// Its dimensions may differ from the canvas when the encoder requests output resizing.

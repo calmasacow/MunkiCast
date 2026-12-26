@@ -6,6 +6,9 @@
 #include "shaders/preview_spv.h"
 #include "shaders/yuv_spv.h"
 #include "vk_ctx_internal.hpp"
+#ifdef _WIN32
+#include "lcapture/d3d11.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -16,14 +19,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#ifndef _WIN32
 #include <drm_fourcc.h>
+#endif
 #include <format>
 #include <lcomp/filters.hpp>
 #include <lrhi/composite.hpp>
 #include <map>
+#ifndef _WIN32
 #include <poll.h>
+#endif
 #include <stdexcept>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <utility>
 
 namespace munkicast::rhi {
@@ -140,12 +149,14 @@ struct Image {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     Arena* arena = nullptr;
     Arena::Range range;
-    VkImageView view = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE, srgb_view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     int width = 0, height = 0;
     bool owns = true;
 
     ~Image() {
+        if (srgb_view)
+            vkDestroyImageView(c.device, srgb_view, nullptr);
         if (view)
             vkDestroyImageView(c.device, view, nullptr);
         if (owns && image)
@@ -183,8 +194,10 @@ struct Nv12Slot {
     int width = 0, height = 0;
 
     ~Nv12Slot() {
+#ifndef _WIN32
         if (frame && frame->fd >= 0)
             ::close(frame->fd);
+#endif
         if (buffer)
             vkDestroyBuffer(c.device, buffer, nullptr);
         if (memory)
@@ -219,6 +232,11 @@ struct GpuCompositor::Impl {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    bool in_flight = false;
+    double submission_prepare_ms = 0;
+    std::vector<std::shared_ptr<const void>> in_flight_owners;
+    std::optional<lcomp::Picture> pending_preview, ready_preview;
+    std::shared_ptr<std::vector<std::uint8_t>> preview_pixels;
     // MUNKICAST_GPU_TIMING only: GPU timestamps splitting the fence wait into upload, compute
     // and readback time. Uploads are interleaved with draws, so they are summed per copy.
     VkQueryPool timestamps = VK_NULL_HANDLE;
@@ -239,11 +257,33 @@ struct GpuCompositor::Impl {
     bool nv12_broken = false, nv12_exhausted_warned = false;
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
+    bool hardware_srgb = false;
     std::vector<std::unique_ptr<Image>> images;
     std::vector<std::unique_ptr<Buffer>> uploads;
     std::map<VkImage, std::unique_ptr<Image>> foreign;
     std::vector<Image*> acquired;
     std::unique_ptr<Buffer> readback, full_readback;
+#ifdef _WIN32
+    struct NativeImage {
+        std::shared_ptr<capture::D3d11Texture> allocation;
+        std::unique_ptr<Image> image;
+    };
+
+    struct NativeAcquire {
+        Image* image;
+        std::uint64_t acquire, release;
+    };
+
+    struct NativeSlot {
+        std::shared_ptr<capture::D3d11Texture> allocation;
+        std::weak_ptr<const capture::D3d11Frame> frame;
+    };
+
+    std::map<const capture::D3d11Texture*, NativeImage> native_images;
+    std::vector<NativeAcquire> native_acquires;
+    std::vector<NativeSlot> native_slots;
+    bool native_output_failed = false;
+#endif
     std::size_t image_at = 0, upload_at = 0;
     // Images the compositor may hold. Half of the device-local heap's budget at startup, which
     // leaves room for the encoder, Qt and other programs; 512 MiB where the driver cannot say.
@@ -359,6 +399,12 @@ struct GpuCompositor::Impl {
     ~Impl() {
         if (!c)
             return;
+        // A failed submission/fence must finish before any imported allocation is destroyed.
+        vkDeviceWaitIdle(c->device);
+#ifdef _WIN32
+        native_images.clear();
+        native_slots.clear();
+#endif
         foreign.clear();
         source_images.clear();
         auxiliaries.clear();
@@ -431,6 +477,16 @@ struct GpuCompositor::Impl {
             VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
         if ((props.optimalTilingFeatures & required) != required)
             throw std::runtime_error("device lacks RGBA16F storage/sampling");
+        VkImageFormatProperties srgb_properties{};
+        VkFormatProperties srgb_features{};
+        vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_R8G8B8A8_SRGB, &srgb_features);
+        hardware_srgb =
+            (srgb_features.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+            vkGetPhysicalDeviceImageFormatProperties(
+                c->phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &srgb_properties) == VK_SUCCESS;
         VkCommandPoolCreateInfo pi{};
         pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pi.queueFamilyIndex = c->queue_family;
@@ -588,6 +644,8 @@ struct GpuCompositor::Impl {
         VkImageCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ci.imageType = VK_IMAGE_TYPE_2D;
+        if (hardware_srgb && format == VK_FORMAT_R8G8B8A8_UNORM)
+            ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         ci.format = format;
         ci.extent = {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), 1};
         ci.mipLevels = ci.arrayLayers = 1;
@@ -605,6 +663,20 @@ struct GpuCompositor::Impl {
         checked(vkBindImageMemory(c->device, entry->image, entry->range.memory, entry->range.offset),
                 "bind composite image");
         view(*entry);
+        if (ci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+            VkImageViewCreateInfo srgb{};
+            srgb.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            VkImageViewUsageCreateInfo sampled{};
+            sampled.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+            sampled.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+            srgb.pNext = &sampled;
+            srgb.image = entry->image;
+            srgb.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            srgb.format = VK_FORMAT_R8G8B8A8_SRGB;
+            srgb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            checked(vkCreateImageView(c->device, &srgb, nullptr, &entry->srgb_view),
+                    "create hardware sRGB sampling view");
+        }
         return *entry;
     }
 
@@ -691,8 +763,138 @@ struct GpuCompositor::Impl {
         vkCmdPipelineBarrier(cmd, effective_src, effective_dst, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
 
+#ifdef _WIN32
+    Image& native_image(const std::shared_ptr<capture::D3d11Texture>& allocation) {
+        if (!c->d3d11 || !c->get_win32_memory_properties || !allocation || !allocation->texture ||
+            !allocation->handle ||
+            std::memcmp(&allocation->adapter, &c->adapter_luid, sizeof(LUID)) != 0)
+            throw std::runtime_error("D3D11 texture is not on the compositor's sharing device");
+        if (const auto found = native_images.find(allocation.get()); found != native_images.end())
+            return *found->second.image;
+        // ponytail: 64 live imported allocations; pools release idle imports when a source
+        // closes. Increase only with a measured multi-source workload and GPU memory budget.
+        if (native_images.size() >= 64)
+            throw std::runtime_error("Too many live shared GPU textures");
+        const auto& desc = allocation->description;
+        if (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+            throw std::runtime_error("Unsupported shared GPU texture format");
+        const bool output = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        auto image = std::make_unique<Image>(*c);
+        image->width = static_cast<int>(desc.Width);
+        image->height = static_cast<int>(desc.Height);
+        image->format = output ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+        VkExternalMemoryImageCreateInfo external{};
+        external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        VkImageCreateInfo create{};
+        create.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        create.pNext = &external;
+        create.imageType = VK_IMAGE_TYPE_2D;
+        create.format = image->format;
+        create.extent = {desc.Width, desc.Height, 1};
+        create.mipLevels = create.arrayLayers = 1;
+        create.samples = VK_SAMPLE_COUNT_1_BIT;
+        create.tiling = VK_IMAGE_TILING_OPTIMAL;
+        create.usage = output ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+                              : VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        checked(vkCreateImage(c->device, &create, nullptr, &image->image),
+                "create D3D11 import image");
+        VkMemoryRequirements required{};
+        vkGetImageMemoryRequirements(c->device, image->image, &required);
+        VkMemoryWin32HandlePropertiesKHR properties{};
+        properties.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
+        checked(c->get_win32_memory_properties(c->device,
+                                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
+                                               allocation->handle, &properties),
+                "query D3D11 texture memory");
+        VkMemoryDedicatedAllocateInfo dedicated{};
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated.image = image->image;
+        VkImportMemoryWin32HandleInfoKHR imported{};
+        imported.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+        imported.pNext = &dedicated;
+        imported.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        imported.handle = allocation->handle;
+        VkMemoryAllocateInfo memory{};
+        memory.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        memory.pNext = &imported;
+        memory.allocationSize = required.size;
+        memory.memoryTypeIndex =
+            memory_type(*c, required.memoryTypeBits & properties.memoryTypeBits,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        checked(vkAllocateMemory(c->device, &memory, nullptr, &image->memory),
+                "import D3D11 memory");
+        checked(vkBindImageMemory(c->device, image->image, image->memory, 0), "bind D3D11 memory");
+        view(*image);
+        auto& result = native_images[allocation.get()];
+        result.allocation = allocation;
+        result.image = std::move(image);
+        return *result.image;
+    }
+
+    std::shared_ptr<const capture::D3d11Frame> native_encoder_frame(int width, int height) {
+        if (native_output_failed || !c->d3d11_encode)
+            return {};
+        try {
+            std::erase_if(native_slots, [&](const auto& slot) {
+                return slot.frame.expired() &&
+                       (slot.allocation->description.Width != static_cast<unsigned>(width) ||
+                        slot.allocation->description.Height != static_cast<unsigned>(height));
+            });
+            NativeSlot* chosen = nullptr;
+            for (auto& slot : native_slots) {
+                if (!slot.frame.expired())
+                    continue;
+                // Reclaim either an encoded frame (key 0) or a discarded frame (key 1).
+                auto result = slot.allocation->mutex->AcquireSync(0, 0);
+                if (result == WAIT_TIMEOUT)
+                    result = slot.allocation->mutex->AcquireSync(1, 0);
+                if (result != S_OK)
+                    continue;
+                if (FAILED(slot.allocation->mutex->ReleaseSync(0)))
+                    continue;
+                chosen = &slot;
+                break;
+            }
+            if (!chosen) {
+                if (native_slots.size() >= 8)
+                    return {};
+                auto allocation = capture::D3d11Texture::create(
+                    c->d3d11.Get(), static_cast<unsigned>(width), static_cast<unsigned>(height),
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+                if (!allocation)
+                    throw std::runtime_error(allocation.error());
+                native_slots.push_back({*allocation, {}});
+                chosen = &native_slots.back();
+            }
+            (void)native_image(chosen->allocation); // Qualify the import before publishing a lease.
+            auto frame = std::make_shared<capture::D3d11Frame>();
+            frame->allocation = chosen->allocation;
+            chosen->frame = frame;
+            return frame;
+        } catch (const std::exception& error) {
+            native_output_failed = true;
+            std::fprintf(stderr, "Shared GPU output unavailable; retaining host NV12: %s\n",
+                         error.what());
+            return {};
+        }
+    }
+#endif
+
     Image& source(const lcomp::DrawOp& op) {
         if (op.device_image) {
+#ifdef _WIN32
+            const auto& frame = *static_cast<const capture::D3d11Frame*>(op.device_image);
+            auto& image = native_image(frame.allocation);
+            if (std::ranges::none_of(native_acquires,
+                                     [&](const auto& item) { return item.image == &image; })) {
+                native_acquires.push_back({&image, frame.consumed.exchange(true) ? 0u : 1u, 0});
+                barrier(image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, true);
+            }
+            return image;
+#else
             const auto& dmabuf = *static_cast<const capture::DmabufImage*>(op.device_image);
             const auto handle = static_cast<VkImage>(dmabuf.image);
             auto& entry = foreign[handle];
@@ -722,6 +924,7 @@ struct GpuCompositor::Impl {
                 acquired.push_back(entry.get());
             }
             return *entry;
+#endif
         }
         const auto& pic = op.image;
         const auto& owner = pic.owner ? pic.owner : op.frame_owner;
@@ -879,6 +1082,11 @@ struct GpuCompositor::Impl {
     // ponytail: fixed cap of 32; size it from the encoder's surface count if a deeper NVENC
     // config ever exhausts it (the warning below says when).
     Nv12Slot* nv12_slot(int width, int height) {
+#ifdef _WIN32
+        (void)width;
+        (void)height;
+        return nullptr; // Linux's opaque-fd NVENC export is never used by the Windows recorder.
+#else
         const auto idle = [](const auto& slot) { return slot->frame.use_count() == 1; };
         std::erase_if(nv12_slots, [&](const auto& slot) {
             return (slot->width != width || slot->height != height) && idle(slot);
@@ -944,13 +1152,15 @@ struct GpuCompositor::Impl {
             nv12_broken = true;
             return nullptr;
         }
+#endif
     }
 
-    // Straight RGBA8 canvas to NV12 in `slot`. The caller's fence wait completes the write before
+    // Straight RGBA8 canvas to NV12. The caller's fence wait completes the write before
     // the encoder sees the frame.
     // ponytail: host fence wait orders Vulkan before CUDA; an exported timeline semaphore
     // would let the next frame start without that wait.
-    void convert_nv12(Image& src, Nv12Slot& slot, bool linear_input = false) {
+    void convert_nv12(Image& src, VkBuffer buffer, int width, int height, int pitch,
+                      bool linear_input = false, bool host_output = false) {
         VkDescriptorSetAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         ai.descriptorPool = descriptors;
@@ -960,7 +1170,7 @@ struct GpuCompositor::Impl {
         checked(vkAllocateDescriptorSets(c->device, &ai, &set), "allocate composite descriptors");
         ++dispatches;
         const VkDescriptorImageInfo source{sampler, src.view, VK_IMAGE_LAYOUT_GENERAL};
-        const VkDescriptorBufferInfo target{slot.buffer, 0, VK_WHOLE_SIZE};
+        const VkDescriptorBufferInfo target{buffer, 0, VK_WHOLE_SIZE};
         std::array<VkWriteDescriptorSet, 2> writes{};
         for (auto& w : writes) {
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -974,26 +1184,26 @@ struct GpuCompositor::Impl {
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[1].pBufferInfo = &target;
         vkUpdateDescriptorSets(c->device, 2, writes.data(), 0, nullptr);
-        const auto pitch = static_cast<int>(slot.frame->pitch);
         Push push;
-        push.rect = {slot.width, slot.height, pitch, pitch * slot.height};
+        push.rect = {width, height, pitch, pitch * height};
         push.flags = {0, 0, linear_input ? 1 : 0, 0};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nv12);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0,
                                 nullptr);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(cmd, (static_cast<std::uint32_t>(slot.width) + 31) / 32,
-                      (static_cast<std::uint32_t>(slot.height) + 15) / 16, 1);
+        vkCmdDispatch(cmd, (static_cast<std::uint32_t>(width) + 31) / 32,
+                      (static_cast<std::uint32_t>(height) + 15) / 16, 1);
         VkBufferMemoryBarrier written{};
         written.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
         written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        written.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        written.dstAccessMask = host_output ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_MEMORY_READ_BIT;
         written.srcQueueFamilyIndex = written.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        written.buffer = slot.buffer;
+        written.buffer = buffer;
         written.size = VK_WHOLE_SIZE;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 1, &written, 0,
-                             nullptr);
+                             host_output ? VK_PIPELINE_STAGE_HOST_BIT
+                                         : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, nullptr, 1, &written, 0, nullptr);
     }
 
     void dispatch(Image& dest, Image& src, VkPipeline pipe, const Push& push, int width, int height,
@@ -1008,9 +1218,13 @@ struct GpuCompositor::Impl {
         VkDescriptorSet set = VK_NULL_HANDLE;
         checked(vkAllocateDescriptorSets(c->device, &ai, &set), "allocate composite descriptors");
         ++dispatches;
+        auto constants = push;
+        const bool decode_srgb = pipe == composite && push.flags[3] == 1 && src.srgb_view;
+        if (decode_srgb)
+            constants.flags[3] = 3; // Straight linear RGB; sampler decoded sRGB.
         const VkDescriptorImageInfo infos[] = {
             {VK_NULL_HANDLE, dest.view, VK_IMAGE_LAYOUT_GENERAL},
-            {sampler, src.view, VK_IMAGE_LAYOUT_GENERAL},
+            {sampler, decode_srgb ? src.srgb_view : src.view, VK_IMAGE_LAYOUT_GENERAL},
             {sampler, auxiliary ? auxiliary->view : src.view, VK_IMAGE_LAYOUT_GENERAL}};
         std::array<VkWriteDescriptorSet, 3> writes{};
         for (std::uint32_t i = 0; i < 3; ++i) {
@@ -1026,7 +1240,8 @@ struct GpuCompositor::Impl {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0,
                                 nullptr);
-        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
+                           &constants);
         vkCmdDispatch(cmd, (static_cast<std::uint32_t>(width) + 15) / 16,
                       (static_cast<std::uint32_t>(height) + 15) / 16, 1);
         barrier(dest, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
@@ -1208,11 +1423,76 @@ struct GpuCompositor::Impl {
         return *result;
     }
 
+    static void copy_picture(lcomp::Picture& picture, const Buffer& source) {
+        const auto size = static_cast<std::size_t>(picture.stride) * picture.height *
+                          (picture.host_nv12 ? 3 : 2) / 2;
+        picture.pixels.resize(size);
+        std::memcpy(picture.pixels.data(), source.mapped, size);
+    }
+
+    void complete() {
+        if (!in_flight)
+            return;
+        const auto wait_started = std::chrono::steady_clock::now();
+        const auto status = vkGetFenceStatus(c->device, fence);
+        if (status == VK_NOT_READY)
+            checked(vkWaitForFences(c->device, 1, &fence, VK_TRUE, 2'000'000'000ULL),
+                    "GPU fence failed");
+        else
+            checked(status, "GPU fence status");
+        if (timestamps) {
+            // One line per frame: a miss is any frame over budget, not every 120th.
+            std::uint64_t ticks[kStamps]{};
+            if (vkGetQueryPoolResults(c->device, timestamps, 0, stamp_at, sizeof(ticks), ticks,
+                                      sizeof(std::uint64_t),
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                const auto ms = [&](std::uint64_t t) {
+                    return static_cast<double>(t) * stamp_ns / 1e6;
+                };
+                std::uint64_t upload = 0;
+                for (std::uint32_t i = 3; i + 1 < stamp_at; i += 2)
+                    upload += ticks[i + 1] - ticks[i];
+                std::fprintf(stderr,
+                             "GPU frame %u: prepare %.3f wait %.3f | gpu total %.3f upload %.3f "
+                             "(%u copies, %.1f MB) composite %.3f readback %.3f | %u dispatches\n",
+                             ++timing_frames_, submission_prepare_ms,
+                             std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - wait_started)
+                                 .count(),
+                             ms(ticks[2] - ticks[0]), ms(upload), (stamp_at - 3) / 2,
+                             static_cast<double>(upload_bytes) / 1e6, ms(ticks[1] - ticks[0]),
+                             ms(ticks[2] - ticks[1]), dispatches);
+            }
+        }
+
+        in_flight = false;
+        in_flight_owners.clear();
+        if (pending_preview) {
+            // Reuse storage unless a caller still retains an older completed preview.
+            if (!preview_pixels || preview_pixels.use_count() > 2)
+                preview_pixels = std::make_shared<std::vector<std::uint8_t>>();
+            preview_pixels->resize(static_cast<std::size_t>(pending_preview->stride) *
+                                   pending_preview->height);
+            std::memcpy(preview_pixels->data(), readback->mapped, preview_pixels->size());
+            pending_preview->borrowed = preview_pixels->data();
+            pending_preview->owner = preview_pixels;
+            pending_preview->seal_transport = false;
+            ready_preview = std::move(pending_preview);
+            pending_preview.reset();
+        }
+    }
+
     lcomp::Picture render(const lcomp::DrawPlan& plan, std::uint32_t max_edge,
                           lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
-                          bool nv12_output, bool readback_preview, bool borrow_preview) {
+                          bool nv12_output, bool host_nv12_output, bool d3d11_output,
+                          bool asynchronous_output, lcomp::Picture* display_output,
+                          bool readback_preview, bool borrow_preview) {
+#ifndef _WIN32
+        (void)d3d11_output;
+#endif
         const auto begin = std::chrono::steady_clock::now();
         ++frame_counter;
+        complete();
         lcomp::Picture out;
         out.width = plan.width;
         out.height = plan.height;
@@ -1223,6 +1503,19 @@ struct GpuCompositor::Impl {
                 *full_output = out;
             return out;
         }
+        // Leases an asynchronous submission must hold until its fence signals.
+        std::vector<std::shared_ptr<const void>> source_owners;
+        const auto visit = [&](auto&& self, const lcomp::DrawPlan& current) -> void {
+            for (const auto& op : current.ops) {
+                if (op.frame_owner)
+                    source_owners.push_back(op.frame_owner);
+                if (op.image.owner)
+                    source_owners.push_back(op.image.owner);
+                if (op.nested)
+                    self(self, *op.nested);
+            }
+        };
+        visit(visit, plan);
         std::erase_if(media_images, [&](auto& entry) {
             if (frame_counter - entry.last_used <= 6)
                 return false;
@@ -1256,6 +1549,11 @@ struct GpuCompositor::Impl {
                             static_cast<std::uint64_t>(entry.image->height) * 4;
         allocated = media_bytes + auxiliary_bytes + source_bytes;
         acquired.clear();
+#ifdef _WIN32
+        native_acquires.clear();
+        std::erase_if(native_images,
+                      [](const auto& item) { return item.second.allocation.use_count() == 1; });
+#endif
         recycled = std::move(retired);
         retired.clear();
         runtime_gaps.clear();
@@ -1312,33 +1610,85 @@ struct GpuCompositor::Impl {
             vkCmdCopyImageToBuffer(cmd, reduced.image, VK_IMAGE_LAYOUT_GENERAL, destination->buffer,
                                    1, &copy);
         };
+        bool native_full = false;
         if (full_output) {
             auto pixels = std::move(full_output->pixels);
             *full_output = out;
             full_output->pixels = std::move(pixels);
+#ifdef _WIN32
+            if (d3d11_output)
+                full_output->windows_frame = native_encoder_frame(plan.width, plan.height);
+            native_full = bool(full_output->windows_frame);
+#endif
             // Even sizes only: NV12 has one chroma sample per 2x2 block.
-            auto* slot = nv12_output && plan.width % 2 == 0 && plan.height % 2 == 0
+            auto* slot = !native_full && nv12_output && plan.width % 2 == 0 && plan.height % 2 == 0
                              ? nv12_slot(plan.width, plan.height)
                              : nullptr;
-            if (slot && displays.empty()) {
-                // Convert linear RGBA16F canvas straight to NV12: skip the full-res RGBA8 pass.
-                convert_nv12(canvas, *slot, true);
+            const bool host_nv12 = !native_full && host_nv12_output && !slot &&
+                                   plan.width % 2 == 0 && plan.height % 2 == 0;
+#ifdef _WIN32
+            if (native_full) {
+                auto& target = native_image(full_output->windows_frame->allocation);
+                native_acquires.push_back({&target, 0, 1});
+                barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, true);
+                dispatch(target, canvas, preview, {}, plan.width, plan.height);
+                full_rgba = &target;
+                full_output->stride = 0;
+                full_output->pixels.clear();
+            } else
+#endif
+                // Linear RGBA16F goes straight to NV12 when nothing else needs the RGBA8 pass.
+                if (!slot || !displays.empty())
+                    export_picture(*full_output, 0, full_readback, !slot && !host_nv12);
+            if (slot) {
+                const bool linear = displays.empty();
+                convert_nv12(linear ? canvas : *full_rgba, slot->buffer, slot->width, slot->height,
+                             static_cast<int>(slot->frame->pitch), linear);
                 full_output->nv12 = slot->frame;
                 full_output->stride = 0;
                 full_output->pixels.clear();
-            } else {
-                export_picture(*full_output, 0, full_readback, slot == nullptr);
-                if (slot) {
-                    convert_nv12(*full_rgba, *slot, false);
-                    full_output->nv12 = slot->frame;
-                    full_output->stride = 0;
-                    full_output->pixels.clear();
+            } else if (host_nv12) {
+                // The shader owns four luma bytes per store, including row padding.
+                full_output->stride = (static_cast<std::uint32_t>(plan.width) + 3u) & ~3u;
+                full_output->host_nv12 = true;
+                buffer(full_readback, static_cast<VkDeviceSize>(full_output->stride) *
+                                          static_cast<VkDeviceSize>(plan.height) * 3 / 2);
+                convert_nv12(*full_rgba, full_readback->buffer, plan.width, plan.height,
+                             static_cast<int>(full_output->stride), false, true);
+            }
+        }
+        bool native_display = false;
+#ifdef _WIN32
+        if (display_output) {
+            *display_output = out;
+            display_output->windows_frame = native_encoder_frame(plan.width, plan.height);
+            native_display = bool(display_output->windows_frame);
+            if (native_display) {
+                auto& target = native_image(display_output->windows_frame->allocation);
+                native_acquires.push_back({&target, 0, 1});
+                barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, true);
+                if (full_rgba) {
+                    VkImageCopy copy{};
+                    copy.srcSubresource =
+                        copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    copy.extent = {static_cast<unsigned>(plan.width),
+                                   static_cast<unsigned>(plan.height), 1};
+                    vkCmdCopyImage(cmd, full_rgba->image, VK_IMAGE_LAYOUT_GENERAL, target.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+                    barrier(target, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                } else {
+                    dispatch(target, canvas, preview, {}, plan.width, plan.height);
+                    full_rgba = &target;
                 }
             }
         }
+#else
+        (void)display_output;
+#endif
+        const bool defer = asynchronous_output && (native_full || (!full_output && native_display));
         const bool need_host_readback =
-            readback_preview || (full_output && !full_output->nv12);
-        if (readback_preview)
+            readback_preview || (full_output && !full_output->nv12 && !native_full);
+        if (readback_preview && (!defer || max_edge != 1))
             export_picture(out, max_edge, readback);
         // HDMI shares the very same full-resolution sRGB conversion as the encoder. No
         // projector pixels visit host memory, and all copies use this submission/fence.
@@ -1397,10 +1747,12 @@ struct GpuCompositor::Impl {
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
                 b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.newLayout =
+                    display.swapchain ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_GENERAL;
                 b.dstAccessMask = 0;
-                b.srcQueueFamilyIndex = c->queue_family;
-                b.dstQueueFamilyIndex = external;
+                b.srcQueueFamilyIndex =
+                    display.swapchain ? VK_QUEUE_FAMILY_IGNORED : c->queue_family;
+                b.dstQueueFamilyIndex = display.swapchain ? VK_QUEUE_FAMILY_IGNORED : external;
                 vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
                                      nullptr, 1, &b);
@@ -1412,6 +1764,14 @@ struct GpuCompositor::Impl {
             barrier(*image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, false, true,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                     VK_ACCESS_SHADER_READ_BIT, 0);
+#ifdef _WIN32
+        for (const auto& item : native_acquires)
+            barrier(*item.image,
+                    !displays.empty() && item.image == full_rgba
+                        ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                        : VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_GENERAL, false, true);
+#endif
         if (need_host_readback) {
             VkMemoryBarrier host{};
             host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -1425,50 +1785,55 @@ struct GpuCompositor::Impl {
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cmd;
+#ifdef _WIN32
+        std::vector<VkDeviceMemory> native_memories;
+        std::vector<std::uint64_t> acquire_keys, release_keys;
+        std::vector<std::uint32_t> acquire_timeouts;
+        for (const auto& item : native_acquires) {
+            native_memories.push_back(item.image->memory);
+            acquire_keys.push_back(item.acquire);
+            release_keys.push_back(item.release);
+            acquire_timeouts.push_back(1000);
+        }
+        VkWin32KeyedMutexAcquireReleaseInfoKHR mutexes{};
+        mutexes.sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR;
+        mutexes.acquireCount = mutexes.releaseCount =
+            static_cast<std::uint32_t>(native_memories.size());
+        mutexes.pAcquireSyncs = mutexes.pReleaseSyncs = native_memories.data();
+        mutexes.pAcquireKeys = acquire_keys.data();
+        mutexes.pReleaseKeys = release_keys.data();
+        mutexes.pAcquireTimeouts = acquire_timeouts.data();
+        if (!native_memories.empty())
+            submit.pNext = &mutexes;
+#endif
+        // Keep capture leases (not just their texture allocations) until this submit completes.
+        in_flight_owners = std::move(source_owners);
         checked(vkQueueSubmit(c->queue, 1, &submit, fence), "submit composite");
-        const auto submitted = std::chrono::steady_clock::now();
-        checked(vkWaitForFences(c->device, 1, &fence, VK_TRUE, 2'000'000'000ULL),
-                "GPU fence failed");
-        if (timestamps) {
-            // One line per frame: a miss is any frame over budget, not every 120th.
-            std::uint64_t ticks[kStamps]{};
-            if (vkGetQueryPoolResults(c->device, timestamps, 0, stamp_at, sizeof(ticks), ticks,
-                                      sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) ==
-                VK_SUCCESS) {
-                const auto ms = [&](std::uint64_t t) { return static_cast<double>(t) * stamp_ns / 1e6; };
-                std::uint64_t upload = 0;
-                for (std::uint32_t i = 3; i + 1 < stamp_at; i += 2)
-                    upload += ticks[i + 1] - ticks[i];
-                std::fprintf(
-                    stderr,
-                    "GPU frame %u: prepare %.3f wait %.3f | gpu total %.3f upload %.3f "
-                    "(%u copies, %.1f MB) composite %.3f readback %.3f | %u dispatches\n",
-                    ++timing_frames_,
-                    std::chrono::duration<double, std::milli>(submitted - begin).count(),
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                              submitted)
-                        .count(),
-                    ms(ticks[2] - ticks[0]), ms(upload), (stamp_at - 3) / 2,
-                    static_cast<double>(upload_bytes) / 1e6, ms(ticks[1] - ticks[0]),
-                    ms(ticks[2] - ticks[1]), dispatches);
+        submission_prepare_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                .count();
+        in_flight = true;
+        if (defer && (max_edge == 1 || (ready_preview && ready_preview->width == out.width &&
+                                        ready_preview->height == out.height))) {
+            if (max_edge != 1)
+                pending_preview = out;
+        } else {
+            if (defer)
+                pending_preview = out;
+            complete();
+            if (!defer) {
+                if (readback_preview && borrow_preview) {
+                    out.borrowed = static_cast<const std::uint8_t*>(readback->mapped);
+                    out.pixels.clear();
+                } else if (readback_preview) {
+                    copy_picture(out, *readback);
+                }
+                if (full_output && !full_output->nv12 && !native_full)
+                    copy_picture(*full_output, *full_readback);
+                ready_preview.reset();
+                preview_pixels.reset();
             }
         }
-        const auto copy_picture = [](lcomp::Picture& picture, const Buffer& source) {
-            const auto size =
-                static_cast<std::size_t>(picture.stride) * static_cast<std::size_t>(picture.height);
-            picture.pixels.resize(size);
-            std::memcpy(picture.pixels.data(), source.mapped, size);
-        };
-        if (readback_preview) {
-            if (borrow_preview) {
-                out.borrowed = static_cast<const std::uint8_t*>(readback->mapped);
-                out.pixels.clear();
-            } else {
-                copy_picture(out, *readback);
-            }
-        }
-        if (full_output && !full_output->nv12)
-            copy_picture(*full_output, *full_readback);
         std::uint64_t spare_bytes = 0;
         for (std::size_t i = image_at; i < images.size(); ++i)
             if (images[i])
@@ -1492,6 +1857,8 @@ struct GpuCompositor::Impl {
         }
         foreign.clear();
         acquired.clear();
+        if (defer && max_edge != 1 && ready_preview)
+            return *ready_preview;
         return out;
     }
 
@@ -1514,14 +1881,30 @@ std::unique_ptr<GpuCompositor> GpuCompositor::create(VkCtx& device, std::string&
     return result;
 }
 
-std::optional<lcomp::Picture> GpuCompositor::render(const lcomp::DrawPlan& plan,
-                                                    std::uint32_t max_edge, std::string& error,
-                                                    lcomp::Picture* full_output,
-                                                    std::span<const PresentationTarget> displays,
-                                                    bool nv12_output, bool readback_preview,
-                                                    bool borrow_preview) {
+void GpuCompositor::prepare_native_output(int width, int height) {
+#ifdef _WIN32
+    std::vector<std::shared_ptr<const capture::D3d11Frame>> warm;
+    for (int i = 0; i < 8; ++i) {
+        auto frame = impl_->native_encoder_frame(width, height);
+        if (!frame)
+            break;
+        warm.push_back(std::move(frame));
+    }
+#else
+    (void)width;
+    (void)height;
+#endif
+}
+
+std::optional<lcomp::Picture>
+GpuCompositor::render(const lcomp::DrawPlan& plan, std::uint32_t max_edge, std::string& error,
+                      lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
+                      bool nv12_output, bool host_nv12_output, bool d3d11_output,
+                      bool asynchronous_output, lcomp::Picture* display_output,
+                      bool readback_preview, bool borrow_preview) {
     try {
-        return impl_->render(plan, max_edge, full_output, displays, nv12_output, readback_preview,
+        return impl_->render(plan, max_edge, full_output, displays, nv12_output, host_nv12_output,
+                             d3d11_output, asynchronous_output, display_output, readback_preview,
                              borrow_preview);
     } catch (const std::exception& e) {
         error = e.what();

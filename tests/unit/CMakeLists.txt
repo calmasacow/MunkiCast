@@ -15,6 +15,7 @@ function(munkicast_unit_test name)
 endfunction()
 
 munkicast_unit_test(test_actions          munkicast::lsession)
+munkicast_unit_test(test_atomic_file      munkicast::lcore)
 munkicast_unit_test(test_command          munkicast::ldoc)
 munkicast_unit_test(test_document         munkicast::ldoc)
 munkicast_unit_test(test_subdocument      munkicast::ldoc)

@@ -3,6 +3,22 @@
   "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
   "configurePresets": [
     {
+      "name": "windows-x64",
+      "displayName": "Windows x64 (native MVP)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "architecture": { "value": "x64", "strategy": "external" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_PREFIX_PATH": "$env{QT_ROOT}",
+        "MUNKICAST_BUILD_TOOLS": "OFF",
+        "MUNKICAST_WERROR": "ON"
+      }
+    },
+    {
       "name": "base",
       "hidden": true,
       "generator": "Unix Makefiles",
@@ -100,6 +116,7 @@
     }
   ],
   "buildPresets": [
+    { "name": "windows-x64", "configurePreset": "windows-x64" },
     { "name": "macos-core", "configurePreset": "macos-core" },
     { "name": "macos", "configurePreset": "macos" },
     { "name": "linux", "configurePreset": "linux" },
@@ -111,6 +128,12 @@
     { "name": "linux-tsan", "configurePreset": "linux-tsan" }
   ],
   "testPresets": [
+    {
+      "name": "windows-x64",
+      "configurePreset": "windows-x64",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
     {
       "name": "macos-core",
       "configurePreset": "macos-core",

@@ -16,14 +16,21 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#ifdef _WIN32
+#include "vst_channel_win32.hpp"
+
+#include <QCoreApplication>
+#include <lcomp/preview.hpp>
+#else
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 extern char** environ;
+#endif
+#include <thread>
 
 namespace lcomp {
 struct VstWorker::Impl {
@@ -45,6 +52,17 @@ struct VstWorker::Impl {
     }
 
     void run(const ldoc::Effect& effect, std::stop_token stop) {
+#ifdef _WIN32
+        std::optional<lipc::ChildProcess> child;
+        lipc::Channel channel;
+        const auto close_all = [&] {
+            channel.close();
+            if (child) {
+                child->terminate();
+                child->wait(1000);
+            }
+        };
+#else
         int sockets[2] = {-1, -1};
         pid_t child = -1;
         int fd = -1;
@@ -57,12 +75,43 @@ struct VstWorker::Impl {
                 }
             }
         };
+#endif
         const auto fail = [&](const char* message) {
             std::lock_guard lock(mutex);
             metadata.error = message;
             outputs.clear();
             pending.clear();
         };
+#ifdef _WIN32
+        const auto transfer = [&](void* data, std::size_t size, bool sending, int timeout) {
+            return vst::transfer(channel, data, size, sending, timeout, stop);
+        };
+        auto ends = lipc::Channel::pair();
+        const auto executable =
+            std::filesystem::path(QCoreApplication::applicationDirPath().toStdWString()) /
+            L"munkicast-vst.exe";
+        auto spawned = ends ? spawn_renderer(executable, std::move(ends->second).take_socket())
+                            : std::expected<lipc::ChildProcess, std::string>(
+                                  std::unexpected("Cannot create VST channel"));
+        if (!spawned) {
+            fail(spawned.error().c_str());
+            return;
+        }
+        child = std::move(*spawned);
+        channel = std::move(ends->first);
+        channel.set_peer_process(child->id);
+        auto path = filter_text(effect, "path");
+        auto path_size = static_cast<std::uint32_t>(path.size());
+        auto program = static_cast<std::int32_t>(filter_number(effect, "program"));
+        if (path.empty() || path.size() > 32768 || path.find('\0') != std::string::npos ||
+            !transfer(&path_size, sizeof(path_size), true, 3000) ||
+            !transfer(path.data(), path.size(), true, 3000) ||
+            !transfer(&program, sizeof(program), true, 3000)) {
+            fail("Invalid VST path or worker configuration failed");
+            close_all();
+            return;
+        }
+#else
         const auto transfer = [&](void* buffer, std::size_t bytes, bool send, int timeout) {
             auto* cursor = static_cast<char*>(buffer);
             const auto deadline =
@@ -134,6 +183,7 @@ struct VstWorker::Impl {
             close_all();
             return;
         }
+#endif
         auto chunk = filter_text(effect, "chunk_data");
         auto length = static_cast<std::uint32_t>(chunk.size());
         if (chunk.size() > 1024 * 1024 || !transfer(&length, sizeof(length), true, 3000) ||
@@ -319,7 +369,7 @@ VstInfo vst_probe(const ldoc::Effect& effect) {
 #ifdef __APPLE__
             "Choose a VST2 .vst plugin",
 #else
-            "Choose a Linux VST2 .so plugin",
+            "Choose a native VST2 plugin",
 #endif
             0, 0, {}};
     if (!cache.contains(effect.id) && cache.size() >= 4)

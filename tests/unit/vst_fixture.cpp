@@ -3,7 +3,13 @@
 #include "../../apps/munkicast-vst/abi.hpp"
 
 #include <cstring>
+#ifdef _WIN32
+#include <process.h>
+#define VST_EXPORT __declspec(dllexport)
+#else
 #include <unistd.h>
+#define VST_EXPORT __attribute__((visibility("default")))
+#endif
 
 namespace {
 float gain = 0.5f;
@@ -34,7 +40,7 @@ void process(vst2::Effect*, float** input, float** output, std::int32_t frames) 
 }
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) vst2::Effect* VSTPluginMain(vst2::Callback host) {
+extern "C" VST_EXPORT vst2::Effect* VSTPluginMain(vst2::Callback host) {
     static vst2::Effect effect{};
     if (host(nullptr, 1, 0, 0, nullptr, 0) != 2400)
         return nullptr;

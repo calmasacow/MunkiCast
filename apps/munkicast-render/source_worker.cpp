@@ -8,7 +8,11 @@
 #include <cstdlib>
 #include <lcore/log.hpp>
 #include <semaphore>
+#ifndef _WIN32
 #include <sys/wait.h>
+#else
+#include <QCoreApplication>
+#endif
 
 namespace {
 std::counting_semaphore<2> preload_slots{2};
@@ -59,7 +63,11 @@ SourceWorker::SourceWorker(const ldoc::Source& source, Callback callback,
                audio = std::move(audio)](std::stop_token stop) mutable {
           PriorityReady priority{priority_};
           while (!stop.stop_requested()) {
+#ifdef _WIN32
+              std::optional<lipc::ChildProcess> child;
+#else
               pid_t child = -1;
+#endif
               const auto opened = std::chrono::steady_clock::now();
               bool first_frame = true;
               try {
@@ -67,11 +75,23 @@ SourceWorker::SourceWorker(const ldoc::Source& source, Callback callback,
                   auto ends = lipc::Channel::pair();
                   if (!ends)
                       throw std::runtime_error(ends.error());
-                  auto spawned = lcomp::spawn_renderer(MUNKICAST_SOURCE_EXE,
-                                                       std::move(ends->second).take_socket());
+#ifdef _WIN32
+                  const auto executable =
+                      std::filesystem::path(QCoreApplication::applicationDirPath().toStdWString()) /
+                      L"munkicast-source.exe";
+#else
+                  const auto executable = MUNKICAST_SOURCE_EXE;
+#endif
+                  auto spawned =
+                      lcomp::spawn_renderer(executable, std::move(ends->second).take_socket());
                   if (!spawned)
                       throw std::runtime_error(spawned.error());
+#ifdef _WIN32
+                  child = std::move(*spawned);
+                  ends->first.set_peer_process(child->id);
+#else
                   child = *spawned;
+#endif
                   lcomp::PreviewLink link(std::move(ends->first), true);
                   auto hello = link.take_hello(5000);
                   if (!hello)
@@ -111,6 +131,15 @@ SourceWorker::SourceWorker(const ldoc::Source& source, Callback callback,
                           continue;
                       }
                       auto& value = **event;
+                      if (value.kind == lcomp::PreviewEvent::Kind::Capture &&
+                          !value.capture.empty()) {
+                          std::lock_guard lock(status_mu_);
+                          status_ = value.capture.front();
+                          if (!status_.error.empty() &&
+                              (source.type == "source.v4l2" || source.type == "source.blackmagic" ||
+                               source.type == "source.window" || source.type == "source.game"))
+                              throw std::runtime_error(status_.error);
+                      }
                       if (value.kind == lcomp::PreviewEvent::Kind::Pcm) {
                           preload.release();
                           priority.release();
@@ -187,8 +216,16 @@ SourceWorker::SourceWorker(const ldoc::Source& source, Callback callback,
               } catch (const std::exception& e) {
                   priority.release();
                   lc::warn("source {}: {}", source.name, e.what());
+                  std::lock_guard lock(status_mu_);
+                  status_ = {source.id, 0, 0, e.what()};
               }
               callback({});
+#ifdef _WIN32
+              if (child && !child->wait(500)) {
+                  child->terminate();
+                  child->wait(500);
+              }
+#else
               if (child > 0) {
                   int status = 0;
                   bool reaped = false;
@@ -205,9 +242,11 @@ SourceWorker::SourceWorker(const ldoc::Source& source, Callback callback,
                       }
                   }
               }
+#endif
               for (int i = 0; i < 30 && !stop.stop_requested(); ++i)
                   std::this_thread::sleep_for(std::chrono::milliseconds(100));
           }
-      }) {}
+      }) {
+}
 
 SourceWorker::~SourceWorker() = default;

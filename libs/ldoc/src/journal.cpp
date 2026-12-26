@@ -5,20 +5,81 @@
 
 #include "lcore/atomic_file.hpp"
 
+#include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstring>
+#include <fcntl.h>
 #include <format>
 #include <sstream>
 #include <utility>
-
-#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace ldoc {
 namespace {
 
 std::string why(std::string_view what, const std::filesystem::path& p) {
-    return std::format("{} {}: {}", what, p.string(), std::strerror(errno));
+    return std::format("{} {}: {}", what, p.string(),
+                       std::error_code(errno, std::generic_category()).message());
+}
+
+int open_journal(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        errno = EACCES;
+        return -1;
+    }
+    const int fd = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle),
+                                     _O_WRONLY | _O_APPEND | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0)
+        ::CloseHandle(handle);
+    return fd;
+#else
+    return ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+#endif
+}
+
+int close_journal(int fd) {
+#ifdef _WIN32
+    return ::_close(fd);
+#else
+    return ::close(fd);
+#endif
+}
+
+int flush_journal(int fd) {
+#ifdef _WIN32
+    return ::_commit(fd);
+#else
+    return ::fsync(fd);
+#endif
+}
+
+int truncate_journal(int fd) {
+#ifdef _WIN32
+    const auto error = ::_chsize_s(fd, 0);
+    if (error != 0)
+        errno = error;
+    return error == 0 ? 0 : -1;
+#else
+    return ::ftruncate(fd, 0);
+#endif
+}
+
+std::ptrdiff_t append_journal(int fd, const char* bytes, std::size_t size) {
+#ifdef _WIN32
+    return ::_write(fd, bytes, static_cast<unsigned>(std::min<std::size_t>(size, INT_MAX)));
+#else
+    return ::write(fd, bytes, size);
+#endif
 }
 
 /// One line of JSON with no newlines inside it, so the log stays line-oriented and a partial
@@ -54,7 +115,7 @@ Journal& Journal::operator=(Journal&& other) noexcept {
 
 void Journal::close() {
     if (fd_ >= 0)
-        ::close(fd_);
+        close_journal(fd_);
     fd_ = -1;
 }
 
@@ -63,7 +124,7 @@ std::expected<Journal, std::string> Journal::open(const std::filesystem::path& p
     if (path.has_parent_path())
         std::filesystem::create_directories(path.parent_path(), ec);
 
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    const int fd = open_journal(path);
     if (fd < 0)
         return std::unexpected(why("open", path));
     return Journal{fd, path};
@@ -85,7 +146,7 @@ std::expected<void, std::string> Journal::record(const Command& command,
     const char* p = text.data();
     std::size_t left = text.size();
     while (left > 0) {
-        const ssize_t n = ::write(fd_, p, left);
+        const auto n = append_journal(fd_, p, left);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -96,7 +157,7 @@ std::expected<void, std::string> Journal::record(const Command& command,
     }
     // Fsynced per command. A journal that is only durable at some later point is not a journal;
     // the one command that matters is the last one before the crash.
-    if (::fsync(fd_) != 0)
+    if (flush_journal(fd_) != 0)
         return std::unexpected(why("fsync", path_));
     return {};
 }
@@ -110,48 +171,58 @@ std::expected<void, std::string> Journal::rotate(const std::filesystem::path& re
     if (std::filesystem::exists(retired, ec)) {
         const auto current = lc::read_file(path_);
         if (current && !current->empty()) {
-            const int out = ::open(retired.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+            const int out = open_journal(retired);
             if (out < 0)
                 return std::unexpected(why("open", retired));
             const char* p = current->data();
             std::size_t left = current->size();
             while (left > 0) {
-                const ssize_t n = ::write(out, p, left);
+                const auto n = append_journal(out, p, left);
                 if (n < 0 && errno == EINTR) continue;
-                if (n < 0) { ::close(out); return std::unexpected(why("write", retired)); }
+                if (n < 0) {
+                    close_journal(out);
+                    return std::unexpected(why("write", retired));
+                }
                 p += n;
                 left -= static_cast<std::size_t>(n);
             }
-            const bool synced = ::fsync(out) == 0;
-            ::close(out);
+            const bool synced = flush_journal(out) == 0;
+            close_journal(out);
             if (!synced)
                 return std::unexpected(why("fsync", retired));
         }
-        if (::ftruncate(fd_, 0) != 0 || ::fsync(fd_) != 0)
+        if (truncate_journal(fd_) != 0 || flush_journal(fd_) != 0)
             return std::unexpected(why("truncate", path_));
         return {};
     }
+#ifdef _WIN32
+    if (!::MoveFileExW(path_.c_str(), retired.c_str(), MOVEFILE_WRITE_THROUGH))
+        return std::unexpected(std::format("rotate journal: Win32 {}", ::GetLastError()));
+#else
     if (::rename(path_.c_str(), retired.c_str()) != 0)
         return std::unexpected(why("rename", path_));
-    const int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+#endif
+    const int fd = open_journal(path_);
     if (fd < 0)
         return std::unexpected(why("open", path_));
-    ::close(fd_);
+    close_journal(fd_);
     fd_ = fd;
+#ifndef _WIN32
     if (const int dir = ::open(path_.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         dir >= 0) {
-        (void)::fsync(dir);
-        ::close(dir);
+        (void)flush_journal(dir);
+        close_journal(dir);
     }
+#endif
     return {};
 }
 
 std::expected<void, std::string> Journal::clear() {
     if (fd_ < 0)
         return std::unexpected("the journal is not open");
-    if (::ftruncate(fd_, 0) != 0)
+    if (truncate_journal(fd_) != 0)
         return std::unexpected(why("truncate", path_));
-    if (::fsync(fd_) != 0)
+    if (flush_journal(fd_) != 0)
         return std::unexpected(why("fsync", path_));
     return {};
 }

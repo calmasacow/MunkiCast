@@ -2103,6 +2103,8 @@ std::vector<std::byte> frame_message(const ldoc::Id& canvas, std::uint32_t width
     u32(stride);
     out.push_back(static_cast<std::byte>(lcomp::PictureStatus::Complete));
     out.push_back(static_cast<std::byte>(format));
+    out.push_back(std::byte{0}); // YUV layout
+    out.push_back(std::byte{0}); // YUV matrix
     u32(0);       // gap count
     u64(1);       // render ns
     u64(1);       // rendered frames

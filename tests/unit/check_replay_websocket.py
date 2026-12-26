@@ -14,20 +14,71 @@ import sys
 import time
 
 
+# Small fixture codec for the JSON-compatible values exercised by OBS v5.
+def pack(value):
+    if isinstance(value, str):
+        raw = value.encode()
+        return (bytes([0xa0 | len(raw)]) if len(raw) < 32 else b"\xd9" + bytes([len(raw)])) + raw
+    if isinstance(value, int) and 0 <= value < 128:
+        return bytes([value])
+    if isinstance(value, int) and 0 <= value < 65536:
+        return b"\xcd" + struct.pack("!H", value)
+    if isinstance(value, dict) and len(value) < 16:
+        return bytes([0x80 | len(value)]) + b"".join(pack(k) + pack(v) for k, v in value.items())
+    raise AssertionError(value)
+
+
+def unpack(payload):
+    offset = 0
+    def read(size):
+        nonlocal offset
+        result = payload[offset:offset + size]
+        assert len(result) == size
+        offset += size
+        return result
+    def value():
+        tag = read(1)[0]
+        if tag < 128:
+            return tag
+        if 0xa0 <= tag <= 0xbf:
+            return read(tag & 31).decode()
+        if 0x80 <= tag <= 0x8f:
+            return {value(): value() for _ in range(tag & 15)}
+        if 0x90 <= tag <= 0x9f:
+            return [value() for _ in range(tag & 15)]
+        if tag in (0xc0, 0xc2, 0xc3):
+            return {0xc0: None, 0xc2: False, 0xc3: True}[tag]
+        if tag in (0xd9, 0xda, 0xdb):
+            return read(int.from_bytes(read({0xd9: 1, 0xda: 2, 0xdb: 4}[tag]), "big")).decode()
+        if tag in (0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3):
+            size = (1, 2, 4, 8)[(tag - 0xcc) % 4]
+            return int.from_bytes(read(size), "big", signed=tag >= 0xd0)
+        if tag in (0xca, 0xcb):
+            return struct.unpack("!f" if tag == 0xca else "!d", read(4 if tag == 0xca else 8))[0]
+        if tag in (0xdc, 0xdd):
+            return [value() for _ in range(int.from_bytes(read(2 if tag == 0xdc else 4), "big"))]
+        raise AssertionError(f"Unsupported fixture tag {tag:x}")
+    result = value()
+    assert offset == len(payload)
+    return result
+
+
 class Client:
-    def __init__(self, path="/"):
+    def __init__(self, path="/", binary=False):
+        self.binary = binary
+        protocol = "obswebsocket.msgpack" if binary else "obswebsocket.json"
         self.socket = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=20)
         key = base64.b64encode(os.urandom(16)).decode()
         self.socket.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{sys.argv[1]}\r\n"
                              f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                             f"Sec-WebSocket-Protocol: obswebsocket.json\r\n"
+                             f"Sec-WebSocket-Protocol: {protocol}\r\n"
                              f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n").encode())
         data = b""
         while b"\r\n\r\n" not in data:
             data += self.socket.recv(4096)
         header, self.buffer = data.split(b"\r\n\r\n", 1)
         assert header.startswith(b"HTTP/1.1 101"), header
-        assert b"sec-websocket-protocol: obswebsocket.json" in header.lower(), header
+        assert f"sec-websocket-protocol: {protocol}".encode() in header.lower(), header
         accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
         assert accept.lower() in header.lower()
         self.hello = self.receive()["d"]
@@ -42,9 +93,10 @@ class Client:
         return data
 
     def send(self, value):
-        payload = json.dumps(value).encode()
+        payload = pack(value) if self.binary else json.dumps(value).encode()
         mask = os.urandom(4)
-        header = bytes([0x81, 0x80 | len(payload)]) if len(payload) < 126 else b"\x81\xfe" + struct.pack("!H", len(payload))
+        opcode = 0x82 if self.binary else 0x81
+        header = bytes([opcode, 0x80 | len(payload)]) if len(payload) < 126 else bytes([opcode, 0xfe]) + struct.pack("!H", len(payload))
         self.socket.sendall(header + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(payload)))
 
     def receive(self):
@@ -58,8 +110,9 @@ class Client:
             payload = self.read(length)
             if opcode & 15 == 8:
                 return {"closed": True}
-            if opcode & 15 == 1:
-                return json.loads(payload)
+            if opcode & 15 in (1, 2):
+                assert opcode & 15 == (2 if self.binary else 1)
+                return unpack(payload) if self.binary else json.loads(payload)
 
     def identify(self, password):
         auth = self.hello["authentication"]
@@ -80,6 +133,38 @@ class Client:
                 assert message["d"]["requestStatus"]["result"] == (code == 100), message
                 return message["d"]["responseData"]
 
+
+if len(sys.argv) > 3 and sys.argv[3] == "windows":
+    bad = Client()
+    assert bad.identify("wrong-password").get("closed"), "Unauthenticated client accepted"
+    bad.socket.close()
+    client = Client()
+    assert client.identify(os.environ["MUNKICAST_WEBSOCKET_PASSWORD"])["op"] == 2
+    version = client.request("GetVersion")
+    assert "SaveReplayBuffer" in version["availableRequests"]
+    assert client.request("MunkiCastGetCapabilities")["mode"] == "munkicast"
+    for request in ["GetSceneList", "GetInputList", "GetStats", "GetRecordStatus",
+                    "GetReplayBufferStatus", "GetSceneTransitionList"]:
+        client.request(request)
+    client.request("DoesNotExist", code=204)
+    client.send({"op": 8, "d": {"requestId": "batch", "requests": [
+        {"requestType": "GetVersion"}, {"requestType": "GetRecordStatus"}]}})
+    while True:
+        batch = client.receive()
+        if batch.get("op") == 9:
+            assert len(batch["d"]["results"]) == 2
+            assert all(r["requestStatus"]["result"] for r in batch["d"]["results"])
+            break
+    client.send({"op": 6, "d": []})
+    assert client.receive().get("closed"), "Malformed envelope accepted"
+    client.socket.close()
+    client = Client(binary=True)
+    assert client.identify(os.environ["MUNKICAST_WEBSOCKET_PASSWORD"])["op"] == 2
+    assert "SaveReplayBuffer" in client.request("GetVersion")["availableRequests"]
+    client.request("GetStats")
+    client.socket.close()
+    print("Windows OBS JSON/MessagePack: authentication, requests, batch, malformed input passed.")
+    sys.exit(0)
 
 if os.environ.get("MUNKICAST_TEST_OBS"):
     client = Client()

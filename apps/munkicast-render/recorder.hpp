@@ -35,12 +35,17 @@ class Recorder {
     /// The compositor's Vulkan device UUID, so NVENC opens on the same GPU and reads its frames
     /// in place. Zero (or unset) keeps system-memory frames.
     std::function<std::array<std::uint8_t, 16>()> gpu_uuid;
+#ifdef _WIN32
+    std::function<ID3D11Device*()> d3d11_device;
+#endif
 
     /// Whether the running encoder takes GPU-resident NV12 frames instead of RGBA pixels.
     [[nodiscard]] bool takes_device_frames() const {
         return encoder_ && munkicast::encode::encoder_takes_device_frames(*encoder_);
     }
 
+    /// Host NV12 can bypass conversion when the encoder and canvas sizes match.
+    [[nodiscard]] bool takes_host_nv12() const { return encoder_ && host_nv12_; }
     [[nodiscard]] std::array<std::uint32_t, 2> device_output_size() const {
         return takes_device_frames() ? output_size_ : std::array<std::uint32_t, 2>{};
     }
@@ -76,10 +81,13 @@ class Recorder {
         }
         if (!request.start) {
             std::string error;
-            auto& target = request.output.is_nil() ? recording_output_ : streaming_output_;
+            const bool file = request.output.is_nil() || request.output == recording_id_;
+            if (!request.output.is_nil() && request.output != recording_id_ &&
+                request.output != streaming_id_)
+                return status(running(), "That destination is not running.");
+            auto& target = file ? recording_output_ : streaming_output_;
             if ((request.encode.is_nil() && request.output.is_nil()) ||
-                (target && !replay_output_ &&
-                 !(request.output.is_nil() ? streaming_output_ : recording_output_))) {
+                (target && !replay_output_ && !(file ? streaming_output_ : recording_output_))) {
                 error = stop();
             } else if (target && encoder_) {
                 munkicast::encode::encoder_remove_output(*encoder_, *target, error);
@@ -110,7 +118,11 @@ class Recorder {
             (!destination || destination->destination.kind != ldoc::DestinationKind::Replay ||
              !destination->enabled || destination->encode != encode->id))
             return status(running(), "Enable a connected Replay destination first.");
-        const bool streaming = !replay && !request.output.is_nil();
+        const bool file =
+            destination && destination->destination.kind == ldoc::DestinationKind::File;
+        if (file && destination->encode != encode->id)
+            return status(running(), "Connect the File destination to this encode first.");
+        const bool streaming = !replay && !file && !request.output.is_nil();
         if (streaming &&
             (!destination || !destination->enabled || destination->encode != encode->id ||
              (destination->destination.kind != ldoc::DestinationKind::Rtmp &&
@@ -141,6 +153,10 @@ class Recorder {
                                                     request.path);
         if (gpu_uuid)
             cfg.gpu_uuid = gpu_uuid();
+#ifdef _WIN32
+        if (d3d11_device)
+            cfg.d3d11_device = d3d11_device();
+#endif
         if (!audio) {
             cfg.audio_channels = 0; // no audio stream at all, rather than a silent one
             cfg.audio_bitrate = 0;
@@ -195,6 +211,8 @@ class Recorder {
         canvas_ = canvas->id;
         width_ = cfg.source_width;
         height_ = cfg.source_height;
+        host_nv12_ = munkicast::encode::encoder_is_nv12(*encoder_) && cfg.width == width_ &&
+                     cfg.height == height_ && width_ % 2 == 0 && height_ % 2 == 0;
         output_size_ = {cfg.width, cfg.height};
         frame_rate_ = static_cast<double>(cfg.fps_num) / cfg.fps_den;
         video_origin_ = -1;
@@ -213,8 +231,11 @@ class Recorder {
             return std::nullopt;
         std::string error;
         const bool device_frame = bool(picture.nv12)
+#ifdef _WIN32
+                                  || bool(picture.windows_frame)
+#endif
 #ifdef __APPLE__
-            || bool(picture.apple_nv12)
+                                  || bool(picture.apple_nv12)
 #endif
             ;
         if (picture.width != static_cast<std::int32_t>(width_) ||
@@ -235,19 +256,31 @@ class Recorder {
                 encode_lag_ += std::min(gap, encode_blocked_slots_);
                 const auto encode_started = std::chrono::steady_clock::now();
                 const auto& gpu = picture.nv12;
-                bool sent = false;
-#ifdef __APPLE__
-                if (picture.apple_nv12)
-                    sent = munkicast::encode::encoder_video_apple(*encoder_, picture.apple_nv12.get(),
-                        picture.apple_nv12, pts, error);
+                bool encoded = false;
+#ifdef _WIN32
+                if (picture.windows_frame)
+                    encoded = munkicast::encode::encoder_video_d3d11(
+                        *encoder_, picture.windows_frame, pts, error);
                 else
 #endif
-                sent = gpu ? munkicast::encode::encoder_video_device(*encoder_, gpu->fd, gpu->size,
-                                                                 gpu->id, gpu->pitch, gpu, pts,
-                                                                 error)
-                        : munkicast::encode::encoder_video(*encoder_, pixels, picture.stride, pts,
-                                                          error);
-                if (sent) {
+#ifdef __APPLE__
+                    if (picture.apple_nv12)
+                    encoded = munkicast::encode::encoder_video_apple(
+                        *encoder_, picture.apple_nv12.get(), picture.apple_nv12, pts, error);
+                else
+#endif
+                    if (gpu)
+                    encoded = munkicast::encode::encoder_video_device(
+                        *encoder_, gpu->fd, gpu->size, gpu->id, gpu->pitch, gpu, pts, error);
+                else if (picture.host_nv12)
+                    encoded = munkicast::encode::encoder_video_nv12(
+                        *encoder_, pixels, static_cast<int>(picture.stride),
+                        pixels + static_cast<std::size_t>(picture.stride) * picture.height,
+                        static_cast<int>(picture.stride), pts, error);
+                else
+                    encoded = munkicast::encode::encoder_video(*encoder_, pixels, picture.stride,
+                                                               pts, error);
+                if (encoded) {
                     last_video_slot_ = slot;
                     ++frames_;
                 }
@@ -398,6 +431,7 @@ class Recorder {
     ldoc::Id canvas_ = ldoc::Id::nil();
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
+    bool host_nv12_ = false;
     std::array<std::uint32_t, 2> output_size_{};
     std::chrono::steady_clock::time_point started_{};
     std::uint64_t frames_ = 0, missed_ = 0, encode_lag_ = 0, encode_blocked_slots_ = 0;

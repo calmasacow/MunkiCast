@@ -14,6 +14,13 @@
 #ifdef __APPLE__
 struct __CVBuffer;
 #endif
+#ifdef _WIN32
+struct ID3D11Device;
+
+namespace munkicast::capture {
+struct D3d11Frame;
+}
+#endif
 
 namespace munkicast::encode {
 
@@ -21,10 +28,11 @@ namespace munkicast::encode {
 /// because the top rung is not available everywhere and failing to start a show is not an option.
 enum class VideoTier {
     None,
-    Vulkan, ///< h264_vulkan on OUR VkDevice - no interop in the hot path
-    Nvenc,  ///< h264_nvenc, software frames (costs an upload)
-    X264,   ///< libx264 - the floor, always present
-    VideoToolbox, ///< Apple's hardware video encoder, with software fallback disabled
+    MediaFoundation, ///< Native Windows encoder, negotiated at runtime.
+    Vulkan,          ///< h264_vulkan on OUR VkDevice - no interop in the hot path
+    Nvenc,           ///< h264_nvenc, software frames (costs an upload)
+    X264,            ///< libx264 - the floor, always present
+    VideoToolbox, ///< Apple hardware video encoder, with software fallback disabled
 };
 
 const char* tier_name(VideoTier t);
@@ -52,6 +60,11 @@ struct RuntimeConfig {
     /// Non-zero: open NVENC on this CUDA device (Vulkan deviceUUID) for encoder_video_device.
     /// Ignored, with CPU input kept, when the tier is not NVENC or no CUDA device matches.
     std::array<std::uint8_t, 16> gpu_uuid{};
+#ifdef _WIN32
+    /// Optional sharing device, qualified by the compositor at runtime. The encoder retains
+    /// its own COM reference; no graphics driver or vendor is assumed.
+    ID3D11Device* d3d11_device = nullptr;
+#endif
 
     /// Audio. Zero channels disables the audio stream entirely, which is useful for isolating a
     /// video problem but is NOT the Phase-0 gate - the gate requires synced audio.
@@ -65,6 +78,7 @@ struct EncoderStats {
     VideoTier tier = VideoTier::None;
     std::string video_encoder;
     std::string audio_encoder;
+    bool hardware = false; ///< Media Foundation hardware negotiation succeeded.
     std::uint64_t video_frames = 0;
     std::uint64_t audio_frames = 0;
     std::uint64_t video_bytes = 0;
@@ -124,13 +138,13 @@ bool encoder_video(Encoder& enc, const std::uint8_t* bgra, std::size_t stride, s
 bool encoder_audio(Encoder& enc, const float* interleaved, std::uint32_t frames,
                    std::int64_t pts_ns, std::string& error);
 
-/// Flushes both encoders and writes the trailer. A file is only playable after this.
+/// Flushes encoders and writes the trailer. Fragmented MP4 retains completed fragments on crash.
 bool encoder_finish(Encoder& enc, std::string& error);
 
 const EncoderStats& encoder_stats(Encoder& enc);
 
 /// Submits a frame already in the encoder's NV12 layout from host memory, skipping colour
-/// conversion. Used by the encode spike (ADR-0019); the app uses encoder_video_device.
+/// conversion. Planes must match the encoder's output size, with positive strides.
 bool encoder_video_nv12(Encoder& enc, const std::uint8_t* y, int y_stride, const std::uint8_t* uv,
                         int uv_stride, std::int64_t pts_ns, std::string& error);
 
@@ -139,6 +153,10 @@ bool encoder_is_nv12(Encoder& enc);
 
 /// Whether the encoder accepts native compositor frames (CUDA/NVENC or Metal/VideoToolbox).
 bool encoder_takes_device_frames(const Encoder& enc);
+#ifdef _WIN32
+bool encoder_video_d3d11(Encoder&, std::shared_ptr<const capture::D3d11Frame>, std::int64_t pts_ns,
+                         std::string& error);
+#endif
 #ifdef __APPLE__
 /// Submit limited-range NV12 without copying pixels. Holds owner until VideoToolbox is done.
 bool encoder_video_apple(Encoder& enc, __CVBuffer* pixels, std::shared_ptr<const void> owner,
