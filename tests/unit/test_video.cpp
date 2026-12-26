@@ -514,4 +514,157 @@ LTEST_CASE(a_ten_bit_plane_is_told_from_eight_bit_values_padded_into_one) {
     CHECK(!plane_is_truly_ten_bit(flat_grey.data(), flat_grey.size()).has_value());
 }
 
+LTEST_CASE(buffered_video_120hz_to_60hz_holds_exact_every_other_frame_under_heavy_jitter) {
+    using namespace std::chrono_literals;
+    using munkicast::capture::VideoBuffer;
+    using munkicast::capture::VideoFrame;
+    constexpr auto period = 8333333ns;
+    const auto delay_frames = VideoBuffer::recommended_delay_frames(120.0);
+    const auto max_queue = VideoBuffer::recommended_max_queue(delay_frames);
+    CHECK_EQ(delay_frames, 4u);
+    CHECK_EQ(max_queue, 12u);
+    VideoBuffer buffer(period, delay_frames, max_queue);
+    const auto start = VideoBuffer::Clock::time_point{} + 10s;
+    // Heavy USB arrival jitter (up to 14 ms) plus SOE timestamp jitter (+/- 250 us).
+    constexpr int arr_jitter_us[] = {6000, 6200, 14000, 6100, 11500, 6300, 9500, 6050};
+    constexpr int ts_jitter_us[] = {0, 180, -220, 250, -150, 90, -240, 120};
+    int delivered = 0;
+    for (int output = 0; output < 1800; ++output) {
+        // Exact rational 60/1 fps deadline.
+        const auto tick = start + 6ms + buffer.delay() +
+                          std::chrono::nanoseconds(static_cast<std::int64_t>(output) * 1'000'000'000LL / 60);
+        while (true) {
+            const auto nominal = start +
+                std::chrono::nanoseconds(static_cast<std::int64_t>(delivered) * 1'000'000'000LL / 120);
+            const auto captured = nominal + std::chrono::microseconds(ts_jitter_us[delivered % 8]);
+            const auto arrival = captured + std::chrono::microseconds(arr_jitter_us[delivered % 8]);
+            if (arrival > tick)
+                break;
+            auto frame = std::make_shared<VideoFrame>();
+            frame->sequence = static_cast<std::uint32_t>(delivered);
+            // Inject occasional invalid timestamps (backward/future) to ensure hardware interval
+            // tracking survives cleanly across them.
+            frame->captured_at = (delivered > 5 && delivered % 97 == 0) ? (arrival - 50ms) : captured;
+            buffer.push(frame, static_cast<std::uint64_t>(delivered + 1), arrival);
+            ++delivered;
+        }
+        // Interleave a mismatched secondary display peek: must never disturb the recording phase.
+        if (output % 3 == 1)
+            (void)buffer.peek(tick - 4ms);
+        const auto sample = buffer.sample(tick);
+        REQUIRE(sample.frame);
+        REQUIRE_MSG(sample.frame->sequence == static_cast<std::uint32_t>(output * 2),
+                    "output tick {} selected driver {} instead of {}", output,
+                    sample.frame->sequence, output * 2);
+    }
+}
+
+LTEST_CASE(buffered_video_120hz_to_5994_resamples_cleanly_without_holds_or_oscillation) {
+    using namespace std::chrono_literals;
+    using munkicast::capture::VideoBuffer;
+    using munkicast::capture::VideoFrame;
+    const auto delay_frames = VideoBuffer::recommended_delay_frames(120.0);
+    const auto max_queue = VideoBuffer::recommended_max_queue(delay_frames);
+    VideoBuffer buffer(8333333ns, delay_frames, max_queue);
+    const auto start = VideoBuffer::Clock::time_point{} + 10s;
+    constexpr int ts_jitter_us[] = {0, 120, -140, 80, -90, 60};
+    int delivered = 0;
+    std::uint32_t prev_driver = 0;
+    int twos = 0, threes = 0, bad = 0;
+    for (int output = 0; output < 3600; ++output) {
+        // Exact rational 60000/1001 (59.94 fps) output clock.
+        const auto rem = static_cast<std::int64_t>(output) * 1001LL;
+        const auto tick = start + 7ms + buffer.delay() +
+                          std::chrono::seconds(rem / 60000) +
+                          std::chrono::nanoseconds(((rem % 60000) * 1'000'000'000LL) / 60000);
+        while (true) {
+            const auto captured = start +
+                std::chrono::nanoseconds(static_cast<std::int64_t>(delivered) * 1'000'000'000LL / 120) +
+                std::chrono::microseconds(ts_jitter_us[delivered % 6]);
+            const auto arrival = captured + 6200us;
+            if (arrival > tick)
+                break;
+            auto frame = std::make_shared<VideoFrame>();
+            frame->sequence = static_cast<std::uint32_t>(delivered);
+            frame->captured_at = captured;
+            buffer.push(frame, static_cast<std::uint64_t>(delivered + 1), arrival);
+            ++delivered;
+        }
+        const auto sample = buffer.sample(tick);
+        REQUIRE(sample.frame);
+        if (output > 0) {
+            const auto delta = sample.frame->sequence - prev_driver;
+            if (delta == 2) ++twos;
+            else if (delta == 3) ++threes;
+            else ++bad;
+        }
+        prev_driver = sample.frame->sequence;
+    }
+    CHECK_EQ(bad, 0);
+    CHECK(threes >= 6 && threes <= 8);
+    CHECK(twos >= 3590);
+}
+
+LTEST_CASE(buffered_video_120hz_survives_missed_output_slot_and_stays_locked) {
+    using namespace std::chrono_literals;
+    using munkicast::capture::VideoBuffer;
+    using munkicast::capture::VideoFrame;
+    const auto delay_frames = VideoBuffer::recommended_delay_frames(120.0);
+    const auto max_queue = VideoBuffer::recommended_max_queue(delay_frames);
+    VideoBuffer buffer(8333333ns, delay_frames, max_queue);
+    const auto start = VideoBuffer::Clock::time_point{} + 10s;
+    int delivered = 0;
+    for (int output = 0; output < 200; ++output) {
+        if (output == 50)
+            continue; // Simulate one missed 60 Hz output slot (33.33 ms gap = 4 input frames).
+        const auto tick = start + 6ms + buffer.delay() +
+                          std::chrono::nanoseconds(static_cast<std::int64_t>(output) * 1'000'000'000LL / 60);
+        while (true) {
+            const auto captured = start +
+                std::chrono::nanoseconds(static_cast<std::int64_t>(delivered) * 1'000'000'000LL / 120);
+            const auto arrival = captured + 6200us;
+            if (arrival > tick)
+                break;
+            auto frame = std::make_shared<VideoFrame>();
+            frame->sequence = static_cast<std::uint32_t>(delivered);
+            frame->captured_at = captured;
+            buffer.push(frame, static_cast<std::uint64_t>(delivered + 1), arrival);
+            ++delivered;
+        }
+        const auto sample = buffer.sample(tick);
+        REQUIRE(sample.frame);
+        REQUIRE_MSG(sample.frame->sequence == static_cast<std::uint32_t>(output * 2),
+                    "output {} selected driver {} instead of {}", output, sample.frame->sequence,
+                    output * 2);
+    }
+}
+
+LTEST_CASE(unsampled_buffer_keeps_recycling_a_pool_four_larger_than_its_queue) {
+    using namespace std::chrono_literals;
+    using munkicast::capture::VideoBuffer;
+    using munkicast::capture::VideoFrame;
+    for (const double fps : {30.0, 60.0, 120.0, 144.0, 240.0}) {
+        const auto delay_frames = VideoBuffer::recommended_delay_frames(fps);
+        const auto max_queue = VideoBuffer::recommended_max_queue(delay_frames);
+        const auto period = std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / fps));
+        VideoBuffer buffer(period, delay_frames, max_queue);
+        std::vector<std::shared_ptr<VideoFrame>> pool(max_queue + 4);
+        for (auto& frame : pool) frame = std::make_shared<VideoFrame>();
+        const auto start = VideoBuffer::Clock::time_point{} + 10s;
+        // Sampled once, then hidden: the render and GPU cache may each still hold a frame.
+        std::shared_ptr<const VideoFrame> held, cached;
+        for (std::uint32_t i = 0; i < 500; ++i) {
+            const auto free = std::ranges::find_if(pool, [](const auto& p) { return p.use_count() == 1; });
+            REQUIRE_MSG(free != pool.end(), "{} fps pool ran dry at frame {}", fps, i);
+            (*free)->sequence = i;
+            const auto now = start + period * i;
+            buffer.push(*free, i + 1, now);
+            if (i == 0) cached = buffer.sample(now).frame;
+            if (i == 1) held = *free;
+            if (i == 20) (void)buffer.sample(now);
+        }
+        CHECK_EQ(buffer.peek(start + period * 499 + buffer.delay()).frame->sequence, 499u);
+    }
+}
+
 LTEST_MAIN("video")

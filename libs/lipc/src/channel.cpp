@@ -195,4 +195,28 @@ std::expected<bool, std::string> Channel::wait(int timeout_ms) const {
     return n > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
 }
 
+std::expected<bool, std::string> Channel::wait_ns(std::chrono::nanoseconds timeout) const {
+    if (!socket_.valid())
+        return std::unexpected(std::string{"the channel is closed"});
+    pollfd p{};
+    p.fd = socket_.get();
+    p.events = POLLIN;
+    timespec ts{};
+    timespec* tsp = nullptr;
+    if (timeout >= std::chrono::nanoseconds::zero()) {
+        const auto secs = std::chrono::duration_cast<std::chrono::seconds>(timeout);
+        const auto nsecs = timeout - secs;
+        ts.tv_sec = static_cast<time_t>(secs.count());
+        ts.tv_nsec = static_cast<long>(nsecs.count());
+        tsp = &ts;
+    }
+    int n = 0;
+    do {
+        n = ::ppoll(&p, 1, tsp, nullptr);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0)
+        return std::unexpected(why("ppoll"));
+    return n > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+
 } // namespace lipc

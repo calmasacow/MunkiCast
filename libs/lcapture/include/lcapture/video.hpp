@@ -33,6 +33,8 @@ struct VideoOptions {
     /// out to be 8-bit, so this is a setting instead. A card with no 10-bit format ignores it,
     /// and a 10-bit format carrying 8-bit values is left alone rather than tone-mapped.
     bool ten_bit = false;
+    /// Minimum userspace frame leases (0 = automatic based on buffering and negotiated rate).
+    std::size_t pool_size = 0;
     friend bool operator==(const VideoOptions&, const VideoOptions&) = default;
 };
 /// Raw camera layouts the GPU compositor converts itself. Bgra is already converted.

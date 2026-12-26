@@ -380,16 +380,23 @@ class AudioSources {
   public:
     /// Match buffered capture video with its own audio. Never persist this internal effect.
     void set_capture_delay(const ldoc::Source& source, std::chrono::nanoseconds delay) {
+        std::string device;
+        std::int64_t ms = 0;
+        if (delay > delay.zero()) {
+            if (const auto it = source.settings.find("audioDevice"); it != source.settings.end())
+                if (const auto* value = std::get_if<std::string>(&it->second)) device = *value;
+            ms = std::chrono::round<std::chrono::milliseconds>(delay).count();
+        }
         std::lock_guard lock(mu_);
-        if (delay <= delay.zero()) {
-            capture_delays_.erase(source.id);
+        const auto existing = capture_delays_.find(source.id);
+        if (ms <= 0) {
+            if (existing != capture_delays_.end()) capture_delays_.erase(existing);
             return;
         }
-        std::string device;
-        if (const auto it = source.settings.find("audioDevice"); it != source.settings.end())
-            if (const auto* value = std::get_if<std::string>(&it->second)) device = *value;
-        capture_delays_[source.id] = {std::move(device),
-            std::chrono::round<std::chrono::milliseconds>(delay).count()};
+        if (existing != capture_delays_.end() && existing->second.ms == ms &&
+            existing->second.device == device)
+            return;
+        capture_delays_[source.id] = {std::move(device), ms};
     }
 
     ~AudioSources() {

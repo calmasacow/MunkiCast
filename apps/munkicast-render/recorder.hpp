@@ -243,9 +243,12 @@ class Recorder {
                 const auto encode_started_ns =
                     std::chrono::duration_cast<std::chrono::nanoseconds>(encode_started - started_)
                         .count();
-                if (std::getenv("MUNKICAST_BENCHMARK") && error.empty()) {
+                if (static const bool bench = std::getenv("MUNKICAST_BENCHMARK") != nullptr;
+                    bench && error.empty()) {
                     const auto& stats = munkicast::encode::encoder_stats(*encoder_);
-                    if (!stats.convert_ms.empty() && !stats.video_encode_ms.empty())
+                    if (!stats.video_encode_ms.empty()) {
+                        const double convert =
+                            stats.convert_ms.empty() ? 0.0 : stats.convert_ms.back();
                         std::fprintf(stderr,
                                      "OUTPUT_ENCODE sample_ns=%lld convert_ms=%.3f codec_ms=%.3f "
                                      "other_ms=%.3f\n",
@@ -253,9 +256,10 @@ class Recorder {
                                          std::chrono::duration_cast<std::chrono::nanoseconds>(
                                              frame_time.time_since_epoch())
                                              .count()),
-                                     stats.convert_ms.back(), stats.video_encode_ms.back(),
+                                     convert, stats.video_encode_ms.back(),
                                      static_cast<double>(finished - encode_started_ns) / 1e6 -
-                                         stats.convert_ms.back() - stats.video_encode_ms.back());
+                                         convert - stats.video_encode_ms.back());
+                    }
                 }
                 const auto encode_slot = std::llround(
                     static_cast<double>(encode_started_ns - video_origin_) * frame_rate_ / 1e9);

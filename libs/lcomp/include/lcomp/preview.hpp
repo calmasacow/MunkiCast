@@ -68,6 +68,9 @@ namespace lcomp {
 // check this on hello, so a mismatched pair refuses to start rather than reading the format byte
 // as a gap count.
 inline constexpr std::uint16_t kPreviewProtocol = 14;
+/// Sentinel `max_edge` passed to `CanvasRenderer` when no preview image will be published
+/// (output-only or projector-only ticks), so GPU rendering skips preview scaling and readback.
+inline constexpr std::uint32_t kNoPreviewEdge = 0xffffffffu;
 
 /// Capture packet: u32 count, then source ULID, negotiated/received milli-FPS,
 /// u16 error byte length and UTF-8 error. Rates describe arrivals, not unique images.

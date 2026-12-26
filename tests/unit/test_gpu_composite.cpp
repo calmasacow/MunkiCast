@@ -4,6 +4,7 @@
 #include "ltest.hpp"
 
 #include <chrono>
+#include <cstring>
 #include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
@@ -983,4 +984,51 @@ LTEST_CASE(camera_yuv_converts_on_the_gpu_like_swscale) {
             CHECK_MSG(maximum <= 24, "layout {} matrix {}: max channel error {}", int(layout), matrix,
                       maximum);
         }
+}
+
+LTEST_CASE(shared_compositor_reuses_yuv_uploads_and_supports_borrowed_or_skipped_preview) {
+    auto d = device();
+    std::string error;
+    auto gpu = munkicast::rhi::GpuCompositor::create(*d, error);
+    REQUIRE(gpu);
+    constexpr int w = 64, h = 32;
+    auto p1 = show(w, h);
+    auto p2 = show(32, 64);
+    p2.sources[0].id = p1.sources[0].id;
+    std::get<ldoc::SourceData>(p2.scenes[0].roots[0].data).source = p1.sources[0].id;
+
+    auto planes = std::make_shared<std::vector<std::uint8_t>>(w * h * 3 / 2);
+    std::fill(planes->begin(), planes->begin() + w * h, 180);
+    std::fill(planes->begin() + w * h, planes->end(), 128);
+    auto make_frame = [&](const std::shared_ptr<std::vector<std::uint8_t>>& buf) {
+        return [&](const ldoc::Source&) {
+            lcomp::CapturedPicture pic{w, h, buf->data(), buf->size(), nullptr, true, buf};
+            pic.yuv = 2; // I420
+            pic.yuv_matrix = 1; // BT.709 partial
+            return pic;
+        };
+    };
+
+    const auto plan1 = lcomp::plan_canvas(p1, p1.canvases[0].id, make_frame(planes));
+    const auto plan2 = lcomp::plan_canvas(p2, p2.canvases[0].id, make_frame(planes));
+    const auto owned1 = gpu->render(plan1, 32, error);
+    REQUIRE_MSG(owned1, "{}", error);
+    const auto borrowed1 = gpu->render(plan1, 32, error, nullptr, {}, false, true, true);
+    REQUIRE_MSG(borrowed1, "{}", error);
+    REQUIRE(borrowed1->borrowed != nullptr);
+    REQUIRE(borrowed1->pixels.empty());
+    CHECK_EQ(std::memcmp(borrowed1->borrowed, owned1->pixels.data(), owned1->pixels.size()), 0);
+    // Alternating canvas reuses cached YUV image without re-uploading.
+    const auto owned2 = gpu->render(plan2, 32, error);
+    REQUIRE_MSG(owned2, "{}", error);
+    CHECK(owned2->pixels[0] > 180);
+    // Output-only tick skips preview readback cleanly.
+    lcomp::Picture full;
+    const auto no_preview = gpu->render(plan1, 0, error, &full, {}, false, false, false);
+    REQUIRE_MSG(no_preview, "{}", error);
+    CHECK(no_preview->pixels.empty());
+    CHECK(no_preview->borrowed == nullptr);
+    CHECK_EQ(full.width, w);
+    CHECK_EQ(full.height, h);
+    CHECK(full.pixels[0] > 180);
 }

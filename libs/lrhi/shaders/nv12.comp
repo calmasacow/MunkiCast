@@ -12,8 +12,22 @@ layout(binding = 1) uniform sampler2D src;
 layout(std430, binding = 3) writeonly buffer Dst { uint data[]; };
 // rect: width, height, pitch (bytes per row, both planes), uv_offset (bytes).
 // flags.x: 1 = full range. flags.y: 1 = BT.601, otherwise BT.709.
+// flags.z: 1 = src is premultiplied linear RGBA16F (skip intermediate RGBA8 pass).
 layout(push_constant) uniform Push { ivec4 rect; ivec4 flags; } p;
 
+vec3 linear_to_srgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92,
+               lessThanEqual(c, vec3(0.0031308)));
+}
+vec3 fetch_srgb(ivec2 pos) {
+    vec4 s = texelFetch(src, pos, 0);
+    if (p.flags.z == 0)
+        return s.rgb;
+    vec3 c = s.a > 0.0 ? s.rgb / s.a : vec3(0.0);
+    // Quantize to 8-bit sRGB to match the RGBA8 intermediate path bit-for-bit.
+    return round(clamp(linear_to_srgb(c), 0.0, 1.0) * 255.0) * (1.0 / 255.0);
+}
 vec3 coeff() { return p.flags.y == 1 ? vec3(0.299, 0.587, 0.114) : vec3(0.2126, 0.7152, 0.0722); }
 float encode_y(float y) { return p.flags.x == 1 ? y * 255.0 : 16.0 + y * 219.0; }
 vec2 encode_uv(vec3 rgb) {
@@ -37,7 +51,7 @@ void main() {
     vec3 px[8];
     for (uint r = 0u; r < 2u; ++r)
         for (uint c = 0u; c < 4u; ++c)
-            px[r * 4u + c] = texelFetch(src, min(ivec2(x0 + c, y0 + r), lim), 0).rgb;
+            px[r * 4u + c] = fetch_srgb(min(ivec2(x0 + c, y0 + r), lim));
     vec3 k = coeff();
     for (uint r = 0u; r < 2u && y0 + r < h; ++r)
         data[((y0 + r) * pitch + x0) >> 2] =

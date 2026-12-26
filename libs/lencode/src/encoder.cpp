@@ -110,6 +110,7 @@ struct Encoder {
     AVCodecContext* actx = nullptr;
     AVStream* ast = nullptr;
     AVFrame* aframe = nullptr;
+    AVFrame* ascratch = nullptr;
     SwrContext* swr = nullptr;
     AVAudioFifo* fifo = nullptr;
     std::int64_t audio_samples = 0; ///< the master clock, in samples
@@ -1068,25 +1069,30 @@ bool encoder_audio(Encoder& enc, const float* interleaved, std::uint32_t frames,
         enc.t0_ns = pts_ns;
 
     const std::uint8_t* in[1] = {reinterpret_cast<const std::uint8_t*>(interleaved)};
-    // Convert interleaved float into the planar layout AAC wants, straight into the FIFO.
-    AVFrame* tmp = av_frame_alloc();
-    tmp->format = enc.actx->sample_fmt;
-    tmp->nb_samples = static_cast<int>(frames);
-    av_channel_layout_copy(&tmp->ch_layout, &enc.actx->ch_layout);
-    if (av_frame_get_buffer(tmp, 0) < 0) {
-        av_frame_free(&tmp);
-        error = "av_frame_get_buffer (audio scratch) failed";
-        return false;
+    // Reuse a scratch planar frame across calls instead of heap-allocating 60 times/sec.
+    if (!enc.ascratch || enc.ascratch->nb_samples < static_cast<int>(frames)) {
+        av_frame_free(&enc.ascratch);
+        enc.ascratch = av_frame_alloc();
+        if (!enc.ascratch) {
+            error = "av_frame_alloc (audio scratch) failed";
+            return false;
+        }
+        enc.ascratch->format = enc.actx->sample_fmt;
+        enc.ascratch->nb_samples = std::max(static_cast<int>(frames), enc.actx->frame_size * 2);
+        av_channel_layout_copy(&enc.ascratch->ch_layout, &enc.actx->ch_layout);
+        if (av_frame_get_buffer(enc.ascratch, 0) < 0) {
+            av_frame_free(&enc.ascratch);
+            error = "av_frame_get_buffer (audio scratch) failed";
+            return false;
+        }
     }
-    const int converted =
-        swr_convert(enc.swr, tmp->data, static_cast<int>(frames), in, static_cast<int>(frames));
+    const int converted = swr_convert(enc.swr, enc.ascratch->data, static_cast<int>(frames), in,
+                                      static_cast<int>(frames));
     if (converted < 0) {
-        av_frame_free(&tmp);
         error = "swr_convert failed";
         return false;
     }
-    av_audio_fifo_write(enc.fifo, reinterpret_cast<void**>(tmp->data), converted);
-    av_frame_free(&tmp);
+    av_audio_fifo_write(enc.fifo, reinterpret_cast<void**>(enc.ascratch->data), converted);
 
     // Drain the FIFO in exact encoder-frame units. AAC will not accept a partial frame, and
     // padding one would inject silence that accumulates as drift.
@@ -1327,6 +1333,8 @@ void encoder_close(Encoder* enc) {
         av_frame_free(&enc->vframe);
     if (enc->aframe != nullptr)
         av_frame_free(&enc->aframe);
+    if (enc->ascratch != nullptr)
+        av_frame_free(&enc->ascratch);
     if (enc->vctx != nullptr)
         avcodec_free_context(&enc->vctx);
     // After NVENC is gone: it may still have held mapped imports until its context closed.

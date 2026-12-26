@@ -257,12 +257,16 @@ struct GpuCompositor::Impl {
     };
 
     struct SourceImage {
+        ldoc::Id source_key{};
         std::shared_ptr<const void> pixels;
         std::unique_ptr<Image> image;
+        std::uint8_t yuv = 0, yuv_matrix = 0;
+        std::uint64_t last_used = 0;
     };
 
     std::vector<SourceImage> source_images;
     std::uint64_t source_bytes = 0;
+    std::uint64_t frame_counter = 0;
 
     std::vector<Auxiliary> auxiliaries;
     std::uint64_t auxiliary_bytes = 0;
@@ -283,6 +287,7 @@ struct GpuCompositor::Impl {
         std::vector<ldoc::Effect> filters;
         std::shared_ptr<const void> frame;
         std::unique_ptr<Image> image;
+        std::uint64_t last_used = 0;
     };
 
     std::vector<MediaImage> media_images;
@@ -650,16 +655,24 @@ struct GpuCompositor::Impl {
     }
 
     void barrier(Image& image, VkImageLayout old_layout, VkImageLayout next, bool acquire = false,
-                 bool release = false) {
+                 bool release = false,
+                 VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 VkAccessFlags src_access = VK_ACCESS_SHADER_WRITE_BIT |
+                                            VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VkAccessFlags dst_access = VK_ACCESS_SHADER_READ_BIT |
+                                            VK_ACCESS_SHADER_WRITE_BIT |
+                                            VK_ACCESS_TRANSFER_READ_BIT |
+                                            VK_ACCESS_TRANSFER_WRITE_BIT) {
         VkImageMemoryBarrier b{};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b.oldLayout = old_layout;
         b.newLayout = next;
         b.image = image.image;
-        b.srcAccessMask = acquire || old_layout == VK_IMAGE_LAYOUT_UNDEFINED
-                              ? 0u
-                              : VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
-        b.dstAccessMask = release ? 0u : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        b.srcAccessMask = acquire || old_layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0u : src_access;
+        b.dstAccessMask = release ? 0u : dst_access;
         const auto external =
             c->have_foreign_queue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
         b.srcQueueFamilyIndex = acquire   ? external
@@ -669,8 +682,13 @@ struct GpuCompositor::Impl {
                                 : release ? external
                                           : VK_QUEUE_FAMILY_IGNORED;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        const VkPipelineStageFlags effective_src =
+            acquire || old_layout == VK_IMAGE_LAYOUT_UNDEFINED
+                ? VkPipelineStageFlags{VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT}
+                : src_stage;
+        const VkPipelineStageFlags effective_dst =
+            release ? VkPipelineStageFlags{VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT} : dst_stage;
+        vkCmdPipelineBarrier(cmd, effective_src, effective_dst, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
 
     Image& source(const lcomp::DrawOp& op) {
@@ -698,28 +716,47 @@ struct GpuCompositor::Impl {
                 pollfd ready{dmabuf.dmabuf_fd, POLLIN, 0};
                 if (ready.fd < 0 || ::poll(&ready, 1, 2000) <= 0 || (ready.revents & POLLIN) == 0)
                     throw std::runtime_error("capture producer fence did not signal");
-                barrier(*entry, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, true);
+                barrier(*entry, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, true, false,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                        VK_ACCESS_SHADER_READ_BIT);
                 acquired.push_back(entry.get());
             }
             return *entry;
         }
         const auto& pic = op.image;
-        if (pic.owner) {
+        const auto& owner = pic.owner ? pic.owner : op.frame_owner;
+        const auto want_format = op.yuv ? VK_FORMAT_R8G8B8A8_UNORM
+                                 : op.bgra ? VK_FORMAT_B8G8R8A8_UNORM
+                                           : VK_FORMAT_R8G8B8A8_UNORM;
+        if (owner) {
             const auto cached = std::ranges::find_if(source_images, [&](const auto& entry) {
-                return entry.pixels == pic.owner && entry.image->width == pic.width &&
-                       entry.image->height == pic.height &&
-                       entry.image->format == (op.bgra ? VK_FORMAT_B8G8R8A8_UNORM
-                                                       : VK_FORMAT_R8G8B8A8_UNORM);
+                return entry.pixels == owner && entry.image->width == pic.width &&
+                       entry.image->height == pic.height && entry.image->format == want_format &&
+                       entry.yuv == op.yuv && entry.yuv_matrix == op.yuv_matrix;
             });
-            if (cached != source_images.end())
+            if (cached != source_images.end()) {
+                cached->last_used = frame_counter;
                 return *cached->image;
+            }
         }
         if (!pic.read_from())
             throw std::runtime_error("draw has no source pixels");
+        // Reuse the existing cached VkImage for the same live source when a new frame arrives,
+        // releasing the prior frame lease immediately and avoiding VkImage create/destroy churn.
+        SourceImage* reusable = nullptr;
+        if (owner && !op.source_key.is_nil()) {
+            const auto existing = std::ranges::find_if(source_images, [&](const auto& entry) {
+                return entry.source_key == op.source_key && entry.last_used < frame_counter &&
+                       entry.image->width == pic.width && entry.image->height == pic.height &&
+                       entry.image->format == want_format;
+            });
+            if (existing != source_images.end())
+                reusable = &*existing;
+        }
         if (op.yuv)
-            return convert_yuv(op);
-        auto& image = target(pic.width, pic.height,
-                             op.bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM);
+            return convert_yuv(op, owner, reusable);
+        Image* image_ptr = reusable ? reusable->image.get() : &target(pic.width, pic.height, want_format);
+        Image& image = *image_ptr;
         if (upload_at == uploads.size())
             uploads.emplace_back();
         auto& stage = uploads[upload_at++];
@@ -728,7 +765,9 @@ struct GpuCompositor::Impl {
         buffer(stage, bytes, false);
         std::memcpy(stage->mapped, pic.read_from(), bytes);
         upload_bytes += bytes;
-        barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT);
         const bool stamped = timestamps && stamp_at + 2 <= kStamps;
         if (stamped)
             stamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stamp_at++);
@@ -739,27 +778,41 @@ struct GpuCompositor::Impl {
         vkCmdCopyBufferToImage(cmd, stage->buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
         if (stamped)
             stamp(VK_PIPELINE_STAGE_TRANSFER_BIT, stamp_at++);
-        barrier(image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        if (pic.owner && source_images.size() < 16 && source_bytes + bytes <= 128ull * 1024 * 1024) {
-            source_images.push_back({pic.owner, std::move(images[--image_at])});
+        barrier(image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        if (reusable) {
+            reusable->pixels = owner;
+            reusable->yuv = 0;
+            reusable->yuv_matrix = 0;
+            reusable->last_used = frame_counter;
+        } else if (owner && source_images.size() < 24 &&
+                   source_bytes + bytes <= 256ull * 1024 * 1024) {
+            source_images.push_back(
+                {op.source_key, owner, std::move(images[--image_at]), 0, 0, frame_counter});
             source_bytes += bytes;
         }
         return image;
     }
 
     // Camera planes go up as-is (2 or 1.5 bytes a pixel) and become RGBA8 on the GPU.
-    Image& convert_yuv(const lcomp::DrawOp& op) {
+    Image& convert_yuv(const lcomp::DrawOp& op, const std::shared_ptr<const void>& owner,
+                       SourceImage* reusable) {
         const auto& pic = op.image;
-        const auto pixels = static_cast<VkDeviceSize>(pic.width) * static_cast<VkDeviceSize>(pic.height);
+        const auto pixels =
+            static_cast<VkDeviceSize>(pic.width) * static_cast<VkDeviceSize>(pic.height);
         const auto bytes = op.yuv == 1 ? pixels * 2 : pixels * 3 / 2;
-        auto& image = target(pic.width, pic.height, VK_FORMAT_R8G8B8A8_UNORM);
+        Image& image =
+            reusable ? *reusable->image : target(pic.width, pic.height, VK_FORMAT_R8G8B8A8_UNORM);
         if (upload_at == uploads.size())
             uploads.emplace_back();
         auto& stage = uploads[upload_at++];
         buffer(stage, (bytes + 3) & ~VkDeviceSize{3}, false);
         std::memcpy(stage->mapped, pic.read_from(), bytes);
         upload_bytes += bytes;
-        barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                VK_ACCESS_SHADER_WRITE_BIT);
         VkDescriptorSetAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         ai.descriptorPool = descriptors;
@@ -792,11 +845,31 @@ struct GpuCompositor::Impl {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0,
                                 nullptr);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(cmd, (static_cast<std::uint32_t>(pic.width) + 15) / 16,
-                      (static_cast<std::uint32_t>(pic.height) + 15) / 16, 1);
+        const auto w = static_cast<std::uint32_t>(pic.width);
+        const auto h = static_cast<std::uint32_t>(pic.height);
+        if (op.yuv == 1) {
+            // YUYV: 2x1 pixels per invocation, local_size = 16x8.
+            vkCmdDispatch(cmd, ((w + 1) / 2 + 15) / 16, (h + 7) / 8, 1);
+        } else {
+            // I420 / NV12: 4x2 pixels per invocation, local_size = 16x8.
+            vkCmdDispatch(cmd, ((w + 3) / 4 + 15) / 16, ((h + 1) / 2 + 7) / 8, 1);
+        }
         if (stamped)
             stamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stamp_at++);
-        barrier(image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        barrier(image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        if (reusable) {
+            reusable->pixels = owner;
+            reusable->yuv = op.yuv;
+            reusable->yuv_matrix = op.yuv_matrix;
+            reusable->last_used = frame_counter;
+        } else if (owner && source_images.size() < 24 &&
+                   source_bytes + pixels * 4 <= 256ull * 1024 * 1024) {
+            source_images.push_back({op.source_key, owner, std::move(images[--image_at]), op.yuv,
+                                     op.yuv_matrix, frame_counter});
+            source_bytes += pixels * 4;
+        }
         return image;
     }
 
@@ -877,7 +950,7 @@ struct GpuCompositor::Impl {
     // the encoder sees the frame.
     // ponytail: host fence wait orders Vulkan before CUDA; an exported timeline semaphore
     // would let the next frame start without that wait.
-    void convert_nv12(Image& src, Nv12Slot& slot) {
+    void convert_nv12(Image& src, Nv12Slot& slot, bool linear_input = false) {
         VkDescriptorSetAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         ai.descriptorPool = descriptors;
@@ -904,6 +977,7 @@ struct GpuCompositor::Impl {
         const auto pitch = static_cast<int>(slot.frame->pitch);
         Push push;
         push.rect = {slot.width, slot.height, pitch, pitch * slot.height};
+        push.flags = {0, 0, linear_input ? 1 : 0, 0};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nv12);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0,
                                 nullptr);
@@ -918,7 +992,7 @@ struct GpuCompositor::Impl {
         written.buffer = slot.buffer;
         written.size = VK_WHOLE_SIZE;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1, &written, 0,
+                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 1, &written, 0,
                              nullptr);
     }
 
@@ -962,12 +1036,38 @@ struct GpuCompositor::Impl {
         if (depth > 64)
             throw std::runtime_error("precomp nesting exceeds GPU limit");
         auto& dest = target(plan.width, plan.height, VK_FORMAT_R16G16B16A16_SFLOAT);
-        barrier(dest, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-        VkClearColorValue clear{};
-        clear.float32[3] = transparent ? 0.0f : 1.0f;
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cmd, dest.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
-        barrier(dest, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        const auto opaque_cover = [&](const lcomp::DrawOp& first) {
+            if (transparent || first.opacity < 1.0 || first.blend != ldoc::BlendMode::Normal ||
+                !first.filters.empty() || first.nested)
+                return false;
+            if (first.rect.x0 > 0 || first.rect.y0 > 0 || first.rect.x1 < plan.width ||
+                first.rect.y1 < plan.height)
+                return false;
+            if (first.colour)
+                return first.colour->a >= 1.0;
+            if (first.yuv != 0)
+                return first.image.width - first.crop[0] - first.crop[2] > 0 &&
+                       first.image.height - first.crop[1] - first.crop[3] > 0;
+            return false;
+        };
+        const bool skip_clear = !plan.ops.empty() && opaque_cover(plan.ops.front());
+        if (skip_clear) {
+            barrier(dest, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                    VK_ACCESS_SHADER_WRITE_BIT);
+        } else {
+            barrier(dest, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkClearColorValue clear{};
+            clear.float32[3] = transparent ? 0.0f : 1.0f;
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(cmd, dest.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+            barrier(dest, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
         for (const auto& op : plan.ops) {
             const auto& r = op.rect;
             const int width = std::min(r.x1, plan.width) - std::max(r.x0, 0);
@@ -999,11 +1099,13 @@ struct GpuCompositor::Impl {
                 if (cached == media_images.end() && op.frame_owner && media_images.size() < 8 &&
                     media_bytes + bytes <= 128ull * 1024 * 1024) {
                     target(resolved.width, resolved.height, VK_FORMAT_R16G16B16A16_SFLOAT);
-                    media_images.push_back(
-                        {op.source_key, op.filters, {}, std::move(images[--image_at])});
+                    media_images.push_back({op.source_key, op.filters, {},
+                                            std::move(images[--image_at]), frame_counter});
                     media_bytes += bytes;
                     cached = std::prev(media_images.end());
                 }
+                if (cached != media_images.end())
+                    cached->last_used = frame_counter;
                 const bool hit = cached != media_images.end() && cached->frame == op.frame_owner;
                 input = cached != media_images.end() ? cached->image.get()
                                                      : &target(resolved.width, resolved.height,
@@ -1108,8 +1210,9 @@ struct GpuCompositor::Impl {
 
     lcomp::Picture render(const lcomp::DrawPlan& plan, std::uint32_t max_edge,
                           lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
-                          bool nv12_output) {
+                          bool nv12_output, bool readback_preview, bool borrow_preview) {
         const auto begin = std::chrono::steady_clock::now();
+        ++frame_counter;
         lcomp::Picture out;
         out.width = plan.width;
         out.height = plan.height;
@@ -1120,23 +1223,11 @@ struct GpuCompositor::Impl {
                 *full_output = out;
             return out;
         }
-        std::vector<const lcomp::DrawOp*> media;
-        std::vector<std::shared_ptr<const void>> source_owners;
-        const auto visit = [&](auto&& self, const lcomp::DrawPlan& current) -> void {
-            for (const auto& op : current.ops) {
-                if (op.frame_owner)
-                    media.push_back(&op);
-                if (op.image.owner)
-                    source_owners.push_back(op.image.owner);
-                if (op.nested)
-                    self(self, *op.nested);
-            }
-        };
-        visit(visit, plan);
-        std::erase_if(media_images, [&](const auto& entry) {
-            return std::ranges::none_of(media, [&](const auto* op) {
-                return op->source_key == entry.source && op->filters == entry.filters;
-            });
+        std::erase_if(media_images, [&](auto& entry) {
+            if (frame_counter - entry.last_used <= 6)
+                return false;
+            images.push_back(std::move(entry.image));
+            return true;
         });
         media_bytes = 0;
         for (const auto& entry : media_images)
@@ -1151,13 +1242,18 @@ struct GpuCompositor::Impl {
         for (const auto& item : auxiliaries)
             auxiliary_bytes += static_cast<std::uint64_t>(item.image->width) *
                                static_cast<std::uint64_t>(item.image->height) * 8;
-        std::erase_if(source_images, [&](const auto& entry) {
-            return std::ranges::find(source_owners, entry.pixels) == source_owners.end();
+        // Retain cached source uploads across alternating canvases (e.g. Main + Vertical + Studio
+        // Preview). Evict stale entries and recycle their VkImages into the scratch pool.
+        std::erase_if(source_images, [&](auto& entry) {
+            if (frame_counter - entry.last_used <= 6 && entry.pixels.use_count() > 1)
+                return false;
+            images.push_back(std::move(entry.image));
+            return true;
         });
         source_bytes = 0;
         for (const auto& entry : source_images)
             source_bytes += static_cast<std::uint64_t>(entry.image->width) *
-                           static_cast<std::uint64_t>(entry.image->height) * 4;
+                            static_cast<std::uint64_t>(entry.image->height) * 4;
         allocated = media_bytes + auxiliary_bytes + source_bytes;
         acquired.clear();
         recycled = std::move(retired);
@@ -1197,7 +1293,9 @@ struct GpuCompositor::Impl {
                     1, static_cast<int>(static_cast<std::uint64_t>(plan.height) * max_size / edge));
             }
             Image& reduced = target(picture.width, picture.height, VK_FORMAT_R8G8B8A8_UNORM);
-            barrier(reduced, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            barrier(reduced, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                    VK_ACCESS_SHADER_WRITE_BIT);
             dispatch(reduced, canvas, preview, {}, picture.width, picture.height);
             if (picture.width == plan.width && picture.height == plan.height)
                 full_rgba = &reduced;
@@ -1222,15 +1320,26 @@ struct GpuCompositor::Impl {
             auto* slot = nv12_output && plan.width % 2 == 0 && plan.height % 2 == 0
                              ? nv12_slot(plan.width, plan.height)
                              : nullptr;
-            export_picture(*full_output, 0, full_readback, slot == nullptr);
-            if (slot) {
-                convert_nv12(*full_rgba, *slot);
+            if (slot && displays.empty()) {
+                // Convert linear RGBA16F canvas straight to NV12: skip the full-res RGBA8 pass.
+                convert_nv12(canvas, *slot, true);
                 full_output->nv12 = slot->frame;
                 full_output->stride = 0;
                 full_output->pixels.clear();
+            } else {
+                export_picture(*full_output, 0, full_readback, slot == nullptr);
+                if (slot) {
+                    convert_nv12(*full_rgba, *slot, false);
+                    full_output->nv12 = slot->frame;
+                    full_output->stride = 0;
+                    full_output->pixels.clear();
+                }
             }
         }
-        export_picture(out, max_edge, readback);
+        const bool need_host_readback =
+            readback_preview || (full_output && !full_output->nv12);
+        if (readback_preview)
+            export_picture(out, max_edge, readback);
         // HDMI shares the very same full-resolution sRGB conversion as the encoder. No
         // projector pixels visit host memory, and all copies use this submission/fence.
         if (!displays.empty() && !full_rgba) {
@@ -1240,7 +1349,10 @@ struct GpuCompositor::Impl {
             export_picture(full, 0, full_readback, false);
         }
         if (!displays.empty()) {
-            barrier(*full_rgba, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            barrier(*full_rgba, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    false, false, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT);
             const auto external =
                 c->have_foreign_queue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
             for (const auto& display : displays) {
@@ -1295,15 +1407,19 @@ struct GpuCompositor::Impl {
             }
         }
         if (timestamps)
-            stamp(VK_PIPELINE_STAGE_TRANSFER_BIT, 2);
+            stamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 2);
         for (auto* image : acquired)
-            barrier(*image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, false, true);
-        VkMemoryBarrier host{};
-        host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
-                             &host, 0, nullptr, 0, nullptr);
+            barrier(*image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, false, true,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, 0);
+        if (need_host_readback) {
+            VkMemoryBarrier host{};
+            host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                 1, &host, 0, nullptr, 0, nullptr);
+        }
         checked(vkEndCommandBuffer(cmd), "end composite");
         VkSubmitInfo submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1343,7 +1459,14 @@ struct GpuCompositor::Impl {
             picture.pixels.resize(size);
             std::memcpy(picture.pixels.data(), source.mapped, size);
         };
-        copy_picture(out, *readback);
+        if (readback_preview) {
+            if (borrow_preview) {
+                out.borrowed = static_cast<const std::uint8_t*>(readback->mapped);
+                out.pixels.clear();
+            } else {
+                copy_picture(out, *readback);
+            }
+        }
         if (full_output && !full_output->nv12)
             copy_picture(*full_output, *full_readback);
         std::uint64_t spare_bytes = 0;
@@ -1395,9 +1518,11 @@ std::optional<lcomp::Picture> GpuCompositor::render(const lcomp::DrawPlan& plan,
                                                     std::uint32_t max_edge, std::string& error,
                                                     lcomp::Picture* full_output,
                                                     std::span<const PresentationTarget> displays,
-                                                    bool nv12_output) {
+                                                    bool nv12_output, bool readback_preview,
+                                                    bool borrow_preview) {
     try {
-        return impl_->render(plan, max_edge, full_output, displays, nv12_output);
+        return impl_->render(plan, max_edge, full_output, displays, nv12_output, readback_preview,
+                             borrow_preview);
     } catch (const std::exception& e) {
         error = e.what();
         return std::nullopt;

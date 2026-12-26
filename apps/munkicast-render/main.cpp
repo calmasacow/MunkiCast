@@ -28,6 +28,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <sys/prctl.h>
 #include <vector>
 
 namespace {
@@ -188,15 +189,12 @@ class Renderer {
             selected->program_scene = scene.id;
             effective_->scenes.push_back(std::move(scene));
         }
-        return effective_ ? *effective_ : project;
+        const auto& active = effective_ ? *effective_ : project;
+        reconcile_sources(active);
+        return active;
     }
 
-    lcomp::Picture render(const ldoc::Project& original, const ldoc::Id& canvas,
-                          std::uint32_t max_edge, lcomp::Picture* full_output, bool display_output,
-                          std::chrono::steady_clock::time_point frame_time) {
-        const auto t_entry = std::chrono::steady_clock::now();
-        const auto& project = effective_ ? *effective_ : original;
-        sample_time_ = frame_time;
+    void reconcile_sources(const ldoc::Project& project) {
         std::erase_if(videos_, [&](auto& item) {
             const auto* source = project.source(item.second->source.id);
             if (!source || source->type != "source.v4l2" ||
@@ -223,35 +221,49 @@ class Renderer {
                 if (retained_media(source) &&
                     lcomp::timer_flag(source.settings, "restartOnActivate", true) == restart)
                     worker_session(source);
-        std::erase_if(gpus_, [&](const auto& entry) { return !project.canvas(entry.first); });
-        auto& gpu = gpus_[canvas];
+        sources_reconciled_ = true;
+    }
+
+    lcomp::Picture render(const ldoc::Project& original, const ldoc::Id& canvas,
+                          std::uint32_t max_edge, lcomp::Picture* full_output, bool display_output,
+                          std::chrono::steady_clock::time_point frame_time) {
+        const auto t_entry = std::chrono::steady_clock::now();
+        const auto& project = effective_ ? *effective_ : original;
+        sample_time_ = frame_time;
+        // A secondary projector ticking on an independent clock while recording must not
+        // advance the buffered capture phase lock owned by the recording clock.
+        peek_only_ = !full_output && display_output && output_active && output_active();
+        if (!sources_reconciled_)
+            reconcile_sources(project);
         if (gpu_failed_)
-            gpu.reset();
-        if (!cpu_ && !gpu_failed_ && !gpu) {
+            gpu_.reset();
+        if (!cpu_ && !gpu_failed_ && !gpu_) {
             if (device()) {
                 std::string error;
-                gpu = munkicast::rhi::GpuCompositor::create(*device_, error);
-                if (!gpu)
+                gpu_ = munkicast::rhi::GpuCompositor::create(*device_, error);
+                if (!gpu_)
                     fail_gpu(error);
                 else
                     lc::info("GPU composite: {}", munkicast::rhi::vk_device_name(*device_));
             } else
                 fail_gpu("no usable Vulkan device");
         }
-        auto frames = [this, &gpu](const ldoc::Source& source) {
-            return source_frame(source, bool(gpu));
+        auto frames = [this](const ldoc::Source& source) {
+            return source_frame(source, bool(gpu_));
         };
         const auto t_plan = std::chrono::steady_clock::now();
         auto plan = lcomp::plan_canvas(project, canvas, frames);
         next_animated_ = next_animated_ || lcomp::animated_plan(plan);
-        if (gpu) {
+        if (gpu_) {
             std::string error;
             const auto t_acquire = std::chrono::steady_clock::now();
             const auto displays = display_output ? projectors_.acquire(canvas, device_.get()) :
                 std::vector<munkicast::rhi::PresentationTarget>{};
             const auto t_render = std::chrono::steady_clock::now();
-            auto result = gpu->render(plan, max_edge, error, full_output, displays,
-                                      full_output && device_output && device_output());
+            const bool want_preview = max_edge != lcomp::kNoPreviewEdge;
+            auto result = gpu_->render(plan, want_preview ? max_edge : 0u, error, full_output,
+                                       displays, full_output && device_output && device_output(),
+                                       want_preview, true);
             const auto t_present = std::chrono::steady_clock::now();
             projectors_.present(canvas, result && result->status != lcomp::PictureStatus::Unsupported);
             if (static const bool bench = std::getenv("MUNKICAST_BENCHMARK") != nullptr; bench) {
@@ -274,7 +286,7 @@ class Renderer {
                 std::_Exit(1);
             }
             fail_gpu(error);
-            gpu.reset();
+            gpu_.reset();
             plan = lcomp::plan_canvas(project, canvas, [this](const ldoc::Source& source) {
                 return source_frame(source, false);
             });
@@ -283,13 +295,16 @@ class Renderer {
         auto picture = lcomp::execute_cpu(plan);
         if (full_output)
             *full_output = picture;
-        return lcomp::preview_size(std::move(picture), max_edge);
+        return max_edge == lcomp::kNoPreviewEdge ? std::move(picture)
+                                                 : lcomp::preview_size(std::move(picture), max_edge);
     }
 
     Projectors& projectors() { return projectors_; }
 
     /// Whether full-size output should stay on the GPU as NV12 for the encoder.
     std::function<bool()> device_output;
+    /// Whether an output encode is currently active (protects capture phase from secondary displays).
+    std::function<bool()> output_active;
 
     std::array<std::uint8_t, 16> gpu_uuid() {
         return !cpu_ && !gpu_failed_ && device() ? munkicast::rhi::vk_device_uuid(*device_)
@@ -327,6 +342,7 @@ class Renderer {
 
     void done() {
         const SlowStep slow{"done"};
+        sources_reconciled_ = false;
         animated_ = next_animated_;
         next_animated_ = false;
         for (const auto& [id, snapshot] : worker_held_) {
@@ -587,9 +603,16 @@ class Renderer {
             if (!session->capture) lc::warn("cannot capture {}: {}", setting(source, "device"), error);
             else {
                 if (video_options(source).buffering) {
-                    const auto period = std::chrono::nanoseconds(std::max<std::int64_t>(1,
-                        static_cast<std::int64_t>(1e9 / session->capture->negotiated_fps())));
-                    if (period <= std::chrono::seconds(10)) session->buffer.emplace(period);
+                    const double fps = session->capture->negotiated_fps();
+                    const auto period = std::chrono::nanoseconds(std::max<std::int64_t>(
+                        1, static_cast<std::int64_t>(std::llround(1e9 / fps))));
+                    if (period <= std::chrono::seconds(10)) {
+                        const auto delay_frames =
+                            munkicast::capture::VideoBuffer::recommended_delay_frames(fps);
+                        const auto max_queue =
+                            munkicast::capture::VideoBuffer::recommended_max_queue(delay_frames);
+                        session->buffer.emplace(period, delay_frames, max_queue);
+                    }
                 }
                 auto* ptr = session.get();
                 const bool trace = std::getenv("MUNKICAST_TRACE_OUTPUT") != nullptr;
@@ -651,11 +674,16 @@ class Renderer {
         auto& session = video_session(source);
         if (!video_held_.contains(id)) {
             std::lock_guard lock(session.mu);
-            auto sample = session.buffer ? session.buffer->sample(sample_time_) :
-                munkicast::capture::VideoBuffer::Sample{session.last, session.sequence, session.arrival};
+            auto sample = session.buffer
+                              ? (peek_only_ ? session.buffer->peek(sample_time_)
+                                            : session.buffer->sample(sample_time_))
+                              : munkicast::capture::VideoBuffer::Sample{session.last,
+                                                                        session.sequence,
+                                                                        session.arrival};
             if (!sample.frame) sample.sequence = session.sequence;
-            if (std::getenv("MUNKICAST_TRACE_OUTPUT") ||
-                std::getenv("MUNKICAST_TRACE_SAMPLING"))
+            if (static const bool trace_sampling = std::getenv("MUNKICAST_TRACE_OUTPUT") != nullptr ||
+                                                   std::getenv("MUNKICAST_TRACE_SAMPLING") != nullptr;
+                trace_sampling)
                 std::fprintf(stderr, "CAPTURE_SAMPLE source=%s sequence=%llu advance=%llu "
                     "age_ms=%.3f driver_sequence=%u source_id=%s sample_ns=%lld\n",
                     source.name.c_str(), static_cast<unsigned long long>(sample.sequence),
@@ -670,7 +698,7 @@ class Renderer {
         const auto& image = video_held_.at(id).first;
         if (!image) return {};
         lcomp::CapturedPicture picture{image->width, image->height, image->pixels.data(),
-                                       image->pixels.size(), nullptr};
+                                       image->pixels.size(), nullptr, true, image};
         if (image->layout != munkicast::capture::VideoLayout::Bgra) {
             // A frame from before a GPU failure cannot be drawn by the CPU; the session reopens.
             if (!gpu) return {};
@@ -705,9 +733,12 @@ class Renderer {
     std::map<std::string, Snapshot> held_;
     std::set<std::string> wanted_;
     // Destroy GPU views before capture images, and capture images before their device.
-    // Each canvas keeps its own scratch images; alternating dimensions must not reallocate.
-    std::map<ldoc::Id, std::unique_ptr<munkicast::rhi::GpuCompositor>> gpus_;
+    // One shared GPU compositor reuses uploaded source textures across all canvases (Main,
+    // Vertical, Studio Preview) and shape-matches scratch images without reallocating.
+    std::unique_ptr<munkicast::rhi::GpuCompositor> gpu_;
     Projectors projectors_; // Must release exported display images before device_.
+    bool sources_reconciled_ = false;
+    bool peek_only_ = false;
     bool reopen_video_ = false;
     bool cpu_ = false, require_gpu_ = false, device_failed_ = false, gpu_failed_ = false,
          capture_failed_ = false;
@@ -802,6 +833,8 @@ class Renderer {
 } // namespace
 
 int main() {
+    // Reduce Linux kernel timer slack to 50 us so output frame wakeups stay on schedule.
+    (void)::prctl(PR_SET_TIMERSLACK, 50'000UL, 0, 0, 0);
     const int fd = channel_fd();
     if (fd < 0) {
         std::fprintf(stderr, "munkicast-render: MUNKICAST_CHANNEL_FD is not a descriptor\n");
@@ -813,6 +846,7 @@ int main() {
     Recorder recorder(audio);
     recorder.gpu_uuid = [&renderer] { return renderer.gpu_uuid(); };
     renderer.device_output = [&recorder] { return recorder.takes_device_frames(); };
+    renderer.output_active = [&recorder] { return recorder.running(); };
     lcomp::RecordHooks record;
     record.control = [&recorder](const lcomp::RecordRequest& request, const ldoc::Project& p) {
         return recorder.control(request, p);

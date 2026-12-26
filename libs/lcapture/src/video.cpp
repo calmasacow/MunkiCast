@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "lcapture/video.hpp"
+#include "lcapture/video_buffer.hpp"
 #include "video_signal.hpp"
 #include <lcore/log.hpp>
 #include <algorithm>
@@ -209,8 +210,14 @@ struct VideoCapture::State {
     }
     void run(const Callback& callback) {
         const auto& f = format.fmt.pix;
-        // Four queued input leases, one selected picture and one producer scratch frame.
-        std::vector<std::shared_ptr<VideoFrame>> pool(options.buffering ? 6 : 3);
+        // The pool must outsize the jitter queue: the queue only evicts on push, so a smaller pool
+        // runs dry and stays dry whenever nothing samples the source. The extra four leases are
+        // the sampled frame, one held by a render, one in the GPU cache, and one being written.
+        const std::size_t auto_pool = 4 + (options.buffering
+            ? VideoBuffer::recommended_max_queue(VideoBuffer::recommended_delay_frames(negotiated_fps))
+            : 0);
+        const std::size_t pool_count = options.pool_size ? options.pool_size : auto_pool;
+        std::vector<std::shared_ptr<VideoFrame>> pool(pool_count);
         for (auto& frame : pool) {
             frame = std::make_shared<VideoFrame>();
             frame->width = static_cast<int>(f.width);
@@ -224,6 +231,8 @@ struct VideoCapture::State {
         }
         auto deadline = std::chrono::steady_clock::now() + timeout;
         bool reported_timeout = false;
+        auto pool_warned = std::chrono::steady_clock::time_point{};
+        std::uint64_t pool_drops = 0;
         while (!stopping) {
             pollfd event{fd, POLLIN, 0};
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
@@ -270,6 +279,16 @@ struct VideoCapture::State {
             deadline = std::chrono::steady_clock::now() + timeout;
             reported_timeout = false;
             auto free = std::find_if(pool.begin(), pool.end(), [](const auto& p) { return p.use_count() == 1; });
+            if (free == pool.end()) {
+                ++pool_drops;
+                const auto now = std::chrono::steady_clock::now();
+                if (pool_warned == std::chrono::steady_clock::time_point{} ||
+                    now - pool_warned >= std::chrono::seconds(5)) {
+                    lc::warn("video capture pool exhausted ({} dropped); consumer fell behind",
+                             pool_drops);
+                    pool_warned = now;
+                }
+            }
             const std::size_t plane = static_cast<std::size_t>(f.bytesperline) * f.height;
             std::size_t need = plane;
             if (f.pixelformat == V4L2_PIX_FMT_NV12 || f.pixelformat == V4L2_PIX_FMT_YUV420 ||
@@ -335,12 +354,22 @@ struct VideoCapture::State {
                     const auto rows = [&](const std::uint8_t* from, int from_stride,
                                           std::size_t bytes, std::size_t count) {
                         const auto step = static_cast<std::size_t>(from_stride);
+                        if (step == bytes) {
+                            std::memcpy(out, from, bytes * count);
+                            out += bytes * count;
+                            return;
+                        }
                         for (std::size_t y = 0; y < count; ++y, out += bytes)
                             std::memcpy(out, from + y * step, bytes);
                     };
-                    if (raw == VideoLayout::Yuyv)
+                    if (raw == VideoLayout::Yuyv) {
                         rows(src[0], stride[0], w * 2, h);
-                    else {
+                    } else if (static_cast<std::size_t>(stride[0]) == w &&
+                               (f.pixelformat == V4L2_PIX_FMT_NV12 ||
+                                f.pixelformat == V4L2_PIX_FMT_YUV420)) {
+                        // Tight contiguous Y + chroma planes: one memcpy instead of 2,160 calls.
+                        std::memcpy(out, src[0], w * h * 3 / 2);
+                    } else {
                         rows(src[0], stride[0], w, h);
                         if (raw == VideoLayout::Nv12)
                             rows(src[1], stride[1], w, h / 2);
@@ -502,6 +531,37 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& path,
         options.ten_bit ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_BGR24,
         V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_RGB24, V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_YVU420,
         options.ten_bit ? V4L2_PIX_FMT_BGR24 : V4L2_PIX_FMT_P010};
+    // Check whether a format advertises the explicitly requested frame interval (when
+    // VIDIOC_ENUM_FRAMEINTERVALS is supported), so Auto mode never picks a 60 fps format when
+    // 120 fps was asked for (e.g. P010 vs YU12 on Elgato 4K X).
+    std::optional<v4l2_fract> explicit_interval;
+    if (!state->match_rate && !rate.empty() && rate != "Leave unchanged" &&
+        rate != "Use current device mode") {
+        int num = 0, den = 1;
+        if (rate == "59.94") { num = 60000; den = 1001; }
+        else if (rate == "29.97") { num = 30000; den = 1001; }
+        else if (!integer(rate, num) || num > 240) return fail("invalid capture frame rate");
+        explicit_interval = v4l2_fract{static_cast<unsigned>(den), static_cast<unsigned>(num)};
+    }
+    const auto format_supports_rate = [&](std::uint32_t code, unsigned w, unsigned h,
+                                          const v4l2_fract& want) {
+        v4l2_frmivalenum candidate{};
+        candidate.pixel_format = code;
+        candidate.width = w;
+        candidate.height = h;
+        bool saw_discrete = false;
+        for (; candidate.index < 1024; ++candidate.index) {
+            if (call(state->fd, VIDIOC_ENUM_FRAMEINTERVALS, &candidate) < 0)
+                return candidate.index == 0; // Enumeration unsupported: let VIDIOC_S_PARM decide.
+            if (candidate.type != V4L2_FRMIVAL_TYPE_DISCRETE)
+                return true;
+            saw_discrete = true;
+            if (static_cast<std::uint64_t>(candidate.discrete.numerator) * want.denominator ==
+                static_cast<std::uint64_t>(candidate.discrete.denominator) * want.numerator)
+                return true;
+        }
+        return !saw_discrete;
+    };
     for (auto code : preference) {
         if (selected && code != selected) continue;
         fmt.fmt.pix.width = static_cast<std::uint32_t>(width);
@@ -512,6 +572,10 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& path,
             fmt.fmt.pix.width == static_cast<unsigned>(width) && fmt.fmt.pix.height == static_cast<unsigned>(height)) {
             if (state->match_rate && !matching_interval(state->fd, code, fmt.fmt.pix.width,
                                                         fmt.fmt.pix.height, *state->signal)) continue;
+            if (!selected && explicit_interval &&
+                !format_supports_rate(code, fmt.fmt.pix.width, fmt.fmt.pix.height,
+                                      *explicit_interval))
+                continue;
             found = true;
             break;
         }
@@ -645,7 +709,9 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& path,
     if (!range.empty() && range != "Default" && range != "Full" && range != "Partial")
         return fail("invalid colour range");
     v4l2_requestbuffers request{};
-    request.count = 4;
+    // High-rate capture (120/144 Hz) gets an 8-buffer kernel ring (~67 ms at 120 Hz) so
+    // brief scheduling jitter never causes UVC driver drops before VIDIOC_DQBUF.
+    request.count = state->negotiated_fps > 75.0 ? 8 : 4;
     request.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     request.memory = V4L2_MEMORY_MMAP;
     if (call(state->fd, VIDIOC_REQBUFS, &request) < 0 || request.count < 2 || request.count > 32)

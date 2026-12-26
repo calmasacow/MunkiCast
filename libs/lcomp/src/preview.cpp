@@ -170,9 +170,38 @@ struct Assembly {
 
 struct Slot {
     lipc::Fd fd;
+    void* view = nullptr;
+    std::size_t bytes = 0;
     std::int32_t width = 0;
     std::int32_t height = 0;
     bool immutable = false;
+
+    Slot() = default;
+    Slot(const Slot&) = delete;
+    Slot& operator=(const Slot&) = delete;
+    Slot(Slot&& other) noexcept
+        : fd(std::move(other.fd)), view(std::exchange(other.view, nullptr)),
+          bytes(std::exchange(other.bytes, 0)), width(other.width), height(other.height),
+          immutable(other.immutable) {}
+    Slot& operator=(Slot&& other) noexcept {
+        if (this != &other) {
+            unmap();
+            fd = std::move(other.fd);
+            view = std::exchange(other.view, nullptr);
+            bytes = std::exchange(other.bytes, 0);
+            width = other.width;
+            height = other.height;
+            immutable = other.immutable;
+        }
+        return *this;
+    }
+    ~Slot() { unmap(); }
+    void unmap() noexcept {
+        if (view != nullptr && view != MAP_FAILED)
+            ::munmap(view, bytes);
+        view = nullptr;
+        bytes = 0;
+    }
 };
 
 [[nodiscard]] std::expected<void, std::string>
@@ -186,7 +215,8 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
                       static_cast<std::size_t>(std::max(0, picture.height));
     const bool immutable = picture.borrowed && picture.owner;
     const bool have_pixels =
-        picture.stride > 0 && picture.read_from() && (immutable || picture.pixels.size() == size);
+        picture.stride > 0 && picture.read_from() &&
+        (picture.borrowed != nullptr || picture.pixels.size() == size);
     const std::span<const std::uint8_t> pixels{picture.read_from(), have_pixels ? size : 0};
 
     bool fresh = false;
@@ -199,7 +229,7 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
             }
         }
         if (immutable || slot == nullptr || slot->immutable || slot->width != picture.width ||
-            slot->height != picture.height) {
+            slot->height != picture.height || slot->bytes != pixels.size()) {
             const std::string name = "preview-" + id;
             auto created = lipc::make_memfd(name.c_str(), pixels.size());
             if (!created)
@@ -208,16 +238,30 @@ send_frame(lipc::Channel& channel, const ldoc::Id& canvas, const Picture& pictur
                 slots.push_back({canvas, Slot{}});
                 slot = &slots.back().second;
             }
+            slot->unmap();
             slot->fd = std::move(*created);
             slot->width = picture.width;
             slot->height = picture.height;
             slot->immutable = immutable;
+            if (!immutable && !pixels.empty()) {
+                void* mapped = ::mmap(nullptr, pixels.size(), PROT_READ | PROT_WRITE, MAP_SHARED,
+                                      slot->fd.get(), 0);
+                if (mapped == MAP_FAILED)
+                    return std::unexpected(std::format("mmap: {}", std::strerror(errno)));
+                slot->view = mapped;
+                slot->bytes = pixels.size();
+            }
             fresh = true;
         }
-        if (auto wrote = write_memfd(slot->fd, pixels); !wrote)
-            return std::unexpected(wrote.error());
-        if (immutable && ::fcntl(slot->fd.get(), F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) != 0)
-            return std::unexpected(std::format("seal immutable frame: {}", std::strerror(errno)));
+        if (immutable) {
+            if (auto wrote = write_memfd(slot->fd, pixels); !wrote)
+                return std::unexpected(wrote.error());
+            if (::fcntl(slot->fd.get(), F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) != 0)
+                return std::unexpected(
+                    std::format("seal immutable frame: {}", std::strerror(errno)));
+        } else if (!pixels.empty()) {
+            std::memcpy(slot->view, pixels.data(), pixels.size());
+        }
     }
 
     std::vector<std::byte> payload;
@@ -676,8 +720,54 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
     std::optional<ldoc::Project> project;
     bool assembling = false, document_changed = true, preview_pending = false;
     std::uint32_t preview_edge = 0;
-    std::optional<std::chrono::nanoseconds> output_period;
-    std::chrono::steady_clock::time_point next_output;
+
+    /// Exact rational output clock: avoids cumulative nanosecond truncation drift across
+    /// arbitrarily long shows (e.g. 60/1 or 60000/1001 fps).
+    struct RationalClock {
+        std::int64_t num = 0;
+        std::int64_t den = 1;
+        std::chrono::steady_clock::time_point origin{};
+        std::int64_t slot = 0;
+
+        [[nodiscard]] std::chrono::steady_clock::time_point at(std::int64_t s) const {
+            const std::int64_t whole_sec = (s / num) * den;
+            const std::int64_t rem = s % num;
+            const std::int64_t rem_num = rem * den;
+            const std::int64_t extra_sec = rem_num / num;
+            const std::int64_t frac_ns = ((rem_num % num) * 1'000'000'000LL) / num;
+            return origin + std::chrono::seconds(whole_sec + extra_sec) +
+                   std::chrono::nanoseconds(frac_ns);
+        }
+        [[nodiscard]] std::chrono::steady_clock::time_point next() const { return at(slot); }
+        [[nodiscard]] std::chrono::nanoseconds nominal_period() const {
+            return std::chrono::nanoseconds(
+                std::max<std::int64_t>(1, 1'000'000'000LL * den / num));
+        }
+        [[nodiscard]] std::int64_t advance_to(std::chrono::steady_clock::time_point now) {
+            if (at(slot + 1) > now)
+                return 0;
+            const auto elapsed_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - origin).count();
+            auto target = slot;
+            if (elapsed_ns > 0) {
+                const std::int64_t secs = elapsed_ns / 1'000'000'000LL;
+                const std::int64_t nsecs = elapsed_ns % 1'000'000'000LL;
+                target = (secs * num) / den +
+                         static_cast<std::int64_t>(
+                             (static_cast<long double>(nsecs) * static_cast<long double>(num)) /
+                             (1'000'000'000.0L * static_cast<long double>(den)));
+            }
+            while (at(target + 1) <= now)
+                ++target;
+            while (target > slot && at(target) > now)
+                --target;
+            const auto skipped = target - slot;
+            slot = target;
+            return skipped;
+        }
+    };
+
+    std::optional<RationalClock> output_clock;
     std::optional<RecordState> latest_record;
     std::vector<std::pair<ldoc::Id, Slot>> slots;
     std::vector<std::pair<ldoc::Id, std::chrono::steady_clock::time_point>> display_deadlines;
@@ -808,7 +898,7 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
             const bool wants_output =
                 deliver_output && record.wants && record.frame && record.wants(canvas.id);
             bool wants_display = projectors.wants && projectors.wants(canvas.id);
-            if (wants_display && output_period && record.wants && record.wants(canvas.id)) {
+            if (wants_display && output_clock && record.wants && record.wants(canvas.id)) {
                 // A recorded Program projector taps exactly the encoder's composition, even
                 // when another canvas/projector has a faster independent clock.
                 wants_display = wants_output;
@@ -830,8 +920,8 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
             }
             if (!publish && !wants_output && !wants_display)
                 continue;
-            // Display-only cycles export GPU buffers, not full-size CPU pictures.
-            const auto edge = !publish ? 1u : preview_edge;
+            // Output-only and display-only cycles skip preview scaling and CPU readback.
+            const auto edge = !publish ? kNoPreviewEdge : preview_edge;
             Picture* full_output = nullptr;
             if (wants_output && edge != 0) {
                 auto stored = std::ranges::find(
@@ -872,7 +962,8 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                 total.missed += static_cast<std::uint64_t>(budgets) - 1;
             }
             ++total.frames;
-            if (std::getenv("MUNKICAST_BENCHMARK") && total.frames % 120 == 0)
+            if (static const bool bench = std::getenv("MUNKICAST_BENCHMARK") != nullptr;
+                bench && total.frames % 120 == 0)
                 std::fprintf(stderr, "render %s: %.3f ms average, %llu frames, %llu missed\n",
                              canvas.name.c_str(),
                              static_cast<double>(total.ns) / static_cast<double>(total.frames) /
@@ -895,7 +986,7 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                         latest_record.reset();
                     }
                     if (!state->running) {
-                        output_period.reset();
+                        output_clock.reset();
                         if (!publish) {
                             if (auto sent = send_record_state(*state); !sent)
                                 return sent;
@@ -938,16 +1029,17 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
             previous_display_period = display_period;
             next_display = std::chrono::steady_clock::now();
         }
-        if (display_period && output_period && *display_period == *output_period)
-            next_display = next_output; // Same-rate HDMI/encoder consume one composition.
+        if (display_period && output_clock && *display_period == output_clock->nominal_period())
+            next_display = output_clock->next(); // Same-rate HDMI/encoder consume one composition.
         const auto now = std::chrono::steady_clock::now();
-        const bool output_due = output_period && now >= next_output;
+        const bool output_due = output_clock && now >= output_clock->next();
         const bool display_due = display_period && now >= next_display;
-        const bool clocked = output_period || display_period;
+        const bool clocked = output_clock.has_value() || display_period.has_value();
         if (output_due || display_due || (!clocked && preview_pending)) {
             auto frame_time = now;
             if (output_due) {
-                const auto skipped = (now - next_output) / *output_period;
+                const auto skipped = output_clock->advance_to(now);
+                frame_time = output_clock->next();
                 // Keep inexpensive deadline evidence in ordinary runs. Full capture-picture
                 // hashing is a separate opt-in diagnostic and changes the measured workload.
                 if (skipped > 0)
@@ -958,14 +1050,12 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                         "render_ms=%.3f encode_ms=%.3f publish_ms=%.3f outside_cycle_ms=%.3f\n",
                         static_cast<long long>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                (next_output + *output_period * skipped).time_since_epoch())
+                                frame_time.time_since_epoch())
                                 .count()),
                         static_cast<long long>(skipped), cycle_ms, prepare_ms, render_ms, encode_ms,
                         publish_ms,
                         std::chrono::duration<double, std::milli>(now - cycle_finished).count());
-                next_output += *output_period * ((now - next_output) / *output_period);
-                frame_time = next_output;
-                next_output += *output_period;
+                ++output_clock->slot;
             }
             if (display_due) {
                 const auto slot =
@@ -974,29 +1064,30 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                     frame_time = slot;
                 next_display = slot + *display_period;
             }
-            const bool publish = std::exchange(preview_pending, false);
+            const bool publish =
+                (!output_clock || output_due) ? std::exchange(preview_pending, false) : false;
             // A faster projector canvas must not duplicate encoded frames or change their
             // timestamps. Recording and display deadlines advance independently.
-            if (auto result = render_cycle(publish, frame_time, output_due || !output_period);
+            if (auto result = render_cycle(publish, frame_time, output_due || !output_clock);
                 !result)
                 return result;
         }
 
         // Only requested previews/status cross the UI socket. A paused UI cannot stop HDMI.
-        int timeout = -1;
         std::optional<std::chrono::steady_clock::time_point> wake;
-        if (output_period)
-            wake = next_output;
+        if (output_clock)
+            wake = output_clock->next();
         if (display_period && (!wake || next_display < *wake))
             wake = next_display;
+        std::expected<bool, std::string> ready{false};
         if (wake) {
-            const auto delay = std::chrono::ceil<std::chrono::milliseconds>(
-                                   *wake - std::chrono::steady_clock::now())
-                                   .count();
-            timeout = static_cast<int>(
-                std::clamp<std::int64_t>(delay, 0, std::numeric_limits<int>::max()));
+            const auto remaining = *wake - std::chrono::steady_clock::now();
+            ready = channel.wait_ns(remaining > std::chrono::nanoseconds::zero()
+                                        ? remaining
+                                        : std::chrono::nanoseconds::zero());
+        } else {
+            ready = channel.wait(-1);
         }
-        auto ready = channel.wait(timeout);
         if (!ready)
             return std::unexpected(ready.error());
         if (!*ready)
@@ -1059,14 +1150,13 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
             }
             latest_record.reset();
             if (!state.running) {
-                output_period.reset();
-            } else if (!output_period && project && record.wants) {
+                output_clock.reset();
+            } else if (!output_clock && project && record.wants) {
                 const auto canvas = std::ranges::find_if(
                     project->canvases, [&](const auto& c) { return record.wants(c.id); });
                 if (canvas != project->canvases.end() && canvas->fps.valid()) {
-                    output_period = std::chrono::nanoseconds(std::max<std::int64_t>(
-                        1, 1000000000LL * canvas->fps.den / canvas->fps.num));
-                    next_output = std::chrono::steady_clock::now();
+                    output_clock = RationalClock{canvas->fps.num, canvas->fps.den,
+                                                 std::chrono::steady_clock::now(), 0};
                 }
             }
             if (auto sent = send_record_state(state); !sent)
@@ -1155,13 +1245,13 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
         preview_edge = edge;
         preview_pending = true;
 
-        if (output_period && record.wants &&
+        if (output_clock && record.wants &&
             !std::ranges::any_of(project->canvases,
                                  [&](const auto& c) { return record.wants(c.id); })) {
             auto state = record.control(RecordRequest{}, *project);
             state.error = "Output stopped because its canvas was removed." +
                           (state.error.empty() ? std::string{} : " " + state.error);
-            output_period.reset();
+            output_clock.reset();
             latest_record.reset();
             if (auto sent = send_record_state(state); !sent)
                 return sent;

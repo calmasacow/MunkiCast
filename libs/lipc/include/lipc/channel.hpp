@@ -4,6 +4,7 @@
 
 #include "lipc/fd.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -76,6 +77,9 @@ public:
     /// Wait until a message is readable or `timeout_ms` passes. A negative timeout waits
     /// forever. Returns true if `receive()` is now worth calling.
     [[nodiscard]] std::expected<bool, std::string> wait(int timeout_ms) const;
+
+    /// Wait with nanosecond precision using ppoll(). A negative timeout waits forever.
+    [[nodiscard]] std::expected<bool, std::string> wait_ns(std::chrono::nanoseconds timeout) const;
 
     /// Close this end. The peer's next receive reports `PeerGone`.
     void close() { socket_.close(); }
