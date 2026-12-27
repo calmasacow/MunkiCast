@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRectF>
+#include <QSet>
 #include <QUrl>
 
 #include <ldoc/json.hpp>
@@ -175,10 +176,26 @@ Graphics* Graphics::create(QQmlEngine* engine, QJSEngine*) {
 
 Graphics::Graphics(QObject* parent) : QObject(parent) {
     connect(this, &Graphics::changed, this, &Graphics::frameChanged);
+    connect(this, &Graphics::changed, this, &Graphics::stageChanged);
+    connect(this, &Graphics::changed, this, &Graphics::historyChanged);
     connect(this, &Graphics::changed, this, &Graphics::playheadChanged);
     connect(this, &Graphics::changed, this, &Graphics::fieldsChanged);
     // An edit is made to the graphic, not to the performance of it: the stage goes back to it.
     connect(this, &Graphics::changed, this, [this] { rehearse(false); });
+}
+
+void Graphics::invalidateCaches() {
+    graphic_stale_ = true;
+    frame_stale_ = true;
+    stage_script_stale_ = true;
+}
+
+void Graphics::emitAllChanged() {
+    invalidateCaches();
+    font_families_stale_ = true;
+    emit changed();
+    emit fontsChanged();
+    emit scriptChanged();
 }
 
 void Graphics::configure(std::filesystem::path templates) { g_templates = std::move(templates); }
@@ -200,9 +217,12 @@ QVariantMap Graphics::graphic() const {
     const ldoc::GraphicHistory* h = history();
     if (!h)
         return {};
+    if (!graphic_stale_)
+        return graphic_cache_;
     const ldoc::Graphic& g = h->document();
 
     QVariantList layers;
+    layers.reserve(static_cast<qsizetype>(g.layers.size()));
     for (const ldoc::Layer& l : g.layers) {
         QVariantMap channels;
         for (const auto& [name, which] : kChannels)
@@ -219,7 +239,7 @@ QVariantMap Graphics::graphic() const {
         });
     }
 
-    return QVariantMap{
+    graphic_cache_ = QVariantMap{
         {QStringLiteral("id"), to_qt(g.id)},
         {QStringLiteral("name"), QString::fromStdString(g.name)},
         {QStringLiteral("fps"), g.fps.hz()},
@@ -231,16 +251,21 @@ QVariantMap Graphics::graphic() const {
         {QStringLiteral("loop"), static_cast<qlonglong>(g.loop.value_or(-1))},
         {QStringLiteral("layers"), layers},
     };
+    graphic_stale_ = false;
+    return graphic_cache_;
 }
 
 QVariantList Graphics::frame() const {
     const ldoc::GraphicHistory* h = history();
     if (!h)
         return {};
+    if (!frame_stale_)
+        return frame_cache_;
     const ldoc::Graphic& g = h->document();
     const ldoc::Frame at = g.playhead;
 
     QVariantList out;
+    out.reserve(static_cast<qsizetype>(g.layers.size()));
     for (const ldoc::Layer& l : g.layers) {
         // Every channel evaluated at the playhead, which is the whole of what the stage needs
         // to draw. Doing it here rather than in QML keeps one interpolator in the project
@@ -267,7 +292,9 @@ QVariantList Graphics::frame() const {
              l.id == selected_layer_ || std::ranges::contains(also_selected_, l.id)},
         });
     }
-    return out;
+    frame_cache_ = std::move(out);
+    frame_stale_ = false;
+    return frame_cache_;
 }
 
 QString Graphics::stagePage() const {
@@ -289,11 +316,16 @@ QString Graphics::stageScript() const {
     const ldoc::GraphicHistory* h = history();
     if (!h)
         return {};
+    if (!stage_script_stale_)
+        return stage_script_cache_;
     GraphicBundle all = bundle(h->document());
     all.root.fonts.clear();
     for (auto& [id, g] : all.nested)
         g.fonts.clear();
-    return QStringLiteral("showGraphic(%1);").arg(show_arguments(all, h->document().playhead));
+    stage_script_cache_ =
+        QStringLiteral("showGraphic(%1);").arg(show_arguments(all, h->document().playhead));
+    stage_script_stale_ = false;
+    return stage_script_cache_;
 }
 
 QString Graphics::stageFonts() const {
@@ -409,7 +441,7 @@ void Graphics::setProject(const std::filesystem::path& dir) {
     dir_ = dir;
     // A project from another machine, or from a build with an older renderer.
     write_pages();
-    emit changed();
+    emitAllChanged();
     emit listChanged();
     emit selectionChanged();
 }
@@ -498,7 +530,7 @@ void Graphics::removeGraphic() {
     also_selected_.clear();
     bench_.close_graphic(gone);
     document_->runCommand(ldoc::RemoveGraphicRef{gone});
-    emit changed();
+    emitAllChanged();
     emit listChanged();
     emit selectionChanged();
 }
@@ -553,7 +585,7 @@ void Graphics::openGraphic(const QString& id) {
     also_selected_.clear();
     for (const ldoc::GraphicFont& f : history()->document().fonts)
         QFontDatabase::addApplicationFont(QString::fromStdString(f.file));
-    emit changed();
+    emitAllChanged();
     emit listChanged();
     emit selectionChanged();
 }
@@ -573,30 +605,39 @@ void Graphics::save() {
     if (!h || dir_.empty())
         return;
     if (write(*h))
-        write_pages();
-    emit changed();
+        write_pages(open_);
+    emit historyChanged();
 }
 
 void Graphics::saveAll() {
     if (dir_.empty())
         return;
-    bool wrote = false;
+    std::vector<ldoc::Id> saved_ids;
     for (const ldoc::Id& id : bench_.open_graphics())
         if (ldoc::GraphicHistory* h = bench_.graphic(id); h && h->dirty())
-            wrote = write(*h) || wrote;
-    if (!wrote)
+            if (write(*h))
+                saved_ids.push_back(id);
+    if (saved_ids.empty())
         return;
-    write_pages();
-    emit changed();
+    if (saved_ids.size() == 1)
+        write_pages(saved_ids.front());
+    else
+        write_pages();
+    emit historyChanged();
 }
 
-void Graphics::write_pages() {
+void Graphics::write_pages(const ldoc::Id& only) {
     if (dir_.empty() || !document_)
         return;
     // From the files and not from what is being edited: unsaved work does not go on air.
-    const auto saved = [this](const ldoc::Id& id) -> std::optional<ldoc::Graphic> {
+    std::map<ldoc::Id, std::optional<ldoc::Graphic>> loaded_cache;
+    const auto saved = [&](const ldoc::Id& id) -> std::optional<ldoc::Graphic> {
+        if (const auto it = loaded_cache.find(id); it != loaded_cache.end())
+            return it->second;
         auto loaded = ldoc::load_graphic(dir_, id);
-        return loaded ? std::optional{std::move(*loaded)} : std::nullopt;
+        auto res = loaded ? std::optional{std::move(*loaded)} : std::nullopt;
+        loaded_cache.emplace(id, res);
+        return res;
     };
     bool wrote = false;
     for (const ldoc::SubdocRef& ref : document_->projectForBindings().graphics) {
@@ -606,6 +647,8 @@ void Graphics::write_pages() {
         // Where the editor was looking is no reason for a source to load its page again.
         root->playhead = 0;
         GraphicBundle all = bundle_graphic(std::move(*root), saved);
+        if (!only.is_nil() && ref.id != only && !all.nested.contains(only))
+            continue;
         for (auto& [id, g] : all.nested)
             g.playhead = 0;
         embed_files(all, false);
@@ -628,15 +671,29 @@ void Graphics::write_pages() {
         emit published();
 }
 
-bool Graphics::run(const ldoc::GraphicCommand& command, const QString& gesture) {
+bool Graphics::run(const ldoc::GraphicCommand& command, const QString& gesture,
+                   bool transform_only) {
     ldoc::GraphicHistory* h = history();
     if (!h)
         return false;
+    const bool was_undo = h->can_undo();
+    const bool was_redo = h->can_redo();
+    const bool was_dirty = h->dirty();
     const auto applied = gesture.isEmpty() ? h->run(command)
                                            : h->run(command, gesture.toStdString());
     if (!applied) {
         emit notice(QString::fromStdString(applied.error()));
         return false;
+    }
+    invalidateCaches();
+    if (transform_only) {
+        if (rehearsing_)
+            rehearse(false);
+        emit frameChanged();
+        emit stageChanged();
+        if (was_undo != h->can_undo() || was_redo != h->can_redo() || was_dirty != h->dirty())
+            emit historyChanged();
+        return true;
     }
     emit changed();
     emit selectionChanged();
@@ -651,7 +708,7 @@ void Graphics::undo() {
         emit notice(QString::fromStdString(r.error()));
         return;
     }
-    emit changed();
+    emitAllChanged();
     emit selectionChanged();
 }
 
@@ -663,7 +720,7 @@ void Graphics::redo() {
         emit notice(QString::fromStdString(r.error()));
         return;
     }
-    emit changed();
+    emitAllChanged();
     emit selectionChanged();
 }
 
@@ -676,9 +733,13 @@ void Graphics::setPlayhead(int frame) {
     ldoc::GraphicHistory* h = history();
     if (!h)
         return;
+    const ldoc::Frame next = std::clamp<ldoc::Frame>(frame, 0, h->document().duration);
+    if (h->document().playhead == next)
+        return;
     // Not a command, for the same reason the timeline's playhead is not one.
-    const_cast<ldoc::Graphic&>(h->document()).playhead =
-        std::clamp<ldoc::Frame>(frame, 0, h->document().duration);
+    const_cast<ldoc::Graphic&>(h->document()).playhead = next;
+    frame_stale_ = true;
+    stage_script_stale_ = true;
     emit playheadChanged();
     emit frameChanged();
 }
@@ -849,8 +910,10 @@ void Graphics::selectLayers(const QStringList& ids) {
         selected_layer_ = also_selected_.back();
         also_selected_.pop_back();
     }
+    frame_stale_ = true;
+    rehearse(false); // Picking a layer is going back to work on it.
     emit selectionChanged();
-    emit changed();
+    emit frameChanged();
 }
 
 void Graphics::toggleLayer(const QString& id) {
@@ -872,16 +935,18 @@ void Graphics::leadWith(const QString& id) {
 namespace {
 
 /// Give one channel of a layer this value at a frame, if it does not have it already.
-void change_at(std::vector<ldoc::GraphicCommand>& commands, const ldoc::Layer& l,
+/// Returns true if a new keyframe was inserted (so the timeline must rebuild its key rows).
+bool change_at(std::vector<ldoc::GraphicCommand>& commands, const ldoc::Layer& l,
                ldoc::ChannelId which, double value, ldoc::Frame at) {
     const ldoc::Channel& current = *channel_of(l, which);
     // A drag straight across changes x and not y. Writing y anyway would put a keyframe on
     // a channel nobody touched.
     if (current.value_at(at) == value)
-        return;
+        return false;
     // A layer with keyframes changes at the playhead rather than in its constant, because
     // the curve would go on overriding the constant and the drag would appear to do nothing.
     ldoc::Channel next = current;
+    bool inserted = false;
     if (next.keys.empty()) {
         next.constant = value;
     } else {
@@ -891,9 +956,11 @@ void change_at(std::vector<ldoc::GraphicCommand>& commands, const ldoc::Layer& l
         } else {
             const auto after = std::ranges::upper_bound(next.keys, at, {}, &ldoc::Keyframe::at);
             next.keys.insert(after, ldoc::Keyframe{at, value, true});
+            inserted = true;
         }
     }
     commands.push_back(ldoc::SetChannel{l.id, which, std::move(next)});
+    return inserted;
 }
 
 /// The upright box around a layer, which for a turned one is bigger than the layer.
@@ -914,10 +981,13 @@ void Graphics::setAtPlayhead(
     if (!l)
         return;
     std::vector<ldoc::GraphicCommand> commands;
+    bool inserted_key = false;
     for (const auto& [which, value] : values)
-        change_at(commands, *l, which, value, history()->document().playhead);
+        inserted_key =
+            change_at(commands, *l, which, value, history()->document().playhead) || inserted_key;
     if (!commands.empty())
-        run(ldoc::make_graphic_batch(std::move(commands), description.toStdString()), gesture);
+        run(ldoc::make_graphic_batch(std::move(commands), description.toStdString()), gesture,
+            !inserted_key);
 }
 
 void Graphics::setChannelValue(const QString& channel, double value) {
@@ -937,18 +1007,23 @@ void Graphics::moveSelectedLayer(double x, double y) {
     const double dx = x - lead->x.value_at(at), dy = y - lead->y.value_at(at);
     const auto layers = all_selected();
     std::vector<ldoc::GraphicCommand> commands;
+    bool inserted_key = false;
     for (const ldoc::Layer* l : layers) {
         if (l != lead && l->locked)
             continue;
-        change_at(commands, *l, ldoc::ChannelId::X, l == lead ? x : l->x.value_at(at) + dx, at);
-        change_at(commands, *l, ldoc::ChannelId::Y, l == lead ? y : l->y.value_at(at) + dy, at);
+        inserted_key = change_at(commands, *l, ldoc::ChannelId::X,
+                                 l == lead ? x : l->x.value_at(at) + dx, at) ||
+                       inserted_key;
+        inserted_key = change_at(commands, *l, ldoc::ChannelId::Y,
+                                 l == lead ? y : l->y.value_at(at) + dy, at) ||
+                       inserted_key;
     }
     if (commands.empty())
         return;
     const QString what = layers.size() > 1 ? tr("Move %1 layers").arg(layers.size())
                                            : tr("Move '%1'").arg(QString::fromStdString(lead->name));
     run(ldoc::make_graphic_batch(std::move(commands), what.toStdString()),
-        QStringLiteral("layer.move:%1").arg(to_qt(selected_layer_)));
+        QStringLiteral("layer.move:%1").arg(to_qt(selected_layer_)), !inserted_key);
 }
 
 void Graphics::alignSelectedLayers(bool across, int side) {
@@ -1258,22 +1333,29 @@ void Graphics::setFields(const QVariantList& fields) {
 
 void Graphics::setScript(const QString& script) {
     const ldoc::GraphicHistory* h = history();
-    if (h && script.toStdString() != h->document().script)
-        run(ldoc::SetGraphicData{h->document().fields, script.toStdString(),
-                                 h->document().fonts});
+    if (h && script.toStdString() != h->document().script) {
+        if (run(ldoc::SetGraphicData{h->document().fields, script.toStdString(),
+                                     h->document().fonts}))
+            emit scriptChanged();
+    }
 }
 
 QStringList Graphics::fontFamilies() const {
+    if (!font_families_stale_)
+        return font_families_cache_;
     QStringList out;
     if (const ldoc::GraphicHistory* h = history())
         for (const ldoc::GraphicFont& f : h->document().fonts)
             out << QString::fromStdString(f.family);
     out.sort();
     static const QStringList installed = QFontDatabase::families();
+    QSet<QString> seen(out.begin(), out.end());
     for (const QString& family : installed)
-        if (!out.contains(family))
+        if (!seen.contains(family))
             out << family;
-    return out;
+    font_families_cache_ = std::move(out);
+    font_families_stale_ = false;
+    return font_families_cache_;
 }
 
 QString Graphics::addFont(const QString& path) {
@@ -1290,7 +1372,11 @@ QString Graphics::addFont(const QString& path) {
     auto fonts = h->document().fonts;
     if (!std::ranges::contains(fonts, ldoc::GraphicFont{family, path.toStdString()})) {
         fonts.push_back({family, path.toStdString()});
-        run(ldoc::SetGraphicData{h->document().fields, h->document().script, std::move(fonts)});
+        if (run(ldoc::SetGraphicData{h->document().fields, h->document().script,
+                                     std::move(fonts)})) {
+            font_families_stale_ = true;
+            emit fontsChanged();
+        }
     }
     return families.front();
 }

@@ -20,8 +20,16 @@ munkicast_unit_test(test_command          munkicast::ldoc)
 munkicast_unit_test(test_document         munkicast::ldoc)
 munkicast_unit_test(test_subdocument      munkicast::ldoc)
 munkicast_unit_test(test_edits            munkicast::ldoc)
+munkicast_unit_test(test_pool             munkicast::ldoc)
 if(TARGET lcut)
     munkicast_unit_test(test_cut          munkicast::ldoc munkicast::lcut)
+    munkicast_unit_test(test_sync         munkicast::lcut)
+    if(NOT WIN32 AND NOT APPLE)
+        munkicast_unit_test(test_cut_gpu  munkicast::ldoc munkicast::lcut)
+        set_tests_properties(test_cut_gpu PROPERTIES SKIP_RETURN_CODE 77)
+        target_compile_definitions(test_cut_gpu PRIVATE
+            MUNKICAST_TEST_FFMPEG="$<IF:$<BOOL:${MUNKICAST_USE_SYSTEM_FFMPEG}>,ffmpeg,${MUNKICAST_FFMPEG_PREFIX}/bin/ffmpeg>")
+    endif()
     target_compile_definitions(test_cut PRIVATE
         MUNKICAST_TEST_FFMPEG="$<IF:$<BOOL:${MUNKICAST_USE_SYSTEM_FFMPEG}>,ffmpeg,${MUNKICAST_FFMPEG_PREFIX}/bin/ffmpeg>")
 endif()
@@ -138,7 +146,7 @@ add_dependencies(test_obs_import munkicast)
 # needs moc and Qt's Qml module to link. The shell self-check covers everything that needs a
 # running shell; this covers the branches a table of sizes can reach in milliseconds.
 find_package(Qt6 REQUIRED COMPONENTS Gui Qml)
-munkicast_unit_test(test_assetcache       munkicast::ldoc munkicast::lcore Qt6::Gui Qt6::Qml)
+munkicast_unit_test(test_assetcache       munkicast::ldoc munkicast::lcore munkicast::lcut Qt6::Gui Qt6::Qml)
 target_sources(test_assetcache PRIVATE
     ../../apps/munkicast-ui/assetcache.cpp
     ../../apps/munkicast-ui/preferences.cpp)

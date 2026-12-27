@@ -6,11 +6,14 @@ layout(binding=0,rgba16f) uniform image2D target;
 layout(binding=1) uniform sampler2D source;
 layout(binding=2) uniform sampler2D auxiliary;
 layout(push_constant) uniform Push { ivec4 info; vec4 p[4]; } f;
-vec3 linear_rgb(vec3 c) { return mix(pow((c+0.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(0.04045))); }
+// The live compositor keeps its pictures in light; the Edit page keeps its in the gamma they are
+// delivered in, and asks for that when it builds the pipeline.
+layout(constant_id=0) const bool kGamma=false;
+vec3 linear_rgb(vec3 c) { return kGamma ? c : mix(pow((c+0.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(0.04045))); }
 vec3 srgb(vec3 c) { c=max(c,vec3(0)); return mix(1.055*pow(c,vec3(1./2.4))-0.055,c*12.92,lessThanEqual(c,vec3(0.0031308))); }
 vec4 read_pixel(ivec2 pos) {
     vec4 c=texelFetch(source,clamp(pos,ivec2(0),textureSize(source,0)-1),0);
-    if(f.info.y==0)c.rgb=srgb(c.a>0 ? c.rgb/c.a : vec3(0)); return c;
+    if(f.info.y==0){c.rgb=c.a>0 ? c.rgb/c.a : vec3(0);if(!kGamma)c.rgb=srgb(c.rgb);} return c;
 }
 float weight(float d,float ratio,int mode) {
     d=abs(d);

@@ -51,21 +51,21 @@ class Graphics : public QObject {
     /// The page the stage loads once, and the call that brings it up to date. The stage is the
     /// exported page held at the playhead, so it cannot show anything playout would not.
     Q_PROPERTY(QString stagePage READ stagePage CONSTANT)
-    Q_PROPERTY(QString stageScript READ stageScript NOTIFY changed)
+    Q_PROPERTY(QString stageScript READ stageScript NOTIFY stageChanged)
     /// The fonts, apart from the document: they are far bigger, and a drag resends the document.
-    Q_PROPERTY(QString stageFonts READ stageFonts NOTIFY changed)
+    Q_PROPERTY(QString stageFonts READ stageFonts NOTIFY fontsChanged)
     /// The stage is playing the graphic for real, script and all, instead of holding a frame.
     Q_PROPERTY(bool rehearsing READ rehearsing NOTIFY rehearsingChanged)
     /// What the script and the page have complained about since it was last loaded.
     Q_PROPERTY(QStringList problems READ problems NOTIFY problemsChanged)
     Q_PROPERTY(QVariantList fields READ fields NOTIFY fieldsChanged)
-    Q_PROPERTY(QString script READ script NOTIFY changed)
-    Q_PROPERTY(QStringList fontFamilies READ fontFamilies NOTIFY changed)
+    Q_PROPERTY(QString script READ script NOTIFY scriptChanged)
+    Q_PROPERTY(QStringList fontFamilies READ fontFamilies NOTIFY fontsChanged)
     Q_PROPERTY(QVariantList templates READ templates NOTIFY templatesChanged)
-    Q_PROPERTY(QStringList dataFields READ dataFields NOTIFY changed)
-    Q_PROPERTY(bool canUndo READ canUndo NOTIFY changed)
-    Q_PROPERTY(bool canRedo READ canRedo NOTIFY changed)
-    Q_PROPERTY(bool dirty READ dirty NOTIFY changed)
+    Q_PROPERTY(QStringList dataFields READ dataFields NOTIFY fieldsChanged)
+    Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
+    Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
+    Q_PROPERTY(bool dirty READ dirty NOTIFY historyChanged)
 
 public:
     static Graphics* create(QQmlEngine* engine, QJSEngine*);
@@ -192,6 +192,10 @@ public:
 signals:
     void changed();
     void frameChanged();
+    void stageChanged();
+    void fontsChanged();
+    void scriptChanged();
+    void historyChanged();
     void playheadChanged();
     void rehearsingChanged();
     void problemsChanged();
@@ -216,7 +220,10 @@ private:
 
     [[nodiscard]] ldoc::GraphicHistory* history();
     [[nodiscard]] const ldoc::GraphicHistory* history() const;
-    bool run(const ldoc::GraphicCommand& command, const QString& gesture = {});
+    bool run(const ldoc::GraphicCommand& command, const QString& gesture = {},
+             bool transform_only = false);
+    void invalidateCaches();
+    void emitAllChanged();
     void edit_channels(const ldoc::Layer& layer, const QString& channel,
                        const std::function<bool(ldoc::Channel&)>& edit,
                        const QString& description, const QString& gesture = {});
@@ -226,7 +233,8 @@ private:
     [[nodiscard]] GraphicBundle bundle(const ldoc::Graphic& root) const;
     bool write(ldoc::GraphicHistory& h);
     /// Bring the on-air page of every graphic up to date, writing only those that differ.
-    void write_pages();
+    /// When `only` is non-nil, only that graphic and any graphic nesting it are checked.
+    void write_pages(const ldoc::Id& only = {});
     /// Make a graphic, with everything it plays, part of the project and open it.
     QString adopt(GraphicBundle bundle);
     [[nodiscard]] QString values_json() const;
@@ -248,6 +256,14 @@ private:
     QStringList problems_;
     QVariantMap test_values_;
     std::filesystem::path dir_;
+    mutable QVariantMap graphic_cache_;
+    mutable bool graphic_stale_ = true;
+    mutable QVariantList frame_cache_;
+    mutable bool frame_stale_ = true;
+    mutable QString stage_script_cache_;
+    mutable bool stage_script_stale_ = true;
+    mutable QStringList font_families_cache_;
+    mutable bool font_families_stale_ = true;
 };
 
 } // namespace munkicast::ui

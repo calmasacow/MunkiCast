@@ -175,7 +175,8 @@ private:
 
     void paintRuler(QPainter& p);
     void paintLane(QPainter& p, const Lane& lane);
-    void paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& clip);
+    void paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& clip,
+                   const ldoc::Clip* previous_clip);
     void paintPictures(QPainter& p, const ldoc::Clip& clip, const QRectF& body);
     void paintWave(QPainter& p, const ldoc::Clip& clip, const QRectF& body,
                    const QColor& colour);
@@ -219,6 +220,10 @@ private:
     ldoc::Id hovered_;
     QString status_;
     QTimer edge_scroll_;
+    QFont font_10_;
+    QFont font_10_bold_;
+    QFont font_9_bold_;
+    QFont font_8_bold_;
 };
 
 } // namespace munkicast::ui

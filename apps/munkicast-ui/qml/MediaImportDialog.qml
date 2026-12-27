@@ -44,6 +44,14 @@ Item {
         dialog.browse();
     }
 
+    /// The same for files that have been chosen already, copied because that is what was asked.
+    function take(files, binId) {
+        dialog.binId = Media.bins.some(b => b.id === binId) ? binId : "Clips";
+        dialog.files = files;
+        dialog.copyIn = true;
+        dialog.visible = true;
+    }
+
     function browse() {
         const chosen = FileDialog.pickMany(qsTr("Import Media"), "", Media.mediaSuffixes());
         if (chosen.length > 0) {
@@ -55,7 +63,7 @@ Item {
     }
 
     function accept() {
-        Media.importMedia(dialog.files, dialog.binId, dialog.copyIn || dialog.forced);
+        Media.bringIn(dialog.files, dialog.binId, dialog.copyIn || dialog.forced);
         dialog.visible = false;
     }
 

@@ -80,14 +80,14 @@ Item {
                 return;
             dialog.name = clip.name || "";
         } else if (what === "rename-timeline") {
-            dialog.name = Edit.timeline.name || "";
+            dialog.name = Edit.timelineSummary.name || "";
         } else if (what === "compound") {
             dialog.name = qsTr("Compound Clip %1").arg(Edit.timelines.length);
         } else if (what === "attributes") {
             dialog.picked = {};
         } else if (what === "deliver") {
-            dialog.name = Edit.timeline.name || "";
-            dialog.range = Edit.timeline.inPoint >= 0 || Edit.timeline.outPoint >= 0;
+            dialog.name = Edit.timelineSummary.name || "";
+            dialog.range = Edit.timelineSummary.inPoint >= 0 || Edit.timelineSummary.outPoint >= 0;
         }
         dialog.visible = true;
         dialog.forceActiveFocus();

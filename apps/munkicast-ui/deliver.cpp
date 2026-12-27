@@ -5,21 +5,22 @@
 
 #include "editpaint.hpp"
 
-#include <lcut/media.hpp>
-#include <lcut/mix.hpp>
-#include <lcut/render.hpp>
-#include <ldoc/json.hpp>
-
 #include <QFile>
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
-
 #include <algorithm>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <lcut/gpu.hpp>
+#include <lcut/media.hpp>
+#include <lcut/mix.hpp>
+#include <lcut/render.hpp>
+#include <ldoc/json.hpp>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -94,16 +95,15 @@ QByteArray Delivery::json() const {
     for (const auto& [path, t] : nested)
         inside.insert(QString::fromStdString(path),
                       QString::fromStdString(ldoc::timeline_to_json(t)));
-    return QJsonDocument(
-               QJsonObject{{QStringLiteral("timeline"),
-                            QString::fromStdString(ldoc::timeline_to_json(timeline))},
-                           {QStringLiteral("nested"), inside},
-                           {QStringLiteral("format"), format},
-                           {QStringLiteral("width"), width},
-                           {QStringLiteral("height"), height},
-                           {QStringLiteral("in"), qint64(in)},
-                           {QStringLiteral("out"), qint64(out)},
-                           {QStringLiteral("destination"), destination}})
+    return QJsonDocument(QJsonObject{{QStringLiteral("timeline"),
+                                      QString::fromStdString(ldoc::timeline_to_json(timeline))},
+                                     {QStringLiteral("nested"), inside},
+                                     {QStringLiteral("format"), format},
+                                     {QStringLiteral("width"), width},
+                                     {QStringLiteral("height"), height},
+                                     {QStringLiteral("in"), qint64(in)},
+                                     {QStringLiteral("out"), qint64(out)},
+                                     {QStringLiteral("destination"), destination}})
         .toJson(QJsonDocument::Compact);
 }
 
@@ -225,58 +225,91 @@ int run_delivery(int argc, char** argv) {
         }
     }
 
-    QStringList args{"-hide_banner", "-v", "error", "-y"};
-    if (picture)
-        args << "-f" << "rawvideo" << "-pix_fmt" << "rgba" << "-s"
-             << QStringLiteral("%1x%2").arg(w).arg(h) << "-r"
-             << QStringLiteral("%1/%2").arg(t.fps.num).arg(t.fps.den) << "-i" << "pipe:0";
-    args << "-f" << "f32le" << "-ar" << QString::number(kRate) << "-ac" << "2" << "-i" << sound;
-    if (picture)
-        // Said in full. Left to itself ffmpeg makes the colours the way standard definition
-        // did, and labels them with nothing.
-        args << "-vf"
-             << QStringLiteral("scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=%1")
-                    .arg(plan->format == QLatin1String("prores") ? QStringLiteral("yuv422p10le")
-                                                                 : QStringLiteral("yuv420p"))
-             << "-color_primaries" << "bt709" << "-color_trc" << "bt709" << "-colorspace" << "bt709"
-             << "-color_range" << "tv";
-    args << encoder_args(plan->format, plan->destination);
+    const bool prores = plan->format == QLatin1String("prores");
+    // What to leave with, or nothing when the card gave up part way.
+    const auto encode = [&](const std::shared_ptr<lcut::Gpu>& gpu) -> std::optional<int> {
+        lcut::MediaReader reader(gpu);
+        sources.media = [&](const std::string& path, double seconds, int bw, int bh) {
+            return reader.frame(path, seconds, bw, bh);
+        };
+        QStringList args{"-hide_banner", "-v", "error", "-y"};
+        if (picture)
+            args << "-f" << "rawvideo" << "-pix_fmt"
+                 << (!gpu     ? "rgba"
+                     : prores ? "yuv422p10le"
+                              : "nv12")
+                 << "-s" << QStringLiteral("%1x%2").arg(w).arg(h) << "-r"
+                 << QStringLiteral("%1/%2").arg(t.fps.num).arg(t.fps.den) << "-i" << "pipe:0";
+        args << "-f" << "f32le" << "-ar" << QString::number(kRate) << "-ac" << "2" << "-i" << sound;
+        if (picture)
+            // Said in full. Left to itself ffmpeg makes the colours the way standard definition
+            // did, and labels them with nothing.
+            args << "-vf"
+                 << (gpu ? QStringLiteral(
+                               "setparams=range=tv:color_primaries=bt709:color_trc=bt709:"
+                               "colorspace=bt709")
+                         : QStringLiteral("scale=in_range=pc:out_range=tv:out_color_matrix=bt709,"
+                                          "format=%1")
+                               .arg(prores ? QStringLiteral("yuv422p10le")
+                                           : QStringLiteral("yuv420p")))
+                 << "-color_primaries" << "bt709" << "-color_trc" << "bt709" << "-colorspace"
+                 << "bt709"
+                 << "-color_range" << "tv";
+        args << encoder_args(plan->format, plan->destination);
 
-    QProcess encoder;
-    encoder.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-    encoder.start(QStringLiteral("ffmpeg"), args);
-    if (!encoder.waitForStarted(10000))
-        return tidy(fail(QStringLiteral("ffmpeg could not be started")));
+        QProcess encoder;
+        encoder.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        encoder.start(QStringLiteral("ffmpeg"), args);
+        if (!encoder.waitForStarted(10000))
+            return tidy(fail(QStringLiteral("ffmpeg could not be started")));
 
-    if (picture) {
-        const std::vector<char> black(std::size_t(w) * std::size_t(h) * 4, '\0');
-        for (ldoc::Frame at = first; at < end; ++at) {
-            if (g_stop || encoder.state() != QProcess::Running)
-                break;
-            const auto made = lcut::render(t, at, w, h, sources);
-            const char* pixels = made ? reinterpret_cast<const char*>(made->px.data()) : black.data();
-            encoder.write(pixels, qint64(black.size()));
-            // No more than a frame or two waiting: a picture is thirty megabytes at UHD.
-            while (encoder.bytesToWrite() > qint64(black.size()) &&
-                   encoder.state() == QProcess::Running)
-                if (!encoder.waitForBytesWritten(1000) && g_stop)
+        if (picture) {
+            const std::vector<std::uint8_t> black(std::size_t(w) * std::size_t(h) * 4, 0);
+            for (ldoc::Frame at = first; at < end; ++at) {
+                if (g_stop || encoder.state() != QProcess::Running)
                     break;
-            say(double(at + 1 - first) / double(end - first));
+                reader.next_picture();
+                const auto made = lcut::render(t, at, w, h, sources, {.gpu = gpu.get()});
+                const std::span<const std::uint8_t> bytes =
+                    !made ? std::span<const std::uint8_t>(black)
+                    : gpu ? gpu->wire(*made,
+                                      prores ? lcut::Gpu::Wire::Yuv422p10 : lcut::Gpu::Wire::Nv12)
+                          : std::span<const std::uint8_t>(made->px);
+                if (gpu && gpu->failed()) {
+                    encoder.kill();
+                    encoder.waitForFinished(3000);
+                    return std::nullopt;
+                }
+                encoder.write(reinterpret_cast<const char*>(bytes.data()), qint64(bytes.size()));
+                // No more than a frame or two waiting: a picture is thirty megabytes at UHD.
+                while (encoder.bytesToWrite() > qint64(bytes.size()) &&
+                       encoder.state() == QProcess::Running)
+                    if (!encoder.waitForBytesWritten(1000) && g_stop)
+                        break;
+                say(double(at + 1 - first) / double(end - first));
+            }
+            while (encoder.bytesToWrite() > 0 && encoder.state() == QProcess::Running && !g_stop)
+                encoder.waitForBytesWritten(1000);
         }
-        while (encoder.bytesToWrite() > 0 && encoder.state() == QProcess::Running && !g_stop)
-            encoder.waitForBytesWritten(1000);
-    }
-    if (g_stop) {
-        encoder.kill();
-        encoder.waitForFinished(3000);
-        return tidy(2);
-    }
-    encoder.closeWriteChannel();
-    encoder.waitForFinished(-1);
-    const bool good = encoder.exitStatus() == QProcess::NormalExit && encoder.exitCode() == 0;
-    if (good)
-        say(1.0);
-    return tidy(good ? 0 : fail(QStringLiteral("ffmpeg stopped before the end")));
+        if (g_stop) {
+            encoder.kill();
+            encoder.waitForFinished(3000);
+            return tidy(2);
+        }
+        encoder.closeWriteChannel();
+        encoder.waitForFinished(-1);
+        const bool good = encoder.exitStatus() == QProcess::NormalExit && encoder.exitCode() == 0;
+        if (good)
+            say(1.0);
+        return tidy(good ? 0 : fail(QStringLiteral("ffmpeg stopped before the end")));
+    };
+    // The card makes the pictures and turns them into what the encoder takes, a third of the
+    // bytes. If it gives up, the whole of it is done again without.
+    const auto card = picture && w % 4 == 0 && h % 2 == 0 ? lcut::Gpu::open() : nullptr;
+    if (card)
+        if (const auto code = encode(card))
+            return *code;
+    return encode(nullptr).value_or(1);
 }
 
 } // namespace munkicast::ui

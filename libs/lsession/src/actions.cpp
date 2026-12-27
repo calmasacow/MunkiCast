@@ -87,6 +87,28 @@ const std::vector<ActionDef>& catalogue() {
         {"transform.center-v", "Center Vertically", "Editing", Scope::Application,
          ArgumentKind::None, ""},
 
+        // --- the Media page, which also has the Edit page's keys for its Source viewer -----------
+        {"media.rate-1", "Rate 1 Star", "Media Page", Scope::MediaPage, ArgumentKind::None, "1"},
+        {"media.rate-2", "Rate 2 Stars", "Media Page", Scope::MediaPage, ArgumentKind::None, "2"},
+        {"media.rate-3", "Rate 3 Stars", "Media Page", Scope::MediaPage, ArgumentKind::None, "3"},
+        {"media.rate-4", "Rate 4 Stars", "Media Page", Scope::MediaPage, ArgumentKind::None, "4"},
+        {"media.rate-5", "Rate 5 Stars", "Media Page", Scope::MediaPage, ArgumentKind::None, "5"},
+        {"media.rate-0", "Clear Rating", "Media Page", Scope::MediaPage, ArgumentKind::None, "0"},
+        {"media.good", "Good Take", "Media Page", Scope::MediaPage, ArgumentKind::None, "G"},
+        {"media.reject", "Reject", "Media Page", Scope::MediaPage, ArgumentKind::None, "X"},
+        {"media.keywords", "Add Keywords", "Media Page", Scope::MediaPage, ArgumentKind::None, "T"},
+        {"media.previous-clip", "Previous Clip", "Media Page", Scope::MediaPage, ArgumentKind::None, "Up"},
+        {"media.next-clip", "Next Clip", "Media Page", Scope::MediaPage, ArgumentKind::None, "Down"},
+        {"media.marker", "Add Marker", "Media Page", Scope::MediaPage, ArgumentKind::None, "M"},
+        {"media.subclip", "Make Subclip", "Media Page", Scope::MediaPage, ArgumentKind::None, "Alt+B"},
+        {"media.rename", "Rename Clip", "Media Page", Scope::MediaPage, ArgumentKind::None, "F2"},
+        {"media.remove", "Remove From Bin", "Media Page", Scope::MediaPage, ArgumentKind::None, "Delete"},
+        {"media.select-all", "Select All Clips", "Media Page", Scope::MediaPage, ArgumentKind::None, "Ctrl+A"},
+        {"media.deselect", "Deselect All Clips", "Media Page", Scope::MediaPage, ArgumentKind::None, "Ctrl+Shift+A"},
+        {"media.find", "Find Media", "Media Page", Scope::MediaPage, ArgumentKind::None, "Ctrl+F"},
+        {"media.new-bin", "New Bin", "Media Page", Scope::MediaPage, ArgumentKind::None, "Ctrl+Shift+N"},
+        {"media.import", "Import Media", "Media Page", Scope::MediaPage, ArgumentKind::None, "Ctrl+I"},
+
         // --- the workspace, application scope ---------------------------------------------
         //
         // Ctrl+Z belongs to the document (ADR-0021). The layout stack keeps its own binding,
@@ -337,6 +359,7 @@ std::string_view to_string(Scope s) {
     switch (s) {
     case Scope::Application: return "application";
     case Scope::EditPage:    return "edit-page";
+    case Scope::MediaPage:   return "media-page";
     case Scope::Global:      break;
     }
     return "global";
@@ -347,6 +370,8 @@ std::optional<Scope> scope_from_string(std::string_view s) {
         return Scope::Application;
     if (s == "edit-page")
         return Scope::EditPage;
+    if (s == "media-page")
+        return Scope::MediaPage;
     if (s == "global")
         return Scope::Global;
     return std::nullopt;

@@ -7,39 +7,42 @@
 
 #include "assetcache.hpp"
 #include "document.hpp"
+#include "edit.hpp"
+#include "preferences.hpp"
 
 #include <QDateTime>
 #include <QCoreApplication>
 #include <QDir>
+#include <QCryptographicHash>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QUrl>
 
 #include <lcore/ulid.hpp>
+#include <lcut/media.hpp>
 
 #include <algorithm>
+#include <cmath>
 
 namespace munkicast::ui {
 namespace {
 
-/// What the table lists. Anything else in the folder is someone else's file and is not shown,
-/// rather than listed as a row that cannot be played or exported.
-const QStringList& media_suffixes() {
-    static const QStringList kSuffixes{
-        // Video.
-        QStringLiteral("mp4"), QStringLiteral("mov"), QStringLiteral("mkv"),
-        QStringLiteral("webm"), QStringLiteral("avi"), QStringLiteral("flv"),
-        QStringLiteral("m4v"), QStringLiteral("mpg"), QStringLiteral("mpeg"),
-        QStringLiteral("ts"), QStringLiteral("mxf"), QStringLiteral("wmv"),
-        // Audio.
-        QStringLiteral("wav"), QStringLiteral("flac"), QStringLiteral("mp3"),
-        QStringLiteral("aac"), QStringLiteral("m4a"), QStringLiteral("ogg"),
-        QStringLiteral("opus"),
-        // Stills.
-        QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"),
-        QStringLiteral("webp"), QStringLiteral("gif"), QStringLiteral("bmp"),
-        QStringLiteral("tiff"),
-    };
-    return kSuffixes;
+/// What the pool lists. Anything else in the folder is someone else's file and not shown, because
+/// a listed row that cannot be played or exported is worse than a missing one.
+const QStringList& video_suffixes() {
+    static const QStringList k{"mp4", "mov", "mkv", "webm", "avi",  "flv", "m4v",
+                               "mpg", "mpeg", "ts", "mxf",  "wmv", "m2ts", "mts"};
+    return k;
+}
+const QStringList& audio_suffixes() {
+    static const QStringList k{"wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "aif", "aiff"};
+    return k;
+}
+const QStringList& still_suffixes() {
+    static const QStringList k{"png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "tif"};
+    return k;
 }
 
 struct Preset {
@@ -120,61 +123,14 @@ QString human_duration(double seconds) {
 
 } // namespace
 
-/// Runs ffprobe off the UI thread, one file at a time.
-class Media::Prober : public QObject {
-    Q_OBJECT
-
-public slots:
-    void probe(const QString& path) {
-        MediaItem found;
-        found.path = path;
-        found.probed = true;
-
-        const Probe v = probe_asset(path);
-        found.width = v.size.width();
-        found.height = v.size.height();
-        found.duration = v.duration;
-        found.codec = v.codec;
-
-        // The audio stream and the frame rate, which the video probe does not ask for. One more
-        // process rather than a second parser: ffprobe's own output is the format we already
-        // read, and the cost is paid on a worker thread.
-        QProcess audio;
-        audio.start(QStringLiteral("ffprobe"),
-                    {QStringLiteral("-v"), QStringLiteral("error"),
-                     QStringLiteral("-select_streams"), QStringLiteral("a:0"),
-                     QStringLiteral("-show_entries"), QStringLiteral("stream=codec_name"),
-                     QStringLiteral("-of"), QStringLiteral("default=nw=1:nk=1"), path});
-        if (audio.waitForFinished(15000) && audio.exitCode() == 0)
-            found.audioCodec = QString::fromUtf8(audio.readAllStandardOutput()).trimmed();
-
-        QProcess rate;
-        rate.start(QStringLiteral("ffprobe"),
-                   {QStringLiteral("-v"), QStringLiteral("error"),
-                    QStringLiteral("-select_streams"), QStringLiteral("v:0"),
-                    QStringLiteral("-show_entries"), QStringLiteral("stream=r_frame_rate"),
-                    QStringLiteral("-of"), QStringLiteral("default=nw=1:nk=1"), path});
-        if (rate.waitForFinished(15000) && rate.exitCode() == 0) {
-            // "30000/1001", which is the only honest way to write 29.97.
-            const QString text = QString::fromUtf8(rate.readAllStandardOutput()).trimmed();
-            const auto slash = text.indexOf(QLatin1Char('/'));
-            if (slash > 0) {
-                const double num = text.left(slash).toDouble();
-                const double den = text.mid(slash + 1).toDouble();
-                if (den > 0.0)
-                    found.frameRate = num / den;
-            }
-        }
-        emit probed(path, found);
-    }
-
-signals:
-    void probed(const QString& path, const MediaItem& found);
-};
-
 Media* Media::create(QQmlEngine* engine, QJSEngine*) {
     auto* m = new Media;
     if (engine) {
+        if (auto* p = engine->singletonInstance<Preferences*>("MunkiCast", "Preferences")) {
+            m->preferences_ = p;
+            m->proxies_ = p->editPage().value(QStringLiteral("proxies")).toBool();
+            m->auto_advance_ = p->editPage().value(QStringLiteral("autoAdvance"), true).toBool();
+        }
         if (auto* document = engine->singletonInstance<Document*>("MunkiCast", "Document")) {
             // The *project's* directory, not the collection's. The pool is the project's own
             // folders -- Clips, Recordings, Graphics -- and a collection is one show inside
@@ -189,27 +145,58 @@ Media* Media::create(QQmlEngine* engine, QJSEngine*) {
             // started on a bare collection has no project, and then the collection's own
             // folder is the best answer there is.
             connect(document, &Document::projectOpened, m, follow);
+            connect(document, &Document::saving, m, [m] { m->flushSave(true); });
             // Created lazily, so it can miss the signal for a project already open.
             follow();
         }
+        // What is on a timeline has been used. Not at once: a trim is a hundred changes.
+        if (auto* edit = engine->singletonInstance<Edit*>("MunkiCast", "Edit")) {
+            const auto later = [m] {
+                if (!m->rescan_.isActive())
+                    m->rescan_.start();
+            };
+            connect(edit, &Edit::changed, m, later);
+            connect(edit, &Edit::listChanged, m, later);
+            connect(m, &Media::currentChanged, edit, &Edit::openSource);
+            connect(m, &Media::saidChanged, edit, &Edit::refreshSource);
+            connect(m, &Media::optionsChanged, edit, &Edit::refeed);
+            later();
+        }
     }
+    if (qApp)
+        connect(qApp, &QCoreApplication::aboutToQuit, m, [m] { m->flushSave(true); });
     return m;
 }
 
 Media::Media(QObject* parent) : QAbstractListModel(parent) {
-    prober_object_ = new Prober;
-    prober_object_->moveToThread(&prober_);
-    connect(&prober_, &QThread::finished, prober_object_, &QObject::deleteLater);
-    connect(prober_object_, &Prober::probed, this, &Media::applyProbe);
-    prober_.start();
+    // Four lightweight in-process prober threads keep metadata probing fast on large shoots
+    // without spawning external ffprobe processes.
+    for (int i = 0; i < 4; ++i)
+        probe_workers_.emplace_back([this] { runProbeWorker(); });
+    save_thread_ = std::thread([this] { runSaveWorker(); });
+
+    save_timer_.setSingleShot(true);
+    save_timer_.setInterval(80);
+    connect(&save_timer_, &QTimer::timeout, this, &Media::dispatchSave);
 
     // A recording that finishes, or a file dropped into one of the project's folders from a
-    // file manager, appears without being asked for. `binsChanged` as well as the rescan,
-    // because the tile for a bin that is not open still has to show its new count.
-    connect(&watcher_, &QFileSystemWatcher::directoryChanged, this, [this] {
-        scan();
+    // file manager, appears without being asked for. Debounced so a batch copy triggers one
+    // directory scan instead of hundreds.
+    watcher_debounce_.setSingleShot(true);
+    watcher_debounce_.setInterval(120);
+    connect(&watcher_debounce_, &QTimer::timeout, this, [this] {
+        refreshProxies();
+        scan(true, false);
+        invalidateMetaCaches();
         emit binsChanged();
     });
+    connect(&watcher_, &QFileSystemWatcher::directoryChanged, this, [this] {
+        watcher_debounce_.start();
+    });
+    rescan_.setSingleShot(true);
+    rescan_.setInterval(400);
+    // Timeline edits only change clip usage counts, never what files sit on disk.
+    connect(&rescan_, &QTimer::timeout, this, [this] { scan(false, true); });
 }
 
 Media::~Media() {
@@ -217,586 +204,548 @@ Media::~Media() {
         running_->kill();
         running_->waitForFinished(2000);
     }
-    // The prober may be inside an ffprobe run, where `quit()` is not seen until it returns.
-    // `~QThread` aborts the process if its wait times out, so interrupt first and fall back to
-    // terminating rather than taking the whole application down on the way out.
-    prober_.requestInterruption();
-    prober_.quit();
-    if (!prober_.wait(5000))
-        prober_.terminate();
-    prober_.wait(1000);
+    // Flush any coalesced Media.json changes synchronously before tearing down threads so no
+    // operator edit is ever lost on quit.
+    flushSave(true);
+    {
+        const std::scoped_lock lock(save_mutex_);
+        save_stopping_ = true;
+    }
+    save_cv_.notify_all();
+    if (save_thread_.joinable())
+        save_thread_.join();
+
+    probe_stopping_.store(true, std::memory_order_relaxed);
+    probe_cv_.notify_all();
+    for (std::thread& worker : probe_workers_) {
+        if (worker.joinable())
+            worker.join();
+    }
 }
 
 int Media::rowCount(const QModelIndex& parent) const {
-    return parent.isValid() ? 0 : static_cast<int>(items_.size());
+    return parent.isValid() ? 0 : count();
 }
 
 QVariant Media::data(const QModelIndex& index, int role) const {
     if (!index.isValid() || index.row() < 0 || index.row() >= items_.size())
         return {};
     const MediaItem& item = items_[index.row()];
+    const auto note = [&](const char* field) {
+        const auto it = item.said.notes.find(field);
+        return it == item.said.notes.end() ? QString{} : QString::fromStdString(it->second);
+    };
     switch (role) {
-    case PathRole:
-        return item.path;
-    case NameRole:
-        return item.name;
-    case FolderRole:
-        return item.folder;
-    case SizeRole:
-        return human_size(item.bytes);
+    case PathRole:       return item.path;
+    case KeyRole:        return item.key;
+    case NameRole:       return item.name;
+    case FolderRole:     return item.folder;
+    case KindRole:       return item.kind;
+    case SizeRole:       return item.bytes > 0 ? human_size(item.bytes) : QString{};
     case ModifiedRole:
-        return QDateTime::fromSecsSinceEpoch(item.modified).toString(QStringLiteral("yyyy-MM-dd hh:mm"));
-    case DurationRole:
-        return human_duration(item.duration);
+        return item.offline ? QString{}
+                            : QDateTime::fromSecsSinceEpoch(item.modified)
+                                  .toString(QStringLiteral("yyyy-MM-dd hh:mm"));
+    case DurationRole:   return human_duration(item.seconds());
+    case SecondsRole:    return item.probe.seconds;
     case ResolutionRole:
-        return item.width > 0 ? QStringLiteral("%1x%2").arg(item.width).arg(item.height)
-                              : QString{};
-    case CodecRole:
-        return item.codec;
-    case ProbedRole:
-        return item.probed;
-    default:
-        return {};
+        return item.probe.width > 0
+                   ? QStringLiteral("%1x%2").arg(item.probe.width).arg(item.probe.height)
+                   : QString{};
+    case FpsRole:
+        return item.probe.fps > 0.0 ? QString::number(std::round(item.probe.fps * 1000) / 1000)
+                                    : QString{};
+    case CodecRole:      return item.probe.codec;
+    case AudioCodecRole: return item.probe.audioCodec;
+    case TimecodeRole:   return item.probe.timecode;
+    case ProbedRole:     return item.probed;
+    case PickedRole:     return picked_.contains(item.key);
+    case OfflineRole:    return item.offline;
+    case UsedRole:       return item.used;
+    case RatingRole:     return item.said.rating;
+    case GoodRole:       return item.said.good;
+    case RejectedRole:   return item.said.rejected;
+    case ColorRole:      return item.said.color;
+    case KeywordsRole: {
+        QStringList words;
+        for (const std::string& w : item.said.keywords)
+            words << QString::fromStdString(w);
+        return words.join(QStringLiteral(", "));
+    }
+    case SubclipRole:    return item.said.subclip();
+    case MarkedRole:     return item.said.in.has_value() || item.said.out.has_value();
+    case SyncedRole:     return !item.said.sound.empty();
+    case ProxyRole:      return !proxyOf(item.path).isEmpty();
+    case DescriptionRole: return note("description");
+    case CommentsRole:   return note("comments");
+    case SceneRole:      return note("scene");
+    case ShotRole:       return note("shot");
+    case TakeRole:       return note("take");
+    case CameraRole:     return note("camera");
+    case InRole:         return item.said.in.value_or(0.0);
+    case OutRole:        return item.said.out.value_or(item.probe.seconds);
+    default:             return {};
     }
 }
 
 QHash<int, QByteArray> Media::roleNames() const {
     return {
-        {PathRole, "path"},         {NameRole, "name"},     {FolderRole, "folder"},
-        {SizeRole, "size"},         {ModifiedRole, "modified"}, {DurationRole, "duration"},
-        {ResolutionRole, "resolution"}, {CodecRole, "codec"},   {ProbedRole, "probed"},
+        {PathRole, "path"},         {KeyRole, "key"},           {NameRole, "name"},
+        {FolderRole, "folder"},     {KindRole, "kind"},         {SizeRole, "size"},
+        {ModifiedRole, "modified"}, {DurationRole, "duration"}, {SecondsRole, "seconds"},
+        {ResolutionRole, "resolution"}, {FpsRole, "fps"},       {CodecRole, "codec"},
+        {AudioCodecRole, "audioCodec"}, {TimecodeRole, "timecode"}, {ProbedRole, "probed"},
+        {PickedRole, "picked"},     {OfflineRole, "offline"},   {UsedRole, "used"},
+        {RatingRole, "rating"},     {GoodRole, "good"},         {RejectedRole, "rejected"},
+        {ColorRole, "clipColor"},   {KeywordsRole, "keywords"}, {SubclipRole, "subclip"},
+        {MarkedRole, "marked"},     {SyncedRole, "synced"},     {ProxyRole, "proxy"},
+        {DescriptionRole, "description"}, {CommentsRole, "comments"}, {SceneRole, "scene"},
+        {ShotRole, "shot"},         {TakeRole, "take"},         {CameraRole, "camera"},
+        {InRole, "inSeconds"},      {OutRole, "outSeconds"},
     };
 }
 
 void Media::setProjectDirectory(const QString& dir) {
+    if (dir == projectDir_ && !dir.isEmpty()) {
+        refresh();
+        return;
+    }
+    // Persist any pending changes for the outgoing project before switching away.
+    flushSave(true);
+    ++project_gen_;
+    {
+        const std::scoped_lock lock(probe_mutex_);
+        probe_queue_.clear();
+        probe_done_.clear();
+    }
+    probe_queued_.clear();
     projectDir_ = dir;
-    // Straight to Recordings: on the Media tab, the overwhelmingly common errand is "play back
-    // what I just recorded".
-    openFolder(dir.isEmpty() ? QString{} : QStringLiteral("Recordings"));
     // The pool starts at its root: a new project's first sight of the pool is its bins.
     open_bin_.clear();
-    bin_items_.clear();
-    emit folderChanged();
+    closed_.clear();
+    filter_.clear();
+    rules_.clear();
+    picked_.clear();
+    syncing_.clear();
+    used_.clear();
+    counts_.clear();
+    disk_files_.clear();
+    disk_index_.clear();
+    folder_of_.clear();
+    keys_for_path_.clear();
+    proxy_cache_.clear();
+    existing_proxies_.clear();
+    proxies_scanned_ = false;
+    invalidateMetaCaches();
+    setWorking({});
+    setCurrent({});
+    loadPool();
+    refreshProxies();
+    scan(true, true);
+    emit filterChanged();
     // The pool is a different project's now, so every bin in it changed. Without this the
-    // Media Pool panel kept whatever list it last read -- which, on a shell that opened a
+    // Media Pool panel kept whatever list it last read -- which, on a shell that opened its
     // project after the panel was built, was no list at all.
+    invalidateMetaCaches();
     emit binsChanged();
+    emit selectedChanged();
 }
 
-bool Media::hasProject() const {
-    return !projectDir_.isEmpty();
-}
-
-QVariantList Media::projectFolders() const {
-    QVariantList rows;
-    if (projectDir_.isEmpty())
-        return rows;
-    // The same names `ldoc::working_folders()` creates, in the same order. Written here as the
-    // operator sees them rather than read back from the library, because this list is also what
-    // the tree labels and one of them (Exports) is where this panel writes.
-    for (const QString& name : {QStringLiteral("Recordings"), QStringLiteral("Clips"),
-                                QStringLiteral("SourceMedia"), QStringLiteral("Graphics"),
-                                QStringLiteral("Exports"), QStringLiteral("CacheMedia")}) {
-        const QString path = QDir(projectDir_).filePath(name);
-        // How many files are in it, for the tile to say so. A count, not a listing: the tile
-        // shows a number and opening the folder is what produces the rows.
-        const QDir dir(path);
-        const int items =
-            dir.exists() ? static_cast<int>(dir.entryList(QDir::Files | QDir::NoDotAndDotDot)
-                                                .size())
-                         : 0;
-        rows.append(QVariantMap{{QStringLiteral("name"), name},
-                                {QStringLiteral("path"), path},
-                                {QStringLiteral("items"), items},
-                                {QStringLiteral("exists"), QFileInfo::exists(path)},
-                                {QStringLiteral("current"), path == folder_}});
-    }
-    return rows;
-}
-
-QString Media::folderLabel() const {
-    if (folder_.isEmpty())
+QString Media::kindOf(const QString& path) {
+    const qsizetype slash = std::max(path.lastIndexOf(QLatin1Char('/')),
+                                     path.lastIndexOf(QLatin1Char('\\')));
+    const qsizetype dot = path.lastIndexOf(QLatin1Char('.'));
+    if (dot <= slash + 1 || dot + 1 >= path.size())
         return {};
-    if (!projectDir_.isEmpty() && folder_.startsWith(projectDir_)) {
-        const QString relative = QDir(projectDir_).relativeFilePath(folder_);
-        if (!relative.startsWith(QLatin1String("..")))
-            return relative;
-    }
-    return folder_;
+    const QString suffix = path.mid(dot + 1).toLower();
+    return video_suffixes().contains(suffix)   ? QStringLiteral("video")
+           : audio_suffixes().contains(suffix) ? QStringLiteral("audio")
+           : still_suffixes().contains(suffix) ? QStringLiteral("still")
+                                               : QString{};
 }
 
-void Media::openFolder(const QString& pathOrName) {
-    QString path = pathOrName;
-    if (!path.isEmpty() && !QDir::isAbsolutePath(path) && !projectDir_.isEmpty())
-        path = QDir(projectDir_).filePath(path);
-    folder_ = path;
-    // One folder on screen, shared with the pool: browsing a system folder elsewhere is
-    // opening its bin, and anything else leaves no bin open rather than one whose name
-    // disagrees with the files listed.
-    bin_items_.clear();
-    open_bin_.clear();
-    for (const std::string& name : ldoc::system_bin_folders()) {
-        const QString folder = QString::fromStdString(name);
-        if (!projectDir_.isEmpty() && path == QDir(projectDir_).filePath(folder))
-            open_bin_ = folder;
-    }
-    scan();
-    emit folderChanged();
-    emit binsChanged();
-}
-
-void Media::closeBin() {
-    if (open_bin_.isEmpty())
-        return;
-    open_bin_.clear();
-    emit binsChanged();
+QStringList Media::mediaSuffixes() const {
+    return video_suffixes() + audio_suffixes() + still_suffixes();
 }
 
 void Media::refresh() {
-    scan();
+    refreshProxies();
+    scan(true, true);
 }
 
-// ---- bins -------------------------------------------------------------------------------
-
-std::vector<ldoc::Bin> Media::loadBins() const {
-    if (projectDir_.isEmpty())
-        return {};
-    const auto manifest = ldoc::load_manifest(std::filesystem::path(projectDir_.toStdString()));
-    return manifest ? ldoc::project_bins(*manifest) : std::vector<ldoc::Bin>{};
-}
-
-bool Media::saveBins(const std::vector<ldoc::Bin>& bins) {
-    if (projectDir_.isEmpty())
-        return false;
-    const std::filesystem::path dir{projectDir_.toStdString()};
-    auto manifest = ldoc::load_manifest(dir);
-    if (!manifest) {
-        emit notice(QString::fromStdString(manifest.error()));
-        return false;
-    }
-    // Only the operator's bins are written. A system bin has no state to save -- it is the
-    // folder -- and storing one would be storing a fact that could then disagree with the tree.
-    manifest->bins.clear();
-    for (const ldoc::Bin& bin : bins) {
-        if (!bin.system())
-            manifest->bins.push_back(bin);
-    }
-    if (const auto written = ldoc::save_manifest(dir, *manifest); !written) {
-        emit notice(QString::fromStdString(written.error()));
-        return false;
-    }
-    return true;
-}
-
-QVariantList Media::bins() const {
-    QVariantList out;
-    for (const ldoc::Bin& bin : loadBins()) {
-        const QString id = QString::fromStdString(bin.id.to_string());
-        // A system bin's id is its folder name: it has no stored id, and the folder is what
-        // identifies it.
-        const QString key = bin.system() ? QString::fromStdString(bin.folder) : id;
-        int items = 0;
-        if (bin.system()) {
-            QDir dir(QDir(projectDir_).filePath(QString::fromStdString(bin.folder)));
-            for (const QFileInfo& info : dir.entryInfoList(QDir::Files | QDir::Readable)) {
-                if (media_suffixes().contains(info.suffix().toLower()))
-                    ++items;
-            }
-        } else {
-            items = static_cast<int>(bin.items.size());
-        }
-        out.append(QVariantMap{{QStringLiteral("id"), key},
-                               {QStringLiteral("name"), QString::fromStdString(bin.name)},
-                               {QStringLiteral("system"), bin.system()},
-                               {QStringLiteral("items"), items},
-                               {QStringLiteral("current"), key == open_bin_}});
-    }
-    return out;
-}
-
-void Media::openBinById(const QString& id) {
-    for (const ldoc::Bin& bin : loadBins()) {
-        const QString key = bin.system() ? QString::fromStdString(bin.folder)
-                                         : QString::fromStdString(bin.id.to_string());
-        if (key != id)
-            continue;
-        open_bin_ = key;
-        bin_items_.clear();
-        if (bin.system()) {
-            // A folder, so the watcher follows it and anything dropped in there appears.
-            folder_ = QDir(projectDir_).filePath(QString::fromStdString(bin.folder));
-        } else {
-            folder_.clear();
-            for (const std::string& path : bin.items)
-                bin_items_.append(QString::fromStdString(path));
-        }
-        scan();
-        emit folderChanged();
-        emit binsChanged();
-        return;
-    }
-}
-
-QString Media::createBin(const QString& name) {
-    const QString clean = name.trimmed();
-    if (clean.isEmpty()) {
-        emit notice(tr("A bin needs a name."));
-        return {};
-    }
-    if (projectDir_.isEmpty()) {
-        emit notice(tr("Open a project first."));
-        return {};
-    }
-    auto bins = loadBins();
-    for (const ldoc::Bin& bin : bins) {
-        if (QString::fromStdString(bin.name).compare(clean, Qt::CaseInsensitive) == 0) {
-            emit notice(tr("There is already a bin called '%1'.").arg(clean));
-            return {};
-        }
-    }
-    ldoc::Bin made;
-    made.id = ldoc::Id::generate();
-    made.name = clean.toStdString();
-    bins.push_back(made);
-    if (!saveBins(bins))
-        return {};
-    emit binsChanged();
-    return QString::fromStdString(made.id.to_string());
-}
-
-bool Media::renameBin(const QString& id, const QString& name) {
-    const QString clean = name.trimmed();
-    if (clean.isEmpty()) {
-        emit notice(tr("A bin needs a name."));
-        return false;
-    }
-    auto bins = loadBins();
-    bool hit = false;
-    for (ldoc::Bin& bin : bins) {
-        if (QString::fromStdString(bin.id.to_string()) != id)
-            continue;
-        if (bin.system()) {
-            emit notice(tr("'%1' is one of the project's own folders and keeps its name.")
-                            .arg(QString::fromStdString(bin.name)));
-            return false;
-        }
-        bin.name = clean.toStdString();
-        hit = true;
-    }
-    if (!hit || !saveBins(bins))
-        return false;
-    emit binsChanged();
-    return true;
-}
-
-bool Media::removeBin(const QString& id) {
-    auto bins = loadBins();
-    std::vector<ldoc::Bin> kept;
-    bool found = false;
-    for (const ldoc::Bin& bin : bins) {
-        if (QString::fromStdString(bin.id.to_string()) == id && !bin.system()) {
-            found = true;
-            continue;
-        }
-        if (QString::fromStdString(bin.folder) == id) {
-            emit notice(tr("'%1' is one of the project's own folders and cannot be removed "
-                           "from the pool.")
-                            .arg(QString::fromStdString(bin.name)));
-            return false;
-        }
-        kept.push_back(bin);
-    }
-    if (!found || !saveBins(kept))
-        return false;
-    // Removing a bin does not touch the files it referenced: a bin is an arrangement, and
-    // deleting someone's media because they tidied up their pool would be unforgivable.
-    if (open_bin_ == id) {
-        open_bin_.clear();
-        bin_items_.clear();
-        folder_.clear();
-        scan();
-        emit folderChanged();
-    }
-    emit binsChanged();
-    return true;
-}
-
-QStringList Media::mediaSuffixes() const { return media_suffixes(); }
-
-int Media::importMedia(const QStringList& paths, const QString& binId, bool copy) {
-    if (paths.isEmpty())
-        return 0;
-    if (projectDir_.isEmpty()) {
-        emit notice(tr("Open a project first."));
-        return 0;
-    }
-
-    auto bins = loadBins();
-    ldoc::Bin* target = nullptr;
-    for (ldoc::Bin& bin : bins) {
-        const QString key = bin.system() ? QString::fromStdString(bin.folder)
-                                         : QString::fromStdString(bin.id.to_string());
-        if (key == binId)
-            target = &bin;
-    }
-    if (!target) {
-        emit notice(tr("Choose a bin to import into."));
-        return 0;
-    }
-
-    const QDir sourceMedia(QDir(projectDir_).filePath(QStringLiteral("SourceMedia")));
-    const QDir systemFolder(target->system()
-                                ? QDir(projectDir_).filePath(
-                                      QString::fromStdString(target->folder))
-                                : QDir{});
-
-    int brought = 0;
-    for (const QString& path : paths) {
-        const QFileInfo info(path);
-        if (!info.isFile() || !info.isReadable()) {
-            emit notice(tr("Could not read %1.").arg(path));
-            continue;
-        }
-        if (!media_suffixes().contains(info.suffix().toLower())) {
-            emit notice(tr("%1 is not a kind of media this build reads.").arg(info.fileName()));
-            continue;
-        }
-
-        QString landed = info.absoluteFilePath();
-        // Into a system bin, a copy has to land in *that* folder, or the bin -- which is the
-        // folder -- would not show what was just imported into it.
-        const QDir into = target->system() ? systemFolder : sourceMedia;
-        if (copy || target->system()) {
-            if (!QDir().mkpath(into.absolutePath())) {
-                emit notice(tr("Could not make %1.").arg(into.absolutePath()));
-                continue;
-            }
-            QString name = info.fileName();
-            // Never overwrite: a file already there is someone's, and an import is not a
-            // reason to lose it.
-            for (int n = 2; into.exists(name); ++n) {
-                name = QStringLiteral("%1 (%2).%3")
-                           .arg(info.completeBaseName())
-                           .arg(n)
-                           .arg(info.suffix());
-            }
-            const QString destination = into.filePath(name);
-            if (info.absoluteFilePath() != destination &&
-                !QFile::copy(info.absoluteFilePath(), destination)) {
-                emit notice(tr("Could not copy %1.").arg(info.fileName()));
-                continue;
-            }
-            landed = destination;
-        }
-
-        if (!target->system()) {
-            const std::string held = landed.toStdString();
-            if (std::find(target->items.begin(), target->items.end(), held) ==
-                target->items.end()) {
-                target->items.push_back(held);
-            }
-        }
-        ++brought;
-    }
-
-    if (brought > 0) {
-        if (!target->system() && !saveBins(bins))
-            return 0;
-        // A system bin is its folder, so the watcher has already seen the copies; an ordinary
-        // one needs the view rebuilt from the list that just changed.
-        if (open_bin_ == binId)
-            openBinById(binId);
-        else
-            scan();
-        emit binsChanged();
-        emit notice(tr("Imported %n file(s).", nullptr, brought));
-    }
-    return brought;
-}
-
-void Media::setFilter(const QString& text) {
-    if (filter_ == text)
-        return;
-    filter_ = text;
-    emit filterChanged();
-    scan();
-}
-
-void Media::scan() {
-    // The watcher follows the folder on screen, and the system bins' folders whether they are
-    // on screen or not. Those three are the project's own, and a file copied into one of them
-    // is in the pool by definition -- so their counts have to move when it lands, not when
-    // somebody happens to open the bin. It is three directories, not a tree.
-    if (!watcher_.directories().isEmpty())
-        watcher_.removePaths(watcher_.directories());
-    if (!projectDir_.isEmpty()) {
-        for (const std::string& name : ldoc::system_bin_folders()) {
-            const QString path = QDir(projectDir_).filePath(QString::fromStdString(name));
-            if (QFileInfo(path).isDir())
-                watcher_.addPath(path);
-        }
-    }
-
-    QVector<MediaItem> found;
-    if (!folder_.isEmpty() && QFileInfo(folder_).isDir()) {
-        watcher_.addPath(folder_);
-        QDir dir(folder_);
-        const auto entries = dir.entryInfoList(QDir::Files | QDir::Readable, QDir::Time);
-        for (const QFileInfo& info : entries) {
-            if (!media_suffixes().contains(info.suffix().toLower()))
-                continue;
-            if (!filter_.isEmpty() &&
-                !info.fileName().contains(filter_, Qt::CaseInsensitive))
-                continue;
-            MediaItem item;
-            item.path = info.absoluteFilePath();
-            item.name = info.fileName();
-            item.folder = dir.dirName();
-            item.bytes = info.size();
-            item.modified = info.lastModified().toSecsSinceEpoch();
-            found.push_back(std::move(item));
-        }
-    } else if (!bin_items_.isEmpty()) {
-        // A bin the operator made: named files, wherever they are. One that has gone missing
-        // is left out rather than shown as a row that cannot be played -- the bin still holds
-        // it, so plugging the drive back in brings it back.
-        for (const QString& path : bin_items_) {
-            const QFileInfo info(path);
-            if (!info.isFile() || !info.isReadable())
-                continue;
-            if (!filter_.isEmpty() && !info.fileName().contains(filter_, Qt::CaseInsensitive))
-                continue;
-            MediaItem item;
-            item.path = info.absoluteFilePath();
-            item.name = info.fileName();
-            item.folder = info.dir().dirName();
-            item.bytes = info.size();
-            item.modified = info.lastModified().toSecsSinceEpoch();
-            found.push_back(std::move(item));
-        }
-    }
-
-    // Probe results already in hand are kept across a rescan, so a watcher firing on an
-    // unrelated write does not blank the detail the table has already filled in.
-    QHash<QString, MediaItem> known;
-    for (const MediaItem& item : items_) {
-        if (item.probed)
-            known.insert(item.path, item);
-    }
-
-    const QString was_selected = selected_ >= 0 && selected_ < items_.size()
-                                     ? items_[selected_].path
-                                     : QString{};
-
-    beginResetModel();
-    items_ = std::move(found);
-    for (MediaItem& item : items_) {
-        const auto it = known.constFind(item.path);
-        if (it == known.constEnd())
-            continue;
-        // Only when the file is unchanged: same size and same mtime. A recording still being
-        // written grows, and its old duration would be a lie the table kept repeating.
-        if (it->bytes == item.bytes && it->modified == item.modified) {
-            const qint64 bytes = item.bytes;
-            const qint64 modified = item.modified;
-            item = *it;
-            item.bytes = bytes;
-            item.modified = modified;
-        }
-    }
-    endResetModel();
-    emit countChanged();
-
-    // Keep the selection on the same file where it survived the rescan.
-    selected_ = -1;
-    if (!was_selected.isEmpty()) {
-        for (int i = 0; i < items_.size(); ++i) {
-            if (items_[i].path == was_selected) {
-                selected_ = i;
-                break;
-            }
-        }
-    }
-    emit selectedChanged();
-
-    probing_ = -1;
-    probeNext();
+const MediaProbe* Media::knownProbe(const QString& path) const {
+    const auto it = seen_.constFind(path);
+    return it != seen_.constEnd() && it->probed ? &it->probe : nullptr;
 }
 
 void Media::probeNext() {
-    if (probe_in_flight_)
+    std::vector<ProbeRequest> batch;
+    const auto enqueue = [&](const MediaItem& item) {
+        if (item.probed || item.offline || item.path.isEmpty() || probe_queued_.contains(item.path))
+            return;
+        probe_queued_.insert(item.path);
+        seen_[item.path] = {item.bytes, item.modified, false, {}};
+        batch.push_back({item.path, item.bytes, item.modified, project_gen_});
+    };
+    // What is on screen first, and then everything else: a smart bin asks about all of it.
+    for (const MediaItem& item : std::as_const(items_))
+        enqueue(item);
+    for (const QString& key : std::as_const(order_))
+        if (const auto it = all_.constFind(key); it != all_.constEnd())
+            enqueue(*it);
+    if (batch.empty())
         return;
-    for (int i = 0; i < items_.size(); ++i) {
-        if (items_[i].probed)
-            continue;
-        probing_ = i;
-        probe_in_flight_ = true;
-        QMetaObject::invokeMethod(prober_object_, "probe", Qt::QueuedConnection,
-                                  Q_ARG(QString, items_[i].path));
-        return;
+    {
+        const std::scoped_lock lock(probe_mutex_);
+        // Workers pop from the back, so append in reverse priority order.
+        for (auto it = batch.rbegin(); it != batch.rend(); ++it)
+            probe_queue_.push_back(std::move(*it));
     }
-    probing_ = -1;
+    probe_cv_.notify_all();
 }
 
-void Media::applyProbe(const QString& path, const MediaItem& found) {
-    probe_in_flight_ = false;
-    for (int i = 0; i < items_.size(); ++i) {
-        if (items_[i].path != path)
-            continue;
-        // Only the probed fields: the row's size and mtime came from the directory and are
-        // newer than whatever the prober was told.
-        items_[i].probed = true;
-        items_[i].width = found.width;
-        items_[i].height = found.height;
-        items_[i].duration = found.duration;
-        items_[i].codec = found.codec;
-        items_[i].audioCodec = found.audioCodec;
-        items_[i].frameRate = found.frameRate;
-        const QModelIndex changed = index(i);
-        emit dataChanged(changed, changed);
-        if (i == selected_)
-            emit selectedChanged();
-        break;
+void Media::runProbeWorker() {
+    for (;;) {
+        ProbeRequest req;
+        {
+            std::unique_lock lock(probe_mutex_);
+            probe_cv_.wait(lock, [this] {
+                return probe_stopping_.load(std::memory_order_relaxed) || !probe_queue_.empty();
+            });
+            if (probe_stopping_.load(std::memory_order_relaxed))
+                return;
+            req = std::move(probe_queue_.back());
+            probe_queue_.pop_back();
+            ++probe_active_;
+        }
+
+        const lcut::ProbeInfo info = lcut::probe(req.path.toStdString());
+        MediaProbe found;
+        if (!info.codec.empty() || !info.audio_codec.empty() || info.seconds > 0.0) {
+            found.width = info.width;
+            found.height = info.height;
+            found.seconds = info.seconds;
+            found.fps = info.fps;
+            found.codec = QString::fromStdString(info.codec);
+            found.audioCodec = QString::fromStdString(info.audio_codec);
+            found.channels = info.channels;
+            found.sampleRate = info.sample_rate;
+            found.timecode = QString::fromStdString(info.timecode);
+            found.shot = QString::fromStdString(info.shot);
+            if (Media::kindOf(req.path) == QLatin1String("still"))
+                found.seconds = found.fps = 0.0;
+        }
+
+        bool schedule = false;
+        {
+            const std::scoped_lock lock(probe_mutex_);
+            --probe_active_;
+            probe_done_.push_back(
+                {std::move(req.path), req.bytes, req.modified, std::move(found), req.gen});
+            if (!probe_delivery_scheduled_) {
+                probe_delivery_scheduled_ = true;
+                schedule = true;
+            }
+        }
+        if (schedule && !probe_stopping_.load(std::memory_order_relaxed)) {
+            QMetaObject::invokeMethod(this, &Media::applyPendingProbes, Qt::QueuedConnection);
+        }
     }
-    probeNext();
 }
 
-void Media::setSelected(int row) {
-    const int clamped = row >= 0 && row < items_.size() ? row : -1;
-    if (clamped == selected_)
+void Media::applyPendingProbes() {
+    std::vector<ProbeResult> batch;
+    bool all_idle = false;
+    {
+        const std::scoped_lock lock(probe_mutex_);
+        batch.swap(probe_done_);
+        probe_delivery_scheduled_ = false;
+        all_idle = probe_queue_.empty() && probe_active_ == 0;
+    }
+    if (batch.empty())
         return;
-    selected_ = clamped;
-    emit selectedChanged();
+
+    bool selected_touched = false;
+    int first_changed = count();
+    int last_changed = -1;
+    int changed_count = 0;
+    QVector<int> changed_rows;
+    changed_rows.reserve(int(batch.size()));
+
+    for (const ProbeResult& res : batch) {
+        if (res.gen != project_gen_)
+            continue;
+        probe_queued_.remove(res.path);
+        Seen& seen = seen_[res.path];
+        seen.bytes = res.bytes;
+        seen.modified = res.modified;
+        seen.probed = true;
+        seen.probe = res.found;
+
+        const auto keys_it = keys_for_path_.constFind(res.path);
+        if (keys_it == keys_for_path_.constEnd())
+            continue;
+        for (const QString& key : *keys_it) {
+            if (const auto all_it = all_.find(key);
+                all_it != all_.end() && all_it->bytes == res.bytes &&
+                all_it->modified == res.modified) {
+                all_it->probed = true;
+                all_it->probe = res.found;
+            }
+            if (const auto row_it = row_of_key_.constFind(key); row_it != row_of_key_.constEnd()) {
+                const int row = *row_it;
+                if (row >= 0 && row < items_.size() && items_[row].bytes == res.bytes &&
+                    items_[row].modified == res.modified) {
+                    items_[row].probed = true;
+                    items_[row].probe = res.found;
+                    first_changed = std::min(first_changed, row);
+                    last_changed = std::max(last_changed, row);
+                    ++changed_count;
+                    if (changed_rows.size() <= 16)
+                        changed_rows.push_back(row);
+                    if (key == current_)
+                        selected_touched = true;
+                }
+            }
+        }
+    }
+
+    if (changed_count > 0) {
+        if (changed_rows.size() <= 16) {
+            for (const int row : std::as_const(changed_rows))
+                emit dataChanged(index(row), index(row));
+        } else {
+            emit dataChanged(index(first_changed), index(last_changed));
+        }
+    }
+    if (selected_touched)
+        emit selectedChanged();
+
+    // The bins that ask how long or how big are filled again once probing finishes, without
+    // re-reading the disk.
+    if (all_idle)
+        rebuildView(true);
 }
 
 QVariantMap Media::selectedItem() const {
-    if (selected_ < 0 || selected_ >= items_.size())
+    const auto it = all_.constFind(current_);
+    if (it == all_.constEnd())
         return {};
-    const MediaItem& item = items_[selected_];
+    const MediaItem& item = *it;
+    const QFileInfo sound(soundOf(item.key));
     return QVariantMap{
+        {QStringLiteral("key"), item.key},
         {QStringLiteral("path"), item.path},
         {QStringLiteral("name"), item.name},
+        {QStringLiteral("file"), QFileInfo(item.path).fileName()},
         {QStringLiteral("folder"), item.folder},
-        {QStringLiteral("size"), human_size(item.bytes)},
+        {QStringLiteral("kind"), item.kind},
+        {QStringLiteral("offline"), item.offline},
+        {QStringLiteral("used"), item.used},
+        {QStringLiteral("subclip"), item.said.subclip()},
+        {QStringLiteral("size"), item.bytes > 0 ? human_size(item.bytes) : QString{}},
         {QStringLiteral("modified"),
-         QDateTime::fromSecsSinceEpoch(item.modified).toString(QStringLiteral("yyyy-MM-dd hh:mm:ss"))},
-        {QStringLiteral("duration"), human_duration(item.duration)},
-        {QStringLiteral("seconds"), item.duration},
+         item.offline ? QString{}
+                      : QDateTime::fromSecsSinceEpoch(item.modified)
+                            .toString(QStringLiteral("yyyy-MM-dd hh:mm:ss"))},
+        {QStringLiteral("shot"), QDateTime::fromString(item.probe.shot, Qt::ISODateWithMs)
+                                     .toLocalTime()
+                                     .toString(QStringLiteral("yyyy-MM-dd hh:mm:ss"))},
+        {QStringLiteral("timecode"), item.probe.timecode},
+        {QStringLiteral("duration"), human_duration(item.seconds())},
+        {QStringLiteral("seconds"), item.probe.seconds},
         {QStringLiteral("resolution"),
-         item.width > 0 ? QStringLiteral("%1x%2").arg(item.width).arg(item.height) : QString{}},
-        {QStringLiteral("codec"), item.codec},
-        {QStringLiteral("audioCodec"), item.audioCodec},
+         item.probe.width > 0
+             ? QStringLiteral("%1x%2").arg(item.probe.width).arg(item.probe.height)
+             : QString{}},
+        {QStringLiteral("codec"), item.probe.codec},
+        {QStringLiteral("audioCodec"), item.probe.audioCodec},
+        {QStringLiteral("channels"), item.probe.channels},
+        {QStringLiteral("sampleRate"), item.probe.sampleRate},
         {QStringLiteral("frameRate"),
-         item.frameRate > 0.0 ? QStringLiteral("%1 fps").arg(item.frameRate, 0, 'f', 3)
+         item.probe.fps > 0.0 ? QStringLiteral("%1 fps").arg(item.probe.fps, 0, 'f', 3)
                               : QString{}},
         {QStringLiteral("probed"), item.probed},
+        {QStringLiteral("sound"), sound.fileName()},
+        {QStringLiteral("proxy"), !proxyOf(item.path).isEmpty()},
+        {QStringLiteral("markers"), markersOf(item.key)},
     };
 }
 
-QString Media::selectedUrl() const {
-    if (selected_ < 0 || selected_ >= items_.size())
+void Media::setAutoAdvance(bool on) {
+    if (on == auto_advance_)
+        return;
+    auto_advance_ = on;
+    if (preferences_)
+        preferences_->setEditPage(QStringLiteral("autoAdvance"), on);
+    emit optionsChanged();
+}
+
+void Media::setProxies(bool on) {
+    if (on == proxies_)
+        return;
+    proxies_ = on;
+    if (preferences_)
+        preferences_->setEditPage(QStringLiteral("proxies"), on);
+    emit optionsChanged();
+}
+
+// ---- small copies ------------------------------------------------------------------------
+
+void Media::refreshProxies() {
+    existing_proxies_.clear();
+    proxy_cache_.clear();
+    proxies_scanned_ = true;
+    if (projectDir_.isEmpty())
+        return;
+    const QDir dir(QStringLiteral("%1/CacheMedia/Proxies").arg(projectDir_));
+    if (!dir.exists())
+        return;
+    for (const QString& name : dir.entryList(QDir::Files))
+        existing_proxies_.insert(name);
+}
+
+QString Media::proxyPath(const QString& path) const {
+    if (projectDir_.isEmpty() || path.isEmpty())
         return {};
-    return QUrl::fromLocalFile(items_[selected_].path).toString();
+    // Named for the file as it is now, so a proxy of what used to be there is never found.
+    const auto it = all_.constFind(path);
+    qint64 bytes = 0;
+    qint64 modified = 0;
+    if (it != all_.constEnd()) {
+        if (it->offline)
+            return {};
+        bytes = it->bytes;
+        modified = it->modified;
+    } else {
+        const QFileInfo info(path);
+        bytes = info.size();
+        modified = info.lastModified().toSecsSinceEpoch();
+    }
+    if (const auto cached = proxy_cache_.constFind(path);
+        cached != proxy_cache_.constEnd() && cached->bytes == bytes &&
+        cached->modified == modified) {
+        return cached->fullPath;
+    }
+    const QByteArray stamp = path.toUtf8() + '\n' + QByteArray::number(bytes) + '\n' +
+                             QByteArray::number(modified);
+    const QByteArray sum = QCryptographicHash::hash(stamp, QCryptographicHash::Sha256).toHex();
+    const QString fileName = QString::fromLatin1(sum.left(24)) + QStringLiteral(".mp4");
+    const QString fullPath =
+        QStringLiteral("%1/CacheMedia/Proxies/%2").arg(projectDir_, fileName);
+    proxy_cache_.insert(path, {bytes, modified, fileName, fullPath});
+    return fullPath;
+}
+
+QString Media::proxyOf(const QString& path) const {
+    // Fast path: when the project has no generated proxies at all, avoid hashing and statting
+    // inside model roles and timeline engine feeds.
+    if (projectDir_.isEmpty() || (proxies_scanned_ && existing_proxies_.isEmpty()))
+        return {};
+    const QString at = proxyPath(path);
+    if (at.isEmpty())
+        return {};
+    if (proxies_scanned_) {
+        const auto cached = proxy_cache_.constFind(path);
+        if (cached != proxy_cache_.constEnd())
+            return existing_proxies_.contains(cached->fileName) ? cached->fullPath : QString{};
+    }
+    return QFileInfo::exists(at) ? at : QString{};
+}
+
+QUrl Media::playUrl(const QString& path) const { return QUrl::fromLocalFile(playPath(path)); }
+
+QString Media::playPath(const QString& path) const {
+    const QString small = proxies_ ? proxyOf(path) : QString{};
+    return small.isEmpty() ? path : small;
+}
+
+void Media::addJob(ExportJob job) {
+    if (std::ranges::any_of(queue_, [&](const ExportJob& j) {
+            return j.kind == job.kind && j.about == job.about && !j.kind.isEmpty() &&
+                   (j.state == QLatin1String("Queued") || j.state == QLatin1String("Running"));
+        }))
+        return;
+    job.id = QString::fromStdString(lc::Ulid::generate().to_string());
+    job.state = QStringLiteral("Queued");
+    queue_.push_back(std::move(job));
+    emit queueChanged();
+    startNextJob();
+}
+
+void Media::makeProxies() {
+    int asked = 0;
+    for (const QString& key : pickedKeys()) {
+        const MediaItem item = all_.value(key);
+        if (item.kind != QLatin1String("video") || item.offline || !proxyOf(item.path).isEmpty())
+            continue;
+        ExportJob job;
+        job.kind = QStringLiteral("proxy");
+        job.source = job.about = item.path;
+        job.preset = tr("Proxy");
+        job.destination = proxyPath(item.path);
+        QDir().mkpath(QFileInfo(job.destination).path());
+        addJob(std::move(job));
+        ++asked;
+    }
+    if (!asked)
+        emit notice(tr("Every clip picked has a proxy, or is not a video."));
+    else
+        setProxies(true);
+}
+
+void Media::findScenes(const QString& key) {
+    const MediaItem item = all_.value(key);
+    if (item.kind != QLatin1String("video") || item.offline) {
+        emit notice(tr("Scenes are found in a video."));
+        return;
+    }
+    ExportJob job;
+    job.kind = QStringLiteral("scenes");
+    job.source = job.about = item.path;
+    job.preset = tr("Find scenes");
+    addJob(std::move(job));
+}
+
+void Media::finishScenes(const ExportJob& job) {
+    if (!holds(job.about))
+        return; // Another project is open by now.
+    const double length = job.seconds > 0.0 ? job.seconds : running_duration_;
+    std::vector<double> cuts{0.0};
+    // Two cuts closer than this are one: a flash, or a dissolve seen twice.
+    for (const double at : job.scenes)
+        if (at - cuts.back() >= 0.5 && at < length - 0.2)
+            cuts.push_back(at);
+    cuts.push_back(length);
+    const QString name = QFileInfo(job.about).completeBaseName();
+    if (cuts.size() < 3) {
+        emit notice(tr("%1 is one scene from end to end.").arg(name));
+        return;
+    }
+    const std::string file = inner(job.about);
+    ldoc::PoolCommand command;
+    command.label = "Find scenes";
+    command.bins = pool_.document().bins;
+    ldoc::PoolBin into;
+    into.id = ldoc::Id::generate();
+    const QString title = tr("%1 scenes").arg(name);
+    QString free = title;
+    for (int n = 2; nameTaken(free, {}, {}); ++n)
+        free = QStringLiteral("%1 (%2)").arg(title).arg(n);
+    into.name = free.toStdString();
+    for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
+        ldoc::PoolClip part;
+        part.file = file;
+        part.name = tr("%1 scene %2").arg(name).arg(i + 1).toStdString();
+        part.in = cuts[i];
+        part.out = cuts[i + 1];
+        const std::string made = file + "#" + ldoc::Id::generate().to_string();
+        command.clips[made] = std::move(part);
+        into.items.push_back(made);
+    }
+    command.bins->push_back(into);
+    if (change(std::move(command)))
+        emit notice(tr("Found %1 scenes in %2.").arg(cuts.size() - 1).arg(name));
 }
 
 QStringList Media::presets() const {
@@ -895,9 +844,13 @@ void Media::enqueue(const QString& sourcePath, const QString& preset) {
     startNextJob();
 }
 
-void Media::enqueueAll(const QString& preset) {
-    for (const MediaItem& item : items_)
-        enqueue(item.path, preset);
+void Media::enqueuePicked(const QString& preset) {
+    QStringList files; // Two parts of one file are still one file.
+    for (const QString& key : pickedKeys())
+        if (const QString file = fileOf(key); !files.contains(file))
+            files << file;
+    for (const QString& file : std::as_const(files))
+        enqueue(file, preset);
 }
 
 void Media::cancelJob(const QString& id) {
@@ -984,6 +937,29 @@ static QStringList conversion(const Preset& recipe, const QString& source,
     return args;
 }
 
+/// Small enough to play without trying, with a frame to start from twice a second so that it can
+/// be scrubbed. Every frame of the original is in it at the time it had, so a cut made on one is
+/// the same cut on the other.
+static QStringList small_copy(const QString& source, const QString& destination) {
+    const bool gpu = nvenc_available();
+    QStringList args{"-hide_banner", "-nostdin", "-y", "-i", source, "-map", "0:v:0", "-map",
+                     "0:a?", "-vf", "scale=-2:'min(540,ih)',format=yuv420p", "-fps_mode",
+                     "passthrough", "-g", "15"};
+    if (gpu)
+        args << QStringList{"-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "27"};
+    else
+        args << QStringList{"-c:v", "libx264", "-preset", "veryfast", "-crf", "25"};
+    return args << QStringList{"-c:a",      "aac",    "-b:a",     "160k", "-movflags", "+faststart",
+                               "-progress", "pipe:1", "-nostats", "-f",   "mp4",       destination};
+}
+
+/// Print when the picture becomes another picture. Judged small: a cut is a cut at any size.
+static QStringList scene_search(const QString& source) {
+    return {"-hide_banner", "-nostdin", "-i", source, "-map", "0:v:0", "-vf",
+            "scale=320:-2,select='gt(scene,0.3)',metadata=print:file=-", "-progress", "pipe:1",
+            "-nostats", "-f", "null", "-"};
+}
+
 void Media::startNextJob() {
     if (running_)
         return;
@@ -995,7 +971,9 @@ void Media::startNextJob() {
 
     const Preset* recipe = preset_named(next->preset);
     const bool timeline = !next->plan.isEmpty();
-    if (!recipe && !timeline) {
+    const bool proxy = next->kind == QLatin1String("proxy");
+    const bool scenes = next->kind == QLatin1String("scenes");
+    if (!recipe && !timeline && !proxy && !scenes) {
         next->state = QStringLiteral("Failed");
         next->error = tr("unknown preset");
         emit queueChanged();
@@ -1007,16 +985,18 @@ void Media::startNextJob() {
     running_destination_ = next->destination;
     running_partial_ = next->destination + QStringLiteral(".part");
     running_duration_ = next->seconds;
-    for (const MediaItem& item : items_) {
-        if (item.path == next->source)
-            running_duration_ = item.duration;
-    }
+    if (const auto it = all_.constFind(next->source); it != all_.constEnd())
+        running_duration_ = it->probe.seconds;
     // Not in the table, or not probed yet: ask directly, so the progress bar is a real fraction
     // rather than a spinner. One blocking probe at the start of a job that will run for minutes.
     if (running_duration_ <= 0.0 && !timeline)
         running_duration_ = probe_asset(next->source).duration;
 
+    next->seconds = running_duration_;
+
     const QStringList args = timeline ? QStringList{QStringLiteral("--deliver"), next->plan}
+                             : proxy  ? small_copy(next->source, running_partial_)
+                             : scenes ? scene_search(next->source)
                                       : conversion(*recipe, next->source, running_partial_);
 
     running_ = std::make_unique<QProcess>();
@@ -1026,6 +1006,12 @@ void Media::startNextJob() {
         // `-progress pipe:1` prints `key=value` lines; `out_time_ms` is the one that moves.
         const QString text = QString::fromUtf8(running_->readAllStandardOutput());
         for (const auto& line : text.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            if (const auto at = line.indexOf(QLatin1String("pts_time:")); at >= 0) {
+                for (ExportJob& job : queue_)
+                    if (job.id == running_id_)
+                        job.scenes.push_back(line.mid(at + 9).trimmed().toDouble());
+                continue;
+            }
             if (!line.startsWith(QLatin1String("out_time_ms=")))
                 continue;
             const double seconds = line.mid(12).trimmed().toDouble() / 1'000'000.0;
@@ -1074,6 +1060,21 @@ void Media::finishJob(const QString& state, const QString& error) {
             QFile::remove(job.plan);
             QFile::remove(running_partial_ + QStringLiteral(".pcm"));
         }
+    if (const auto job = std::ranges::find(queue_, running_id_, &ExportJob::id);
+        job != queue_.end() && job->kind == QLatin1String("scenes")) {
+        job->state = state;
+        job->error = error;
+        job->progress = 1.0;
+        const ExportJob done = *job;
+        running_.reset();
+        running_id_.clear();
+        emit queueChanged();
+        if (state == QLatin1String("Done"))
+            finishScenes(done);
+        startNextJob();
+        return;
+    }
+
     // Renamed into place only on success, so a failed or cancelled export never leaves a file
     // that looks like a finished one.
     if (state == QLatin1String("Done")) {
@@ -1101,6 +1102,17 @@ void Media::finishJob(const QString& state, const QString& error) {
         job.state = state;
         job.error = error;
         job.progress = state == QLatin1String("Done") ? 1.0 : job.progress;
+        if (job.kind == QLatin1String("proxy") && state == QLatin1String("Done"))
+            QMetaObject::invokeMethod(
+                this,
+                [this] {
+                    refreshProxies();
+                    scan(false, false);
+                    if (!items_.isEmpty())
+                        emit dataChanged(index(0), index(count() - 1), {ProxyRole});
+                    emit optionsChanged();
+                },
+                Qt::QueuedConnection);
     }
     if (!error.isEmpty())
         emit notice(tr("Export failed: %1").arg(error));
@@ -1108,12 +1120,7 @@ void Media::finishJob(const QString& state, const QString& error) {
     running_.reset();
     running_id_.clear();
     emit queueChanged();
-    // A finished export lands in Exports; if that is the folder on screen, show it.
-    if (!folder_.isEmpty() && QFileInfo(running_destination_).absolutePath() == folder_)
-        scan();
     startNextJob();
 }
 
 } // namespace munkicast::ui
-
-#include "media.moc"

@@ -139,6 +139,7 @@ private:
     /// The sub-document workspaces, so Undo can be routed to whichever one has focus.
     class Edit* edit_ = nullptr;
     class Graphics* graphics_ = nullptr;
+    class Media* media_ = nullptr;
     std::filesystem::path file_;
     std::vector<QString> known_actions_;
 };

@@ -3,9 +3,11 @@
 
 #include "theme.hpp"
 
+#include "iconprovider.hpp"
 #include "ltheme/omarchy.hpp"
 
 #include <QColor>
+#include <QQmlEngine>
 
 #include <filesystem>
 
@@ -40,6 +42,12 @@ QColor to_qcolor(ltheme::Color c) {
 }
 
 } // namespace
+
+Theme* Theme::create(QQmlEngine* engine, QJSEngine*) {
+    if (engine)
+        engine->addImageProvider(QLatin1String("editicon"), new EditIconProvider);
+    return new Theme;
+}
 
 Theme::Theme(QObject* parent) : QObject(parent) {
     debounce_.setSingleShot(true);

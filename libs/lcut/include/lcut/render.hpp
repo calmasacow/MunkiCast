@@ -29,6 +29,10 @@ struct RenderOptions {
     bool exact_effects = true;
     /// Black where nothing is drawn, rather than see-through.
     bool over_black = true;
+    /// Have the graphics card do it. The picture that comes back is on the card.
+    class Gpu* gpu = nullptr;
+    /// With `gpu`: bring the picture back to memory as well.
+    bool to_memory = false;
 };
 
 /// The timeline's picture at a frame, at whatever size is asked for.

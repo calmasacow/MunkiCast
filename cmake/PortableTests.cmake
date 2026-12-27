@@ -12,7 +12,7 @@ target_include_directories(test_atomic_file PRIVATE ${CMAKE_CURRENT_LIST_DIR}/..
 target_link_libraries(test_atomic_file PRIVATE munkicast::lcore)
 add_test(NAME test_atomic_file COMMAND test_atomic_file)
 set_tests_properties(test_atomic_file PROPERTIES TIMEOUT 30)
-foreach(name IN ITEMS command document edits json journal project_io golden session actions)
+foreach(name IN ITEMS command document edits pool json journal project_io golden session actions)
     add_executable(test_${name} ${CMAKE_CURRENT_LIST_DIR}/../tests/unit/test_${name}.cpp)
     target_include_directories(test_${name} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../tests/unit)
     target_link_libraries(test_${name} PRIVATE munkicast::lsession)

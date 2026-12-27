@@ -93,6 +93,10 @@ QFont small_font(int pixels, bool bold = false) {
 } // namespace
 
 TimelineView::TimelineView(QQuickItem* parent) : QQuickPaintedItem(parent) {
+    font_10_ = small_font(10);
+    font_10_bold_ = small_font(10, true);
+    font_9_bold_ = small_font(9, true);
+    font_8_bold_ = small_font(8, true);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton | Qt::MiddleButton);
     setAcceptHoverEvents(true);
     setClip(true);
@@ -197,12 +201,18 @@ double TimelineView::heightOf(const ldoc::Track& track) {
 }
 
 void TimelineView::layOut() {
-    // Said only when it is so: this runs on every movement of a drag, and the headers beside
-    // the lanes are rebuilt by it.
-    const QVariantList before = lanes();
+    // Compare the lane layout directly instead of allocating two QVariantLists on every drag
+    // movement.
+    const std::vector<Lane> before = lanes_;
     const double split = divider_;
     placeLanes();
-    if (lanes() != before || divider_ != split)
+    bool same = (divider_ == split) && (lanes_.size() == before.size());
+    for (std::size_t i = 0; same && i < lanes_.size(); ++i) {
+        same = lanes_[i].id == before[i].id && lanes_[i].kind == before[i].kind &&
+               lanes_[i].y == before[i].y && lanes_[i].height == before[i].height &&
+               lanes_[i].number == before[i].number;
+    }
+    if (!same)
         emit lanesChanged();
 }
 
@@ -438,7 +448,7 @@ void TimelineView::paintRuler(QPainter& p) {
             step = s;
             break;
         }
-    p.setFont(small_font(10));
+    p.setFont(font_10_);
     const double minor = double(step) / 10.0;
     const auto first = static_cast<qint64>(std::floor(offset_ / minor));
     for (qint64 i = std::max<qint64>(0, first); xOf(double(i) * minor) < width(); ++i) {
@@ -503,18 +513,29 @@ void TimelineView::paintLane(QPainter& p, const Lane& lane) {
             p.drawRect(r.adjusted(0, 0, -1, -1));
         }
 
-    for (const ldoc::Clip& clip : track.clips) {
-        const QRectF r = rectOf(lane, clip);
-        if (r.right() < 0.0 || r.left() > width())
-            continue;
-        paintClip(p, lane, clip);
+    // Clips on a track are ordered by start frame, so binary search skips everything left of
+    // the viewport and stops as soon as clips pass the right edge.
+    const double right_frame = offset_ + width() / scale_ + 1.0;
+    const auto first_visible = std::ranges::lower_bound(
+        track.clips, Frame(std::floor(offset_)) - 1, {}, [](const ldoc::Clip& c) { return c.end(); });
+    for (auto it = first_visible; it != track.clips.end(); ++it) {
+        if (double(it->start) > right_frame)
+            break;
+        const ldoc::Clip* prev = it != track.clips.begin() ? &*std::prev(it) : nullptr;
+        paintClip(p, lane, *it, prev);
     }
-    for (const ldoc::Clip& clip : track.clips)
-        if (clip.transition.real())
-            paintTransition(p, lane, clip);
+    for (auto it = first_visible; it != track.clips.end(); ++it) {
+        if (it->transition.real())
+            paintTransition(p, lane, *it);
+        if (double(it->start) > right_frame + 600.0)
+            break;
+    }
     // Over the transitions, which would otherwise hide the ends of it.
     p.setBrush(Qt::NoBrush);
-    for (const ldoc::Clip& clip : track.clips) {
+    for (auto it = first_visible; it != track.clips.end(); ++it) {
+        if (double(it->start) > right_frame)
+            break;
+        const ldoc::Clip& clip = *it;
         if (!edit_->isSelected(clip.id))
             continue;
         const QRectF line = outline(rectOf(lane, clip));
@@ -536,7 +557,8 @@ void TimelineView::paintLane(QPainter& p, const Lane& lane) {
     }
 }
 
-void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& clip) {
+void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& clip,
+                             const ldoc::Clip* previous_clip) {
     const ldoc::Track& track = *lane.track;
     const bool audio = track.kind == TrackKind::Audio;
     const bool picked = edit_->isSelected(clip.id);
@@ -562,7 +584,7 @@ void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& cl
     if (lost) {
         p.fillRect(r.intersected(body), QColor(0x8A, 0x1F, 0x1F));
         if (body.height() > 26.0 && whole.width() > 90.0) {
-            p.setFont(small_font(10, true));
+            p.setFont(font_10_bold_);
             p.setPen(QColor(0xF4, 0xDC, 0xDC));
             p.drawText(r.intersected(body), Qt::AlignCenter, tr("Media Offline"));
         }
@@ -636,7 +658,7 @@ void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& cl
                 return;
             p.fillRect(QRectF(x, line.top() + 3, w, 10), on);
             p.setPen(Qt::white);
-            p.setFont(small_font(8, true));
+            p.setFont(font_8_bold_);
             p.drawText(QRectF(x, line.top() + 2, w, 11), Qt::AlignCenter, text);
             x += w + 3.0;
         };
@@ -657,7 +679,7 @@ void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& cl
                   QColor(0, 0, 0, 110));
         if (clip.has_effects())
             badge(QStringLiteral("FX"), QColor(0, 0, 0, 110));
-        p.setFont(small_font(10));
+        p.setFont(font_10_);
         p.setPen(dark ? QColor(0x1C, 0x1C, 0x20) : QColor(0xF0, 0xF0, 0xF2));
         const QString name =
             p.fontMetrics().elidedText(QString::fromStdString(clip.name), Qt::ElideRight,
@@ -706,7 +728,7 @@ void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& cl
                 p.drawLine(QPointF(x, whole.top()), QPointF(x, whole.bottom() - kNameBar));
             }
             const QString text = QStringLiteral("%1%").arg(std::lround(speed * 100.0));
-            p.setFont(small_font(9, true));
+            p.setFont(font_9_bold_);
             const double wide = p.fontMetrics().horizontalAdvance(text) + 8.0;
             if (w < wide + 4.0)
                 return;
@@ -731,8 +753,16 @@ void TimelineView::paintClip(QPainter& p, const Lane& lane, const ldoc::Clip& cl
     p.setPen(QColor(0, 0, 0, 150));
     const QRectF line = outline(whole);
     p.drawRect(line);
-    // A cut that changes nothing, which is one that could be joined.
-    if (ldoc::through_edit(track, clip)) {
+    // A cut that changes nothing, which is one that could be joined. Because clips on a track
+    // are ordered by start, only the immediate predecessor can butt against this clip.
+    if (previous_clip && previous_clip->end() == clip.start && !clip.transition.real() &&
+        previous_clip->source == clip.source && previous_clip->generator == clip.generator &&
+        previous_clip->settings == clip.settings &&
+        (previous_clip->ramp.empty() ? previous_clip->speed : previous_clip->ramp.back().speed) ==
+            clip.speed &&
+        (!clip.is_media() ||
+         std::abs(previous_clip->media_at(previous_clip->end()) -
+                  (static_cast<double>(clip.source_in) + clip.source_sub)) < 1e-3)) {
         p.setPen(QPen(QColor(255, 255, 255, 200), 1, Qt::DotLine));
         p.drawLine(line.topLeft(), line.bottomLeft());
     }
@@ -1618,7 +1648,7 @@ void TimelineView::hoverDrop(double x, double y, const QVariantMap& payload, boo
         auto clips = edit_->dragPlacements(n, track, at);
         if (clips.empty())
             return std::unexpected("that cannot go there");
-        const Frame length = clips.front().clip.duration;
+        const Frame length = edit_->dragLength();
         return inserting ? ldoc::insert(n, at, length, std::move(clips))
                          : ldoc::overwrite(n, std::move(clips));
     });

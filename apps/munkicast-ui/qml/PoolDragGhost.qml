@@ -18,6 +18,9 @@ Item {
 
     property string path: ""
     property string label: ""
+    /// Everything being carried, that one first, and the bin if it is a bin.
+    property var keys: []
+    property string bin: ""
     /// Set by the panel when a press has moved far enough to be a drag.
     property bool dragging: false
 
@@ -55,5 +58,20 @@ Item {
         color: "transparent"
         border.width: 2
         border.color: Theme.c.accent
+    }
+    Rectangle {
+        visible: ghost.keys.length > 1 || ghost.bin !== ""
+        anchors { left: parent.left; top: parent.top; margins: 4 }
+        width: words.implicitWidth + 10
+        height: 16
+        radius: 3
+        color: Theme.c.accent
+        Text {
+            id: words
+            anchors.centerIn: parent
+            text: ghost.label
+            font.pixelSize: 10
+            color: Theme.c.window
+        }
     }
 }

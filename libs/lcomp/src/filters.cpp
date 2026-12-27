@@ -539,7 +539,7 @@ VideoFilter resolve_filter(const ldoc::Effect& e, int w, int h, std::uint64_t ti
     return out;
 }
 
-Picture filter_picture(const Picture& input, const VideoFilter& filter) {
+Picture filter_picture(const Picture& input, const VideoFilter& filter, const RowRunner& runner) {
     if (filter.kind == 13 && filter.values[0] > 0) {
         struct History {
             int w = 0, h = 0;
@@ -600,211 +600,226 @@ Picture filter_picture(const Picture& input, const VideoFilter& filter) {
             c[k] = v[k] / 255.0f;
         return c;
     };
-    for (int y = 0; y < out.height; ++y)
-        for (int x = 0; x < out.width; ++x) {
-            auto c = read(x, y);
-            if (filter.kind == 2) {
-                const int sx = x + static_cast<int>(p[0]), sy = y + static_cast<int>(p[1]);
-                c = sx < 0 || sy < 0 || sx >= input.width || sy >= input.height
-                        ? std::array<float, 4>{}
-                        : read(sx, sy);
-            } else if (filter.kind == 3) {
-                const float rx = static_cast<float>(input.width) / static_cast<float>(out.width);
-                const float ry = static_cast<float>(input.height) / static_cast<float>(out.height);
-                if (p[0] == 0)
-                    c = read(static_cast<int>(static_cast<float>(x) * rx),
-                             static_cast<int>(static_cast<float>(y) * ry));
-                else {
-                    const float sx = (static_cast<float>(x) + 0.5f) * rx - 0.5f,
-                                sy = (static_cast<float>(y) + 0.5f) * ry - 0.5f;
-                    const auto weight = [&](float d, float ratio) {
-                        d = std::abs(d);
-                        if (p[0] == 4)
-                            return std::max(0.0f, std::min(d + 0.5f, ratio * 0.5f) -
-                                                      std::max(d - 0.5f, -ratio * 0.5f));
-                        if (p[0] == 1)
-                            return std::max(0.0f, 1 - d);
-                        if (p[0] == 2)
-                            return d < 1   ? (1.5f * d - 2.5f) * d * d + 1
-                                   : d < 2 ? ((-0.5f * d + 2.5f) * d - 4) * d + 2
-                                           : 0;
-                        if (d < 1e-6f)
-                            return 1.0f;
-                        const float v = std::numbers::pi_v<float> * d;
-                        return d < 3 ? std::sin(v) * std::sin(v / 3) / (v * v / 3) : 0;
-                    };
-                    const float ax = p[0] == 4   ? rx * 0.5f + 0.5f
-                                     : p[0] == 3 ? 3
-                                     : p[0] == 2 ? 2
-                                                 : 1;
-                    const float ay = p[0] == 4 ? ry * 0.5f + 0.5f : ax;
-                    c = {};
-                    float total = 0;
-                    for (int iy = static_cast<int>(std::ceil(sy - ay));
-                         iy <= static_cast<int>(std::floor(sy + ay)); ++iy)
-                        for (int ix = static_cast<int>(std::ceil(sx - ax));
-                             ix <= static_cast<int>(std::floor(sx + ax)); ++ix) {
-                            const float w = weight(static_cast<float>(ix) - sx, rx) *
-                                            weight(static_cast<float>(iy) - sy, ry);
-                            const auto sample = read(ix, iy);
-                            for (std::size_t k = 0; k < 3; ++k)
-                                c[k] += sample[k] * sample[3] * w;
-                            c[3] += sample[3] * w;
-                            total += w;
-                        }
-                    for (std::size_t k = 0; k < 3; ++k)
-                        c[k] = c[3] > 1e-6f ? c[k] / c[3] : 0;
-                    c[3] /= total;
-                }
-            } else if (filter.kind == 1) {
-                for (std::size_t k = 0; k < 3; ++k)
-                    c[k] = (std::pow(std::max(c[k], 0.0f), p[0]) - 0.5f) * p[1] + 0.5f + p[2];
-                const float l = c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f;
-                for (std::size_t k = 0; k < 3; ++k)
-                    c[k] = l + (c[k] - l) * p[3];
-                const float co = std::cos(p[4]), si = std::sin(p[4]),
-                            sum = (c[0] + c[1] + c[2]) * (1 - co) / 3;
-                const auto old = c;
-                c[0] = old[0] * co + (old[2] - old[1]) * si / std::sqrt(3.0f) + sum;
-                c[1] = old[1] * co + (old[0] - old[2]) * si / std::sqrt(3.0f) + sum;
-                c[2] = old[2] * co + (old[1] - old[0]) * si / std::sqrt(3.0f) + sum;
-                c[3] *= p[5];
-                for (std::size_t k = 0; k < 3; ++k)
-                    c[k] = c[k] * p[6 + k] + p[9 + k];
-            } else if (filter.kind == 4 || filter.kind == 5) {
-                float distance = 0;
-                if (filter.kind == 4)
-                    for (std::size_t k = 0; k < 3; ++k)
-                        distance += (c[k] - p[k]) * (c[k] - p[k]);
-                else {
-                    const float u = -0.168736f * (c[0] - p[0]) - 0.331264f * (c[1] - p[1]) +
-                                    0.5f * (c[2] - p[2]);
-                    const float v = 0.5f * (c[0] - p[0]) - 0.418688f * (c[1] - p[1]) -
-                                    0.081312f * (c[2] - p[2]);
-                    distance = u * u + v * v;
-                }
-                const float base = std::sqrt(distance) - p[3];
-                c[3] *= std::pow(clamp(base / p[4]), 1.5f);
-                if (filter.kind == 5) {
-                    const float spill = std::pow(clamp(base / p[5]), 1.5f),
-                                l = c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f;
-                    for (std::size_t k = 0; k < 3; ++k)
-                        c[k] = l + (c[k] - l) * spill;
-                }
-                c[3] *= p[6];
-                for (std::size_t k = 0; k < 3; ++k)
-                    c[k] = std::pow(std::max(0.0f, (c[k] - 0.5f) * p[7] + 0.5f + p[8]), p[9]);
-            } else if (filter.kind == 6) {
-                const float l = c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f;
-                c[3] *= (p[2] > 0 ? clamp((l - p[0]) / p[2]) : float(l >= p[0])) *
-                        (p[3] > 0 ? clamp((p[1] - l) / p[3]) : float(l <= p[1]));
-            } else if (filter.kind == 7) {
-                const auto a = read(x - 1, y), b = read(x + 1, y), d = read(x, y - 1),
-                           e = read(x, y + 1);
-                for (std::size_t k = 0; k < 3; ++k)
-                    c[k] += p[0] * (4 * c[k] - a[k] - b[k] - d[k] - e[k]);
-            } else if (filter.kind == 8 && filter.auxiliary) {
-                const auto& m = *filter.auxiliary;
-                float ux = (static_cast<float>(x) + 0.5f) / static_cast<float>(out.width),
-                      uy = (static_cast<float>(y) + 0.5f) / static_cast<float>(out.height);
-                if (p[2] == 0) {
-                    const float scale =
-                        std::min(static_cast<float>(out.width) / static_cast<float>(m.width),
-                                 static_cast<float>(out.height) / static_cast<float>(m.height));
-                    ux = (ux - 0.5f) * static_cast<float>(out.width) /
-                             (static_cast<float>(m.width) * scale) +
-                         0.5f;
-                    uy = (uy - 0.5f) * static_cast<float>(out.height) /
-                             (static_cast<float>(m.height) * scale) +
-                         0.5f;
-                }
-                const int mx = std::clamp(static_cast<int>(ux * static_cast<float>(m.width)), 0,
-                                          m.width - 1),
-                          my = std::clamp(static_cast<int>(uy * static_cast<float>(m.height)), 0,
-                                          m.height - 1);
-                for (std::size_t k = 0; k < 3; ++k)
-                    c[k] *= p[3 + k];
-                const auto* v = m.read_from() + static_cast<std::size_t>(my) * m.stride +
-                                static_cast<std::size_t>(mx) * 4;
-                if (p[1] < 2)
-                    c[3] *= (p[1] == 0 ? static_cast<float>(v[0] + v[1] + v[2]) / 765.0f
-                                       : v[3] / 255.0f) *
-                            p[0];
-                else
-                    for (std::size_t k = 0; k < 3; ++k) {
-                        const float mask = v[k] / 255.0f;
-                        const float changed = p[1] == 2   ? c[k] * mask
-                                              : p[1] == 3 ? c[k] + mask
-                                                          : c[k] - mask;
-                        c[k] += (changed - c[k]) * p[0];
-                    }
-            }
-            if (filter.kind == 9 && filter.auxiliary) {
-                const int n = static_cast<int>(p[0]);
-                const auto& lut = *filter.auxiliary;
-                std::array<int, 3> lo{}, hi{};
-                std::array<float, 3> f{}, result{};
-                for (std::size_t k = 0; k < 3; ++k) {
-                    const float v = clamp((c[k] - p[2 + k]) / (p[5 + k] - p[2 + k])) *
-                                    static_cast<float>(n - 1);
-                    lo[k] = static_cast<int>(v);
-                    hi[k] = std::min(n - 1, lo[k] + 1);
-                    f[k] = v - static_cast<float>(lo[k]);
-                }
-                for (int corner = 0; corner < 8; ++corner) {
-                    const int r = corner & 1 ? hi[0] : lo[0], g = corner & 2 ? hi[1] : lo[1],
-                              b = corner & 4 ? hi[2] : lo[2];
-                    const float weight = (corner & 1 ? f[0] : 1 - f[0]) *
-                                         (corner & 2 ? f[1] : 1 - f[1]) *
-                                         (corner & 4 ? f[2] : 1 - f[2]);
-                    const auto* pixel = lut.read_from() + static_cast<std::size_t>(g) * lut.stride +
-                                        static_cast<std::size_t>(b * n + r) * 4;
-                    for (std::size_t k = 0; k < 3; ++k)
-                        result[k] += pixel[k] / 255.0f * weight;
-                }
-                for (std::size_t k = 0; k < 3; ++k)
-                    c[k] += (result[k] - c[k]) * p[1];
-            } else if (filter.kind == 10) {
-                int sx = x - static_cast<int>(p[0]), sy = y - static_cast<int>(p[1]);
-                if (p[2] > 0) {
-                    sx = (sx % input.width + input.width) % input.width;
-                    sy = (sy % input.height + input.height) % input.height;
-                }
-                c = sx < 0 || sy < 0 || sx >= input.width || sy >= input.height
-                        ? std::array<float, 4>{}
-                        : read(sx, sy);
-            } else if (filter.kind == 11 || filter.kind == 12) {
-                for (std::size_t k = 0; k < 3; ++k) {
-                    float linear = 0;
-                    if (filter.kind == 12)
-                        linear = std::pow(std::max(c[k], 0.0f), p[1]) * p[0];
+    // To the power of one is no change, and is what most of them are left at.
+    const auto raised = [](float v, float to) { return to == 1.0f ? v : std::pow(v, to); };
+    // Clear and solid stay as they are, and are most of what a key makes.
+    const auto keyed = [](float v) { return v <= 0.0f || v >= 1.0f ? v : std::pow(v, 1.5f); };
+    const auto work = [&](int first, int last) {
+        for (int y = first; y < last; ++y)
+            for (int x = 0; x < out.width; ++x) {
+                auto c = read(x, y);
+                if (filter.kind == 2) {
+                    const int sx = x + static_cast<int>(p[0]), sy = y + static_cast<int>(p[1]);
+                    c = sx < 0 || sy < 0 || sx >= input.width || sy >= input.height
+                            ? std::array<float, 4>{}
+                            : read(sx, sy);
+                } else if (filter.kind == 3) {
+                    const float rx =
+                        static_cast<float>(input.width) / static_cast<float>(out.width);
+                    const float ry =
+                        static_cast<float>(input.height) / static_cast<float>(out.height);
+                    if (p[0] == 0)
+                        c = read(static_cast<int>(static_cast<float>(x) * rx),
+                                 static_cast<int>(static_cast<float>(y) * ry));
                     else {
-                        float nits = 0;
-                        if (p[0] == 0) {
-                            const float v = std::pow(std::max(c[k], 0.0f), 1 / 78.84375f);
-                            nits = 10000 * std::pow(std::max(v - 0.8359375f, 0.0f) /
-                                                        std::max(18.8515625f - 18.6875f * v, 1e-6f),
-                                                    1 / 0.1593017578125f);
-                        } else if (p[0] == 1)
-                            nits = (c[k] <= 0.5f ? c[k] * c[k] / 3
-                                                 : (std::exp((c[k] - 0.55991073f) / 0.17883277f) +
-                                                    0.28466892f) /
-                                                       12) *
-                                   p[1];
-                        else
-                            nits = c[k] * p[1];
-                        const float v = nits / p[2], white = p[1] / p[2];
-                        linear = v * (1 + v / (white * white)) / (1 + v);
+                        const float sx = (static_cast<float>(x) + 0.5f) * rx - 0.5f,
+                                    sy = (static_cast<float>(y) + 0.5f) * ry - 0.5f;
+                        const auto weight = [&](float d, float ratio) {
+                            d = std::abs(d);
+                            if (p[0] == 4)
+                                return std::max(0.0f, std::min(d + 0.5f, ratio * 0.5f) -
+                                                          std::max(d - 0.5f, -ratio * 0.5f));
+                            if (p[0] == 1)
+                                return std::max(0.0f, 1 - d);
+                            if (p[0] == 2)
+                                return d < 1   ? (1.5f * d - 2.5f) * d * d + 1
+                                       : d < 2 ? ((-0.5f * d + 2.5f) * d - 4) * d + 2
+                                               : 0;
+                            if (d < 1e-6f)
+                                return 1.0f;
+                            const float v = std::numbers::pi_v<float> * d;
+                            return d < 3 ? std::sin(v) * std::sin(v / 3) / (v * v / 3) : 0;
+                        };
+                        const float ax = p[0] == 4   ? rx * 0.5f + 0.5f
+                                         : p[0] == 3 ? 3
+                                         : p[0] == 2 ? 2
+                                                     : 1;
+                        const float ay = p[0] == 4 ? ry * 0.5f + 0.5f : ax;
+                        c = {};
+                        float total = 0;
+                        for (int iy = static_cast<int>(std::ceil(sy - ay));
+                             iy <= static_cast<int>(std::floor(sy + ay)); ++iy)
+                            for (int ix = static_cast<int>(std::ceil(sx - ax));
+                                 ix <= static_cast<int>(std::floor(sx + ax)); ++ix) {
+                                const float w = weight(static_cast<float>(ix) - sx, rx) *
+                                                weight(static_cast<float>(iy) - sy, ry);
+                                const auto sample = read(ix, iy);
+                                for (std::size_t k = 0; k < 3; ++k)
+                                    c[k] += sample[k] * sample[3] * w;
+                                c[3] += sample[3] * w;
+                                total += w;
+                            }
+                        for (std::size_t k = 0; k < 3; ++k)
+                            c[k] = c[3] > 1e-6f ? c[k] / c[3] : 0;
+                        c[3] /= total;
                     }
-                    c[k] = linear <= 0.0031308f ? 12.92f * linear
-                                                : 1.055f * std::pow(linear, 1 / 2.4f) - 0.055f;
+                } else if (filter.kind == 1) {
+                    for (std::size_t k = 0; k < 3; ++k)
+                        c[k] = (raised(std::max(c[k], 0.0f), p[0]) - 0.5f) * p[1] + 0.5f + p[2];
+                    const float l = c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f;
+                    for (std::size_t k = 0; k < 3; ++k)
+                        c[k] = l + (c[k] - l) * p[3];
+                    const float co = std::cos(p[4]), si = std::sin(p[4]),
+                                sum = (c[0] + c[1] + c[2]) * (1 - co) / 3;
+                    const auto old = c;
+                    c[0] = old[0] * co + (old[2] - old[1]) * si / std::sqrt(3.0f) + sum;
+                    c[1] = old[1] * co + (old[0] - old[2]) * si / std::sqrt(3.0f) + sum;
+                    c[2] = old[2] * co + (old[1] - old[0]) * si / std::sqrt(3.0f) + sum;
+                    c[3] *= p[5];
+                    for (std::size_t k = 0; k < 3; ++k)
+                        c[k] = c[k] * p[6 + k] + p[9 + k];
+                } else if (filter.kind == 4 || filter.kind == 5) {
+                    float distance = 0;
+                    if (filter.kind == 4)
+                        for (std::size_t k = 0; k < 3; ++k)
+                            distance += (c[k] - p[k]) * (c[k] - p[k]);
+                    else {
+                        const float u = -0.168736f * (c[0] - p[0]) - 0.331264f * (c[1] - p[1]) +
+                                        0.5f * (c[2] - p[2]);
+                        const float v = 0.5f * (c[0] - p[0]) - 0.418688f * (c[1] - p[1]) -
+                                        0.081312f * (c[2] - p[2]);
+                        distance = u * u + v * v;
+                    }
+                    const float base = std::sqrt(distance) - p[3];
+                    c[3] *= keyed(clamp(base / p[4]));
+                    if (filter.kind == 5) {
+                        const float spill = keyed(clamp(base / p[5])),
+                                    l = c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f;
+                        for (std::size_t k = 0; k < 3; ++k)
+                            c[k] = l + (c[k] - l) * spill;
+                    }
+                    c[3] *= p[6];
+                    for (std::size_t k = 0; k < 3; ++k)
+                        c[k] = raised(std::max(0.0f, (c[k] - 0.5f) * p[7] + 0.5f + p[8]), p[9]);
+                } else if (filter.kind == 6) {
+                    const float l = c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f;
+                    c[3] *= (p[2] > 0 ? clamp((l - p[0]) / p[2]) : float(l >= p[0])) *
+                            (p[3] > 0 ? clamp((p[1] - l) / p[3]) : float(l <= p[1]));
+                } else if (filter.kind == 7) {
+                    const auto a = read(x - 1, y), b = read(x + 1, y), d = read(x, y - 1),
+                               e = read(x, y + 1);
+                    for (std::size_t k = 0; k < 3; ++k)
+                        c[k] += p[0] * (4 * c[k] - a[k] - b[k] - d[k] - e[k]);
+                } else if (filter.kind == 8 && filter.auxiliary) {
+                    const auto& m = *filter.auxiliary;
+                    float ux = (static_cast<float>(x) + 0.5f) / static_cast<float>(out.width),
+                          uy = (static_cast<float>(y) + 0.5f) / static_cast<float>(out.height);
+                    if (p[2] == 0) {
+                        const float scale =
+                            std::min(static_cast<float>(out.width) / static_cast<float>(m.width),
+                                     static_cast<float>(out.height) / static_cast<float>(m.height));
+                        ux = (ux - 0.5f) * static_cast<float>(out.width) /
+                                 (static_cast<float>(m.width) * scale) +
+                             0.5f;
+                        uy = (uy - 0.5f) * static_cast<float>(out.height) /
+                                 (static_cast<float>(m.height) * scale) +
+                             0.5f;
+                    }
+                    const int mx = std::clamp(static_cast<int>(ux * static_cast<float>(m.width)), 0,
+                                              m.width - 1),
+                              my = std::clamp(static_cast<int>(uy * static_cast<float>(m.height)),
+                                              0, m.height - 1);
+                    for (std::size_t k = 0; k < 3; ++k)
+                        c[k] *= p[3 + k];
+                    const auto* v = m.read_from() + static_cast<std::size_t>(my) * m.stride +
+                                    static_cast<std::size_t>(mx) * 4;
+                    if (p[1] < 2)
+                        c[3] *= (p[1] == 0 ? static_cast<float>(v[0] + v[1] + v[2]) / 765.0f
+                                           : v[3] / 255.0f) *
+                                p[0];
+                    else
+                        for (std::size_t k = 0; k < 3; ++k) {
+                            const float mask = v[k] / 255.0f;
+                            const float changed = p[1] == 2   ? c[k] * mask
+                                                  : p[1] == 3 ? c[k] + mask
+                                                              : c[k] - mask;
+                            c[k] += (changed - c[k]) * p[0];
+                        }
                 }
+                if (filter.kind == 9 && filter.auxiliary) {
+                    const int n = static_cast<int>(p[0]);
+                    const auto& lut = *filter.auxiliary;
+                    std::array<int, 3> lo{}, hi{};
+                    std::array<float, 3> f{}, result{};
+                    for (std::size_t k = 0; k < 3; ++k) {
+                        const float v = clamp((c[k] - p[2 + k]) / (p[5 + k] - p[2 + k])) *
+                                        static_cast<float>(n - 1);
+                        lo[k] = static_cast<int>(v);
+                        hi[k] = std::min(n - 1, lo[k] + 1);
+                        f[k] = v - static_cast<float>(lo[k]);
+                    }
+                    for (int corner = 0; corner < 8; ++corner) {
+                        const int r = corner & 1 ? hi[0] : lo[0], g = corner & 2 ? hi[1] : lo[1],
+                                  b = corner & 4 ? hi[2] : lo[2];
+                        const float weight = (corner & 1 ? f[0] : 1 - f[0]) *
+                                             (corner & 2 ? f[1] : 1 - f[1]) *
+                                             (corner & 4 ? f[2] : 1 - f[2]);
+                        const auto* pixel = lut.read_from() +
+                                            static_cast<std::size_t>(g) * lut.stride +
+                                            static_cast<std::size_t>(b * n + r) * 4;
+                        for (std::size_t k = 0; k < 3; ++k)
+                            result[k] += pixel[k] / 255.0f * weight;
+                    }
+                    for (std::size_t k = 0; k < 3; ++k)
+                        c[k] += (result[k] - c[k]) * p[1];
+                } else if (filter.kind == 10) {
+                    int sx = x - static_cast<int>(p[0]), sy = y - static_cast<int>(p[1]);
+                    if (p[2] > 0) {
+                        sx = (sx % input.width + input.width) % input.width;
+                        sy = (sy % input.height + input.height) % input.height;
+                    }
+                    c = sx < 0 || sy < 0 || sx >= input.width || sy >= input.height
+                            ? std::array<float, 4>{}
+                            : read(sx, sy);
+                } else if (filter.kind == 11 || filter.kind == 12) {
+                    for (std::size_t k = 0; k < 3; ++k) {
+                        float linear = 0;
+                        if (filter.kind == 12)
+                            linear = std::pow(std::max(c[k], 0.0f), p[1]) * p[0];
+                        else {
+                            float nits = 0;
+                            if (p[0] == 0) {
+                                const float v = std::pow(std::max(c[k], 0.0f), 1 / 78.84375f);
+                                nits = 10000 *
+                                       std::pow(std::max(v - 0.8359375f, 0.0f) /
+                                                    std::max(18.8515625f - 18.6875f * v, 1e-6f),
+                                                1 / 0.1593017578125f);
+                            } else if (p[0] == 1)
+                                nits =
+                                    (c[k] <= 0.5f ? c[k] * c[k] / 3
+                                                  : (std::exp((c[k] - 0.55991073f) / 0.17883277f) +
+                                                     0.28466892f) /
+                                                        12) *
+                                    p[1];
+                            else
+                                nits = c[k] * p[1];
+                            const float v = nits / p[2], white = p[1] / p[2];
+                            linear = v * (1 + v / (white * white)) / (1 + v);
+                        }
+                        c[k] = linear <= 0.0031308f ? 12.92f * linear
+                                                    : 1.055f * std::pow(linear, 1 / 2.4f) - 0.055f;
+                    }
+                }
+                auto* dst = out.pixels.data() + static_cast<std::size_t>(y) * out.stride +
+                            static_cast<std::size_t>(x) * 4;
+                for (std::size_t k = 0; k < 4; ++k)
+                    dst[k] = static_cast<std::uint8_t>(std::lround(clamp(c[k]) * 255));
             }
-            auto* dst = out.pixels.data() + static_cast<std::size_t>(y) * out.stride +
-                        static_cast<std::size_t>(x) * 4;
-            for (std::size_t k = 0; k < 4; ++k)
-                dst[k] = static_cast<std::uint8_t>(std::lround(clamp(c[k]) * 255));
-        }
+    };
+    if (runner)
+        runner(out.height, work);
+    else
+        work(0, out.height);
     return out;
 }
 } // namespace lcomp

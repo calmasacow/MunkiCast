@@ -30,6 +30,8 @@ Item {
     signal browseRequested
     signal editingFinished
     function clear() { input.clear(); input.dirty = false; }
+    /// Start typing in it. `forceActiveFocus` on the field itself reaches only its frame.
+    function edit() { input.forceActiveFocus(); input.selectAll(); }
 
     implicitHeight: 20
 

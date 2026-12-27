@@ -9,6 +9,7 @@
 #include "assetcache.hpp"
 #include "document.hpp"
 #include "editconvert.hpp"
+#include "media.hpp"
 
 #include <QDateTime>
 #include <QFileInfo>
@@ -58,20 +59,21 @@ const Timeline* Edit::current() const {
     return h ? &h->document() : nullptr;
 }
 
-const Timeline* Edit::shown() const { return preview_ ? &*preview_ : current(); }
+const Timeline* Edit::shown() const { return preview_ ? preview_.get() : current(); }
 
 bool Edit::preview(const std::string& label, const Change& change) {
     const Timeline* t = current();
     if (!t)
         return false;
-    Timeline next = *t;
-    const bool made = change(next).has_value();
+    auto next = std::make_shared<Timeline>(*t);
+    const bool made = change(*next).has_value();
     if (made) {
         preview_ = std::move(next);
         preview_label_ = label;
     } else {
         preview_.reset();
     }
+    inspected_stale_ = true;
     emit previewChanged();
     return made;
 }
@@ -82,6 +84,7 @@ bool Edit::commitPreview() {
         return false;
     const auto change = ldoc::timeline_change(*t, *preview_, preview_label_);
     preview_.reset();
+    inspected_stale_ = true;
     emit previewChanged();
     if (change)
         run(*change);
@@ -93,6 +96,7 @@ void Edit::cancelPreview() {
     if (!preview_)
         return;
     preview_.reset();
+    inspected_stale_ = true;
     emit previewChanged();
 }
 
@@ -166,12 +170,21 @@ double Edit::seconds(const QString& path) const {
 }
 
 const Probe& Edit::probed(const QString& path) const {
-    // ffprobe is a process: once per file for the session is enough, and a drag cannot wait
-    // for one on every movement.
     auto it = probes_.find(path);
-    if (it == probes_.end())
-        it = probes_.insert(path, probe_asset(path));
-    return *it;
+    if (it != probes_.end())
+        return *it;
+    if (const Media* pool = media()) {
+        if (const MediaProbe* known = pool->knownProbe(path)) {
+            Probe p;
+            p.size = QSize(known->width, known->height);
+            p.codec = known->codec;
+            p.audio_codec = known->audioCodec;
+            p.duration = known->seconds;
+            p.frames = Media::kindOf(path) == QLatin1String("still") ? 1 : 0;
+            return *probes_.insert(path, std::move(p));
+        }
+    }
+    return *probes_.insert(path, probe_asset(path));
 }
 
 ldoc::MediaLength Edit::mediaLength() const {
@@ -269,6 +282,7 @@ void Edit::setSelection(std::vector<Id> clips) {
     gap_.reset();
     transition_ = {};
     syncPrimary();
+    inspected_stale_ = true;
     emit selectionChanged();
 }
 
@@ -278,18 +292,27 @@ void Edit::setEdges(std::vector<ClipEdge> edges) {
     gap_.reset();
     transition_ = {};
     syncPrimary();
+    inspected_stale_ = true;
     emit selectionChanged();
 }
 
 void Edit::setGap(const Id& track, Frame at) {
-    setSelection({});
+    selection_.clear();
+    edges_.clear();
     gap_ = {track, at};
+    transition_ = {};
+    syncPrimary();
+    inspected_stale_ = true;
     emit selectionChanged();
 }
 
 void Edit::selectTransition(const Id& clip) {
-    setSelection({});
+    selection_.clear();
+    edges_.clear();
+    gap_.reset();
     transition_ = clip;
+    syncPrimary();
+    inspected_stale_ = true;
     emit selectionChanged();
 }
 
@@ -472,6 +495,7 @@ std::optional<Edit::Incoming> Edit::incoming() {
     }
     Incoming in;
     in.path = source_path_;
+    in.key = source_key_;
     const int frames = sourceFrames(source_path_);
     const Frame marked = source_out_ > source_in_ ? source_out_ : 0;
     in.in = source_in_;
@@ -524,6 +548,24 @@ std::vector<ldoc::Placement> Edit::place(const Incoming& what, const Id& video,
         out.push_back({video, clipOf(what.path, what.at, what.in, what.length)});
     if (what.audio && !audio.is_nil())
         out.push_back({audio, clipOf(what.path, what.at, what.in, what.length)});
+    const Media* pool = media();
+    const ldoc::PoolClip* said = pool ? pool->said(what.key) : nullptr;
+    if (said && !said->name.empty())
+        for (ldoc::Placement& p : out)
+            p.clip.name = said->name;
+    if (said && !said->sound.empty() && what.audio && !audio.is_nil()) {
+        // The sound recorded for it, from the moment this picture begins.
+        ldoc::Clip& clip = out.back().clip;
+        clip.source = pool->soundOf(what.key).toStdString();
+        clip.source_in = what.in + static_cast<Frame>(std::lround(said->sound_offset * fps()));
+        if (clip.source_in < 0) { // The recorder was started after the camera.
+            clip.start -= clip.source_in;
+            clip.duration += clip.source_in;
+            clip.source_in = 0;
+        }
+        if (clip.duration <= 0)
+            out.pop_back();
+    }
     if (out.size() == 2)
         out[0].clip.link = out[1].clip.link = Id::generate();
     return out;
@@ -675,6 +717,7 @@ Id Edit::freeAudioTrack(Timeline& t, Frame from, Frame to) const {
 std::vector<ldoc::Placement> Edit::dragPlacements(Timeline& t, const Id& over, Frame at) const {
     Incoming what;
     what.path = drag_path_;
+    what.key = drag_key_;
     what.in = drag_in_;
     what.length = drag_out_ - drag_in_;
     what.at = at;
@@ -701,7 +744,18 @@ std::vector<ldoc::Placement> Edit::dragPlacements(Timeline& t, const Id& over, F
             other = k.id;
     if (on_video ? !drag_video_ : !drag_audio_)
         return {};
-    return on_video ? place(what, over, other) : place(what, other, over);
+    std::vector<ldoc::Placement> out =
+        on_video ? place(what, over, other) : place(what, other, over);
+    // Whatever was carried with it, one after another.
+    for (const QString& key : drag_rest_)
+        if (auto more = fromPool(key)) {
+            what.at += what.length;
+            more->at = what.at;
+            what.length = more->length;
+            std::ranges::move(on_video ? place(*more, over, other) : place(*more, other, over),
+                              std::back_inserter(out));
+        }
+    return out;
 }
 
 void Edit::finishDrag() { cancelSourceDrag(); }
@@ -2063,12 +2117,7 @@ bool Edit::perform(const QString& action) {
     if (!numbered && !found)
         return false;
     // A clip can be looked through and marked before there is anywhere to put it.
-    static const QSet<QString> source{
-        "reverse",     "stop",       "forward",     "play",         "fast-reverse", "fast-forward",
-        "step-left",   "step-right", "second-left", "second-right", "start",        "end",
-        "mark-in",     "mark-out",   "clear-in",    "clear-out",    "clear-range",  "go-in",
-        "go-out",      "viewer-toggle"};
-    if (!current() && !(viewer_ == QLatin1String("source") && source.contains(action))) {
+    if (!current() && !(viewer_ == QLatin1String("source") && (drivesSource(action) || action == QLatin1String("viewer-toggle")))) {
         emit notice(tr("Open a timeline first."));
         return true;
     }

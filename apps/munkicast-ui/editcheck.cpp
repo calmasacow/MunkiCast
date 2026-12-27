@@ -3,6 +3,7 @@
 
 #include "editcheck.hpp"
 
+#include "checkhands.hpp"
 #include "clipart.hpp"
 #include "document.hpp"
 #include "edit.hpp"
@@ -46,148 +47,9 @@
 #include <string>
 #include <variant>
 
-// QTest's own way into the shortcut map. A QKeyEvent sent to the window skips it, so every
-// Shortcut would look dead to a check that only sent events.
-Q_GUI_EXPORT void qt_handleKeyEvent(QWindow* window, QEvent::Type t, int k,
-                                    Qt::KeyboardModifiers mods, const QString& text, bool autorep,
-                                    ushort count);
-Q_GUI_EXPORT bool qt_sendShortcutOverrideEvent(QObject* o, ulong timestamp, int k,
-                                               Qt::KeyboardModifiers mods, const QString& text,
-                                               bool autorep, ushort count);
-
 namespace munkicast::ui {
 
 namespace {
-
-constexpr Qt::KeyboardModifiers kNone = Qt::NoModifier;
-constexpr Qt::KeyboardModifiers kCtrl = Qt::ControlModifier;
-constexpr Qt::KeyboardModifiers kShift = Qt::ShiftModifier;
-constexpr Qt::KeyboardModifiers kAlt = Qt::AltModifier;
-
-/// A pair of hands: everything here goes in at the window, the way it would from a mouse and
-/// a keyboard. The document is only ever read, to see what they did.
-class Hands {
-public:
-    Hands(QQuickWindow& window, Edit& edit) : window_(window), edit_(edit) {}
-
-    void wait(int ms = 25) const {
-        QEventLoop loop;
-        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
-        loop.exec();
-    }
-    bool until(const std::function<bool()>& ready, int ms = 4000) const {
-        QElapsedTimer clock;
-        clock.start();
-        while (!ready() && clock.elapsed() < ms)
-            wait(10);
-        return ready();
-    }
-
-    [[nodiscard]] QList<QQuickItem*> all(const QString& name) const {
-        QList<QQuickItem*> found;
-        QList<QQuickItem*> stack{window_.contentItem()};
-        while (!stack.isEmpty()) {
-            QQuickItem* item = stack.takeLast();
-            if (item->objectName() == name && item->isVisible())
-                found.append(item);
-            const auto inside = item->childItems();
-            for (auto it = inside.rbegin(); it != inside.rend(); ++it)
-                stack.append(*it);
-        }
-        return found;
-    }
-    [[nodiscard]] QQuickItem* one(const QString& name) const { return all(name).value(0); }
-
-    void mouse(QEvent::Type type, const QPointF& at, Qt::MouseButton button,
-               Qt::MouseButtons buttons, Qt::KeyboardModifiers mods = kNone) const {
-        QMouseEvent event(type, at, at, button, buttons, mods);
-        QCoreApplication::sendEvent(&window_, &event);
-        QCoreApplication::processEvents();
-    }
-    void hover(const QPointF& at) const {
-        mouse(QEvent::MouseMove, at, Qt::NoButton, Qt::NoButton);
-    }
-    void click(const QPointF& at, Qt::KeyboardModifiers mods = kNone,
-               Qt::MouseButton button = Qt::LeftButton) const {
-        hover(at);
-        mouse(QEvent::MouseButtonPress, at, button, button, mods);
-        mouse(QEvent::MouseButtonRelease, at, button, Qt::NoButton, mods);
-        wait();
-    }
-    bool click(QQuickItem* item, Qt::KeyboardModifiers mods = kNone,
-               Qt::MouseButton button = Qt::LeftButton) const {
-        if (!item)
-            return false;
-        click(middle(item), mods, button);
-        return true;
-    }
-    bool click(const QString& name) const { return click(one(name)); }
-    void doubleClick(const QPointF& at) const {
-        mouse(QEvent::MouseButtonPress, at, Qt::LeftButton, Qt::LeftButton);
-        mouse(QEvent::MouseButtonRelease, at, Qt::LeftButton, Qt::NoButton);
-        mouse(QEvent::MouseButtonPress, at, Qt::LeftButton, Qt::LeftButton);
-        mouse(QEvent::MouseButtonDblClick, at, Qt::LeftButton, Qt::LeftButton);
-        mouse(QEvent::MouseButtonRelease, at, Qt::LeftButton, Qt::NoButton);
-        wait();
-    }
-    /// Press, walk there, and let go -- or press Escape instead of letting go.
-    void drag(const QPointF& from, const QPointF& to, Qt::KeyboardModifiers mods = kNone,
-              bool escape = false) const {
-        hover(from);
-        mouse(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton, mods);
-        for (int i = 1; i <= 8; ++i) {
-            mouse(QEvent::MouseMove, from + (to - from) * (i / 8.0), Qt::NoButton, Qt::LeftButton,
-                  mods);
-            wait(3);
-        }
-        if (escape)
-            key(Qt::Key_Escape);
-        mouse(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton, mods);
-        wait();
-    }
-
-    void key(int k, Qt::KeyboardModifiers mods = kNone, const QString& text = {}) const {
-        if (!qt_sendShortcutOverrideEvent(&window_, 0, k, mods, text, false, 1)) {
-            QKeyEvent press(QEvent::KeyPress, k, mods, text);
-            QCoreApplication::sendEvent(&window_, &press);
-            QKeyEvent release(QEvent::KeyRelease, k, mods, text);
-            QCoreApplication::sendEvent(&window_, &release);
-        }
-        wait();
-    }
-    /// Into whatever has the keyboard.
-    void type(const QString& text) const {
-        // Through the shortcuts first, as a keyboard is: a letter typed into a field must not
-        // take up a tool.
-        for (const QChar c : text)
-            key(c.isLetterOrNumber() && c.unicode() < 128 ? c.toUpper().unicode() : 0,
-                c.isUpper() ? kShift : kNone, QString(c));
-        wait();
-    }
-
-    [[nodiscard]] static QPointF middle(const QQuickItem* item) {
-        return item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
-    }
-
-    // ---- the timeline ----
-    [[nodiscard]] QQuickItem* lanes() const { return one(QStringLiteral("timelineLanes")); }
-    /// Somewhere on a clip: `along` and `down` are shares of it.
-    [[nodiscard]] QPointF on(const ldoc::Id& clip, double along = 0.5, double down = 0.5) const {
-        QRectF r;
-        QMetaObject::invokeMethod(lanes(), "clipRect", Q_RETURN_ARG(QRectF, r),
-                                  Q_ARG(QString, QString::fromStdString(clip.to_string())));
-        return lanes()->mapToScene(QPointF(r.left() + r.width() * along, r.top() + r.height() * down));
-    }
-    [[nodiscard]] double scale() const { return lanes()->property("scale").toDouble(); }
-    void toFrame(int frame) const {
-        edit_.setPlayhead(frame);
-        wait();
-    }
-
-private:
-    QQuickWindow& window_;
-    Edit& edit_;
-};
 
 bool make_media(const QString& file, const QString& color, int hz) {
     QProcess ffmpeg;
@@ -1115,6 +977,19 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
                      edit->engine()->milliseconds());
         report(loudest > -40.0 && loudest < 0.0, "and the meters move");
         std::fprintf(stderr, "    as loud as %.1f dB\n", loudest);
+        // Building the inspector for each clip that comes up held up the picture there.
+        edit->setSelection({});
+        const auto about = [&] { return edit->inspected().value(QStringLiteral("id")).toString(); };
+        const int cut = int(pictures()[1].start);
+        hands.toFrame(cut - 3);
+        const QString first = about();
+        hands.key(Qt::Key_Space, kNone, QStringLiteral(" "));
+        hands.wait(400);
+        const QString during = about();
+        hands.key(Qt::Key_Space, kNone, QStringLiteral(" "));
+        report(edit->playhead() > cut && !first.isEmpty() && during == first && about() != first,
+               "the inspector stays put while it plays, and catches up when it stops");
+
         hands.key(Qt::Key_L);
         hands.key(Qt::Key_L);
         const double twice = edit->rate();
@@ -1388,12 +1263,34 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
         std::fprintf(stderr, "    %d drawn, the slowest in %.0f ms, from frame %d to %d\n",
                      edit->engine()->made() - made, slowest, seen.front(), seen.back());
         shot("edit-full-playing");
+    {
+        const auto* readout = hands.one(QStringLiteral("programFps"));
+        const QString text = readout ? readout->property("text").toString() : QString();
+        std::fprintf(stderr, "    the viewer says %s\n", qPrintable(text));
+        report(text.endsWith(QLatin1String("fps")), "the viewer says how fast it is playing");
+    }
         const double ran = double(clock.elapsed()) / 1000.0;
         const int to = edit->playhead();
         hands.key(Qt::Key_Space, kNone, QStringLiteral(" "));
         std::fprintf(stderr, "    %d frames shown in 3 s at %.0f a second, %.1f ms the last\n",
                      int(seen.size()), edit->fps(), edit->engine()->milliseconds());
         report(std::abs(double(to - from) / edit->fps() - ran) < 0.3, "it plays in time");
+    // The readout counts the frames that were passed over, and only those.
+    const auto lost = [&](int each) {
+        PlaybackMeter meter;
+        meter.setProperty("source", 25.0);
+        meter.setProperty("rate", 1.0);
+        for (int i = 0; i < 24; ++i) {
+            if (each == 0 || i % each != 5)
+                meter.saw(i);
+            hands.wait(12);
+        }
+        std::fprintf(stderr, "    %d lost, %.1f of %.0f\n", meter.property("lost").toInt(),
+                     meter.property("fps").toDouble(), meter.target());
+        return meter.property("lost").toInt();
+    };
+    report(lost(0) == 0 && lost(100) == 1 && lost(8) > 1,
+           "and knows no frames lost from one, and one from several");
         report(int(seen.size()) > int(2.0 * edit->fps()), "and at full size it keeps up");
         auto* art = engine.singletonInstance<ClipArt*>("MunkiCast", "ClipArt");
         const auto dressed = [&] {
@@ -1412,25 +1309,24 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
 
         // The full screen viewer: Ctrl+F opens it, keys drive it, Escape puts it away, and the
         // page has the keyboard again afterwards.
-        const auto big = [] {
-            QWindow* found = nullptr;
-            for (QWindow* w : QGuiApplication::topLevelWindows())
-                if (w->objectName() == QLatin1String("fullScreenViewer") && w->isVisible())
-                    found = w;
-            return found;
-        };
+        const auto big = [&] { return hands.one(QStringLiteral("fullScreenViewer")); };
         edit->pause();
         hands.toFrame(int(pictures()[1].start) + 25);
-        const QWindow* const page = QGuiApplication::focusWindow();
+        QWindow* const page = QGuiApplication::focusWindow();
+        const auto was = page ? page->visibility() : QWindow::Hidden;
         // Opened from the Source viewer, where the same keys drive the source.
         workspace->focusPanel(QStringLiteral("edit-source"));
         hands.key(Qt::Key_F, Qt::ControlModifier);
         hands.wait(200);
-        if (QWindow* const w = big(); report(w != nullptr, "Ctrl+F opens the full screen viewer")) {
+        if (report(page && big(), "Ctrl+F opens the full screen viewer")) {
+            // A window of its own would leave this one covered, and a covered one gets no frames.
+            report(page->visibility() == QWindow::FullScreen &&
+                       big()->size() == QSizeF(page->size()),
+                   "in the page's own window, over all of it");
             const auto type_there = [&](int k) {
                 // The whole way round, as a keyboard's are: the page's shortcuts, then the window.
-                qt_handleKeyEvent(w, QEvent::KeyPress, k, Qt::NoModifier, QString(), false, 1);
-                qt_handleKeyEvent(w, QEvent::KeyRelease, k, Qt::NoModifier, QString(), false, 1);
+                qt_handleKeyEvent(page, QEvent::KeyPress, k, Qt::NoModifier, QString(), false, 1);
+                qt_handleKeyEvent(page, QEvent::KeyRelease, k, Qt::NoModifier, QString(), false, 1);
                 hands.wait(60);
             };
             const int before = edit->playhead();
@@ -1444,8 +1340,8 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
             type_there(Qt::Key_Escape);
             report(big() == nullptr, "Escape puts it away");
             hands.wait(200);
-            report(page != nullptr && QGuiApplication::focusWindow() == page,
-                   "and the page has the keyboard again");
+            report(QGuiApplication::focusWindow() == page && page->visibility() == was,
+                   "and the page is as it was, with the keyboard");
         }
 
         // Every key the page has, pressed with nothing picked, a clip picked and a cut picked.
@@ -1482,17 +1378,9 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
                     deaf << verb;
                 hands.wait(1);
                 edit->pause();
-                // Whatever it opened is put away the way a person would. The full screen viewer
-                // is a window of its own, so its Escape is typed there.
-                for (QWindow* w : QGuiApplication::topLevelWindows())
-                    if (w->objectName() == QLatin1String("fullScreenViewer") && w->isVisible()) {
-                        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-                        QCoreApplication::sendEvent(w, &escape);
-                        hands.wait(60);
-                        // Left open, it would keep every key after this one.
-                        if (verb != QLatin1String("full-screen"))
-                            broken << QStringLiteral("%1 opened the full screen viewer").arg(verb);
-                    }
+                if (big() && verb != QLatin1String("full-screen"))
+                    broken << QStringLiteral("%1 opened the full screen viewer").arg(verb);
+                // Whatever it opened is put away the way a person would.
                 for (int i = 0; i < 2; ++i)
                     hands.key(Qt::Key_Escape);
                 if (!edit->current() || edit->current()->validate())

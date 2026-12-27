@@ -232,21 +232,17 @@ Layout Layout::default_media() {
         return split_node(alloc, axis, std::move(kids), std::move(fr));
     };
 
-    // The shape of a media browser, which the reference screenshots all agree on: the folder
-    // tree on the left, a player top right, the list of files under it. The project's own
-    // folders -- Recordings, SourceMedia, Exports -- are what the tree starts on, so the common
-    // case of "play back what I just recorded" is two clicks from opening the tab.
+    // DaVinci Resolve's Media page: where media comes from, what it looks like and what is said
+    // about it across the top, and what the project has of it underneath, as wide as the window
+    // because that is the part that is a list.
     //
-    // The export queue shares the inspector's column rather than taking a strip across the
-    // bottom. A queue is read occasionally and ignored the rest of the time; a permanent strip
-    // would spend the tab's scarcest space on its least-watched panel.
-    const NodeId tree = tabs({"media-tree"});
-    const NodeId player = tabs({"media-player"});
-    const NodeId table = tabs({"media-table"});
-    const NodeId inspect = tabs({"media-details", "export-queue"});
-
-    const NodeId centre = split(Axis::Vertical, {player, table}, {0.52, 0.48});
-    const NodeId root = split(Axis::Horizontal, {tree, centre, inspect}, {0.16, 0.64, 0.20});
+    // The export queue shares the metadata's place rather than taking a strip of its own: a
+    // queue is read occasionally and ignored the rest of the time.
+    const NodeId upper = split(Axis::Horizontal,
+                               {tabs({"media-tree"}), tabs({"media-player"}),
+                                tabs({"media-details", "export-queue"})},
+                               {0.24, 0.50, 0.26});
+    const NodeId root = split(Axis::Vertical, {upper, tabs({"media-table"})}, {0.52, 0.48});
 
     l.erase_subtree(l.root_);
     l.root_ = root;

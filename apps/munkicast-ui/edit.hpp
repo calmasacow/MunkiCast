@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QQmlEngine>
 #include <QString>
@@ -46,6 +47,12 @@ class Edit : public QObject {
     /// rather than exposed as a model: a timeline is read whole by the Canvas that paints it,
     /// and a per-row model would be a second representation to keep in step.
     Q_PROPERTY(QVariantMap timeline READ timeline NOTIFY changed)
+    /// The open timeline's metadata and track headers without the per-clip array, for QML
+    /// panels that only need track headers and timeline bounds.
+    Q_PROPERTY(QVariantMap timelineSummary READ timelineSummary NOTIFY changed)
+    /// Monotonic counter bumped on every timeline edit so lightweight bindings avoid converting
+    /// the full timeline tree to JavaScript.
+    Q_PROPERTY(int revision READ revision NOTIFY changed)
     Q_PROPERTY(bool hasTimeline READ hasTimeline NOTIFY changed)
     /// The project's timelines, for the bins list.
     Q_PROPERTY(QVariantList timelines READ timelines NOTIFY listChanged)
@@ -69,6 +76,9 @@ class Edit : public QObject {
     /// it is the operator's scratch space for deciding which part of a file to use. Marking a
     /// range here and then inserting is what "three-point editing" means.
     Q_PROPERTY(QVariantMap source READ sourceMap NOTIFY sourceChanged)
+    /// The key of the file open in the Source viewer, so dense delegates and menus do not
+    /// rebuild `sourceMap()` just to compare keys.
+    Q_PROPERTY(QString sourceKey READ sourceKey NOTIFY sourceChanged)
 
     /// Where the playhead is. Its own signal, because playback moves it sixty times a second
     /// and nothing else about the timeline changes when it does.
@@ -115,6 +125,11 @@ public:
 
 
     [[nodiscard]] QVariantMap timeline() const;
+    [[nodiscard]] QVariantMap timelineSummary() const;
+    [[nodiscard]] int revision() const { return revision_; }
+    /// One clip's properties as QML sees them, for context menus without serializing the whole
+    /// timeline.
+    Q_INVOKABLE [[nodiscard]] QVariantMap clipDetails(const QString& id) const;
     [[nodiscard]] bool hasTimeline() const { return !open_.is_nil(); }
     [[nodiscard]] QVariantList timelines() const;
     [[nodiscard]] QString selectedClip() const;
@@ -129,6 +144,7 @@ public:
     [[nodiscard]] QVariantList levels() const;
     [[nodiscard]] double masterGain() const;
     [[nodiscard]] QVariantMap sourceMap() const;
+    [[nodiscard]] QString sourceKey() const { return source_key_; }
     [[nodiscard]] QVariantMap dragPayload() const;
 
     /// Make a timeline, add it to the project and open it. Returns its id. The format is
@@ -215,7 +231,7 @@ public:
     /// Make the edit being shown.
     bool commitPreview();
     Q_INVOKABLE void cancelPreview();
-    [[nodiscard]] bool previewing() const { return preview_.has_value(); }
+    bool previewing() const { return preview_ != nullptr; }
     /// Make an edit now. Says why when it cannot be made.
     bool apply(const std::string& label, const Change& change, const QString& gesture = {});
 
@@ -402,7 +418,19 @@ public:
     // overwrite that part into the sequence at the playhead.
 
     /// Load a file into the Source viewer. Its range starts as the whole file.
-    Q_INVOKABLE void openSource(const QString& path);
+    /// By the pool's name for a clip, or any file's path.
+    Q_INVOKABLE void openSource(const QString& key);
+    Q_INVOKABLE void closeSource();
+    /// Go to this many seconds into what is open.
+    Q_INVOKABLE void seekSource(double seconds);
+    /// Read again what the pool has to say about what is open.
+    void refreshSource();
+    /// Give the viewer the timeline again: what it is to be watched from has changed.
+    void refeed() { feedEngine(); }
+    /// A marker on what is open, where its playhead is; and what is marked of it, as a clip of
+    /// its own.
+    void markSource();
+    void subclipSource();
     /// Mark the Source viewer's in or out at a frame of the *file*.
     Q_INVOKABLE void setSourceIn(int frame);
     Q_INVOKABLE void setSourceOut(int frame);
@@ -424,7 +452,20 @@ public:
     Q_INVOKABLE void beginSourceDrag(bool video, bool audio);
     /// Begin dragging a whole file, both halves it has: a clip carried straight out of the
     /// Media Pool, with no Source viewer marks to take a range from.
-    Q_INVOKABLE void beginFileDrag(const QString& path);
+    /// `rest` is whatever else is being carried with it, to be laid down after it.
+    Q_INVOKABLE void beginFileDrag(const QString& key, const QStringList& rest = {});
+    [[nodiscard]] ldoc::Frame dragLength() const;
+    /// Clips of the pool's, one after another: "insert" at the playhead or "append" at the end.
+    Q_INVOKABLE bool placeClips(const QStringList& keys, const QString& how);
+    /// A new timeline with these on it, the shape and speed of the first.
+    Q_INVOKABLE QString timelineFromClips(const QStringList& keys, const QString& name);
+    /// Every stretch of every file that is on a timeline of this project's, in seconds.
+    [[nodiscard]] QHash<QString, QVector<QPair<double, double>>> mediaUse() const;
+    [[nodiscard]] QStringList missingMedia() const;
+    /// Point every clip on every timeline at where its file is now.
+    void relinkAll(const QHash<QString, QString>& moved);
+    /// Whether an action is one the Source viewer answers to, timeline or no timeline.
+    [[nodiscard]] static bool drivesSource(const QString& verb);
     Q_INVOKABLE void cancelSourceDrag();
     /// Drop what is being dragged onto a track at a frame. `overwrite` records over what is
     /// there; otherwise the clips after it are pushed back.
@@ -479,6 +520,9 @@ public:
     /// Where the Workbench lives, so Document can ask what still has unsaved work.
     [[nodiscard]] ldoc::Workbench& workbench() { return bench_; }
 
+    /// Playing: another screenful is being put together. Moves the playhead for it.
+    void screenful();
+
 signals:
     /// One of the page's commands was asked for, by key, menu or button.
     void performed(const QString& action);
@@ -509,6 +553,12 @@ signals:
     void manifestChanged();
 
 private:
+    void tick(bool on_screen);
+    /// Tell the inspector when what it is about has changed with the playhead.
+    void inspectUnderPlayhead();
+    /// Where the playhead was when it began to play. With nothing picked the inspector stays on
+    /// the clip there until it stops, so what is shown and what it sets are the same clip.
+    ldoc::Frame inspecting_at_ = 0;
     /// Private so that `create` is the only way in.
     ///
     /// A QML singleton with a public default constructor gets default-constructed, and the
@@ -525,7 +575,6 @@ private:
 
     /// Advance the playhead by one tick of playback. Bound to a timer rather than driven by
     /// the monitor, so the timeline keeps time even where the monitor has nothing to show.
-    void tick();
     /// Give the engine the timeline as it is shown, and the timelines inside it.
     void feedEngine();
     /// The timelines inside a timeline's compound clips, however deep, by path.
@@ -550,9 +599,14 @@ private:
     ldoc::Frame drag_out_ = 0;
     bool drag_video_ = false;
     bool drag_audio_ = false;
+    /// The pool's name for it, and for whatever else was carried along with it.
+    QString drag_key_;
+    QStringList drag_rest_;
 
     /// The Source viewer's file and its marked range, in that file's own frames.
     QString source_path_;
+    /// The pool's name for what is open: the path again, unless it is part of a file.
+    QString source_key_;
     ldoc::Frame source_in_ = 0;
     ldoc::Frame source_out_ = 0;
     ldoc::Frame source_position_ = 0;
@@ -576,6 +630,7 @@ private:
     /// Where a source edit goes and how much of the source it uses, by the three-point rules.
     struct Incoming {
         QString path;
+        QString key;
         ldoc::Frame in = 0;
         ldoc::Frame length = 0;
         ldoc::Frame at = 0;
@@ -586,6 +641,10 @@ private:
         ldoc::Frame range_out = 0;
     };
     [[nodiscard]] std::optional<Incoming> incoming();
+    /// A clip of the pool's, as much of it as is marked. Nothing if there is nothing to take.
+    [[nodiscard]] std::optional<Incoming> fromPool(const QString& key) const;
+    [[nodiscard]] class Media* media() const;
+    void keepMarks();
     [[nodiscard]] std::vector<ldoc::Placement> place(const Incoming& what,
                                                      const ldoc::Id& video,
                                                      const ldoc::Id& audio) const;
@@ -655,8 +714,9 @@ private:
     std::vector<ldoc::ClipEdge> edges_;
     std::optional<std::pair<ldoc::Id, ldoc::Frame>> gap_;
     ldoc::Id transition_;
-    std::optional<ldoc::Timeline> preview_;
+    std::shared_ptr<ldoc::Timeline> preview_;
     std::string preview_label_;
+    std::shared_ptr<const ldoc::Timeline> engine_timeline_;
     std::vector<ldoc::Id> tabs_;
     /// A stretch being played once: play around, play in to out.
     std::optional<std::pair<ldoc::Frame, ldoc::Frame>> play_range_;
@@ -672,6 +732,14 @@ private:
     mutable QHash<QString, Probe> probes_;
     mutable QVariantMap timeline_cache_;
     mutable bool timeline_stale_ = true;
+    mutable QVariantMap summary_cache_;
+    mutable bool summary_stale_ = true;
+    int revision_ = 0;
+    mutable QVariantMap inspected_cache_;
+    mutable bool inspected_stale_ = true;
+    ldoc::Id last_inspected_video_;
+    ldoc::Id last_inspected_audio_;
+    bool last_inspected_under_ = false;
     /// Which files were missing when last looked for, and when that was.
     mutable QHash<QString, std::pair<qint64, bool>> missing_;
     mutable std::map<std::string, std::pair<std::uint64_t, std::shared_ptr<const ldoc::Timeline>>>
@@ -684,7 +752,8 @@ private:
     bool drag_cursor_ = false;
     /// When the current playback run started, so the playhead follows the clock rather than
     /// counting timer ticks -- which drift, and drift differently under load.
-    qint64 started_ms_ = 0;
+    QElapsedTimer started_;
+    QElapsedTimer screenful_;
     ldoc::Frame started_frame_ = 0;
     ldoc::Id open_;
     ldoc::Id selected_clip_;

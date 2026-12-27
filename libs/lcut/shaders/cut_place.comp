@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: MunkiCast contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+// One picture on another: moved, zoomed, turned, cropped and blended. What place() in image.cpp
+// does, to the same rounding of its weights, so the two make the same picture.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0, rgba8) uniform image2D canvas;
+layout(binding = 1) uniform sampler2D picture;
+layout(push_constant) uniform Push {
+    ivec4 rect;     // the part of the canvas it can reach
+    vec4 back;      // canvas to picture
+    vec4 edges;     // left, top, right, bottom, in the picture's pixels
+    vec4 more;      // where the picture's corner lands, opacity in 256ths, softness
+    vec2 size;      // canvas pixels to a picture pixel
+    int mode;
+} p;
+
+float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+float low(vec3 c) { return min(c.r, min(c.g, c.b)); }
+float high(vec3 c) { return max(c.r, max(c.g, c.b)); }
+vec3 with_lum(vec3 c, float l) {
+    c += l - lum(c);
+    float n = low(c), x = high(c);
+    if (n < 0 && l != n) c = l + (c - l) * l / (l - n);
+    if (x > 1 && x != l) c = l + (c - l) * (1 - l) / (x - l);
+    return c;
+}
+vec3 with_sat(vec3 c, float s) {
+    float n = low(c), r = high(c) - n;
+    return r > 0 ? (c - n) / r * s : vec3(0);
+}
+float burn(float x, float y) { return x >= 1 ? 1 : y <= 0 ? 0 : 1 - min(1, (1 - x) / y); }
+float dodge(float x, float y) { return x <= 0 ? 0 : y >= 1 ? 1 : min(1, x / (1 - y)); }
+// Matches ldoc::BlendMode, which gpu.cpp checks.
+float mixed(float b, float s) {
+    switch (p.mode) {
+    case 2: return min(b, s);
+    case 3: return b * s;
+    case 4: return burn(b, s);
+    case 5: return max(0, b + s - 1);
+    case 6: return max(b, s);
+    case 7: return b + s - b * s;
+    case 8: return dodge(b, s);
+    case 9: return min(1, b + s);
+    case 10: return b < 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s);
+    case 11: return s < 0.5 ? b - (1 - 2 * s) * b * (1 - b)
+                            : b + (2 * s - 1) * ((b < 0.25 ? ((16 * b - 12) * b + 4) * b : sqrt(b)) - b);
+    case 12: return s < 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s);
+    case 13: return s < 0.5 ? burn(b, 2 * s) : dodge(b, 2 * (s - 0.5));
+    case 14: return clamp(b + 2 * s - 1, 0, 1);
+    case 15: return s < 0.5 ? min(b, 2 * s) : max(b, 2 * (s - 0.5));
+    // A little under one: eighths of a bit are lost where the CPU's sum is exact.
+    case 16: return b + s >= 1 - 1e-5 ? 1 : 0;
+    case 17: return abs(b - s);
+    case 18: return b + s - 2 * b * s;
+    case 19: return max(0, b - s);
+    case 20: return s <= 0 ? 1 : min(1, b / s);
+    default: return s;
+    }
+}
+vec3 made(vec3 under, vec3 top) {
+    if (p.mode == 21) return with_lum(with_sat(top, high(under) - low(under)), lum(under));
+    if (p.mode == 22) return with_lum(with_sat(under, high(top) - low(top)), lum(under));
+    if (p.mode == 23) return with_lum(top, lum(under));
+    if (p.mode == 24) return with_lum(under, lum(top));
+    return vec3(mixed(under.r, top.r), mixed(under.g, top.g), mixed(under.b, top.b));
+}
+
+void main() {
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy) + p.rect.xy;
+    if (any(greaterThanEqual(pos, p.rect.zw))) return;
+    vec2 r = vec2(pos) + 0.5 - p.more.xy;
+    vec2 at = vec2(p.back.x * r.x + p.back.y * r.y, p.back.z * r.x + p.back.w * r.y);
+    vec2 edge = min(at - p.edges.xy, p.edges.zw - at);
+    if (any(lessThanEqual(edge * p.size, vec2(-0.5)))) return;
+    vec2 cover = min(vec2(1), edge * p.size + 0.5);
+    if (p.more.w > 0) cover *= clamp(edge / p.more.w, 0, 1);
+    float a = p.more.z * cover.x * cover.y;
+    if (a <= 0) return;
+    vec2 f = at - 0.5;
+    ivec2 i = ivec2(floor(f + 1.0 / 1024.0)), last = textureSize(picture, 0) - 1;
+    vec2 w = max(vec2(0), floor((f - vec2(i)) * 256 + 1.0 / 16.0) / 256);
+    vec4 s = mix(mix(texelFetch(picture, clamp(i, ivec2(0), last), 0),
+                     texelFetch(picture, clamp(i + ivec2(1, 0), ivec2(0), last), 0), w.x),
+                 mix(texelFetch(picture, clamp(i + ivec2(0, 1), ivec2(0), last), 0),
+                     texelFetch(picture, clamp(i + ivec2(1, 1), ivec2(0), last), 0), w.x), w.y);
+    if (p.mode == 0) {
+        a = floor(a + 0.5) / 256;
+        if (a <= 0) return;
+        vec4 d = a >= 1 && s.a >= 1 ? vec4(0) : imageLoad(canvas, pos);
+        imageStore(canvas, pos, s * a + d * (1 - s.a * a));
+        return;
+    }
+    float sa = s.a * a / 256;
+    if (sa <= 0) return;
+    vec4 d = imageLoad(canvas, pos);
+    vec3 top = min(vec3(1), s.rgb / s.a), under = d.a > 0 ? min(vec3(1), d.rgb / d.a) : vec3(0);
+    vec3 c = sa * (1 - d.a) * top + sa * d.a * made(under, top) + (1 - sa) * d.a * under;
+    imageStore(canvas, pos, clamp(vec4(c, sa + d.a * (1 - sa)), 0, 1));
+}

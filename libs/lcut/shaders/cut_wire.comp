@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: MunkiCast contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+// A finished picture as an encoder wants it: BT.709, video range, NV12 or ten-bit 4:2:2.
+// An invocation owns four pixels across (and two down, for NV12), so every store is a whole word.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 1) uniform sampler2D picture;
+layout(std430, binding = 4) writeonly buffer Wire { uint data[]; };
+// Width, height, bytes to a row of Y; and 0 for NV12 or 1 for 4:2:2.
+layout(push_constant) uniform Push { ivec4 info; } p;
+
+const vec3 k = vec3(0.2126, 0.7152, 0.0722);
+vec3 at(uint x, uint y) {
+    return texelFetch(picture, min(ivec2(x, y), p.info.xy - 1), 0).rgb;
+}
+vec2 colour(vec3 c) {
+    float y = dot(c, k);
+    return 128 + 224 * vec2((c.b - y) / (2 * (1 - k.b)), (c.r - y) / (2 * (1 - k.r)));
+}
+float grey(vec3 c) { return 16 + 219 * dot(c, k); }
+uint word(vec4 v) {
+    uvec4 b = uvec4(clamp(v, 0, 255) + 0.5);
+    return b.x | b.y << 8 | b.z << 16 | b.w << 24;
+}
+uint pair(vec2 v) {
+    uvec2 b = uvec2(clamp(v * 4, 0, 1023) + 0.5);
+    return b.x | b.y << 16;
+}
+void main() {
+    uint w = p.info.x, h = p.info.y, row = p.info.z;
+    uint x = gl_GlobalInvocationID.x * 4;
+    if (p.info.w == 1) {
+        uint y = gl_GlobalInvocationID.y;
+        if (x >= w || y >= h) return;
+        vec3 a = at(x, y), b = at(x + 1, y), c = at(x + 2, y), d = at(x + 3, y);
+        data[(y * row >> 2) + (x >> 1)] = pair(vec2(grey(a), grey(b)));
+        data[(y * row >> 2) + (x >> 1) + 1] = pair(vec2(grey(c), grey(d)));
+        vec2 l = colour((a + b) / 2), r = colour((c + d) / 2);
+        uint half_row = row / 2;
+        data[(h * row + y * half_row + x) >> 2] = pair(vec2(l.x, r.x));
+        data[(h * row + h * half_row + y * half_row + x) >> 2] = pair(vec2(l.y, r.y));
+        return;
+    }
+    uint y = gl_GlobalInvocationID.y * 2;
+    if (x >= w || y >= h) return;
+    vec3 c[8];
+    for (uint i = 0; i < 8; ++i) c[i] = at(x + i % 4, y + i / 4);
+    for (uint r = 0; r < 2 && y + r < h; ++r)
+        data[((y + r) * row + x) >> 2] =
+            word(vec4(grey(c[r * 4]), grey(c[r * 4 + 1]), grey(c[r * 4 + 2]), grey(c[r * 4 + 3])));
+    data[(h * row + y / 2 * row + x) >> 2] = word(vec4(colour((c[0] + c[1] + c[4] + c[5]) / 4),
+                                                       colour((c[2] + c[3] + c[6] + c[7]) / 4)));
+}

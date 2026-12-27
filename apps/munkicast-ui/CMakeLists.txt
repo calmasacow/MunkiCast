@@ -43,19 +43,31 @@ qt_add_executable(munkicast-ui
     assetcache.hpp
     clipart.cpp
     clipart.hpp
+    iconprovider.cpp
+    iconprovider.hpp
+    storage.cpp
+    storage.hpp
+    copier.cpp
+    copier.hpp
+    media_pool.cpp
     media.cpp
     media.hpp
     edit.cpp
     edit_actions.cpp
+    edit_pool.cpp
     edit_inspector.cpp
     edit.hpp
     editconvert.hpp
     deliver.cpp
     editcheck.cpp
+    mediacheck.cpp
+    checkhands.hpp
     editengine.cpp
     deliver.hpp
     editcheck.hpp
     editengine.hpp
+    sharedpicture.cpp
+    sharedpicture.hpp
     editpaint.cpp
     editpaint.hpp
     timelineview.cpp
@@ -172,6 +184,12 @@ qt_add_qml_module(munkicast-ui
         qml/MediaImportDialog.qml
         qml/PoolDragGhost.qml
         qml/MediaTreePanel.qml
+        qml/MediaPool.qml
+        qml/MediaTopBar.qml
+        qml/MediaCopyDialog.qml
+        qml/SmartBinDialog.qml
+        qml/NamePrompt.qml
+        qml/Stars.qml
         qml/MediaPlayerPanel.qml
         qml/MediaTablePanel.qml
         qml/MediaDetailsPanel.qml
@@ -188,6 +206,7 @@ qt_add_qml_module(munkicast-ui
         qml/EditIndexPanel.qml
         qml/EditKey.qml
         qml/EditNumber.qml
+        qml/EditFps.qml
         qml/EditRow.qml
         qml/EditScrub.qml
         qml/EditSection.qml
@@ -265,6 +284,13 @@ target_link_libraries(munkicast-ui PRIVATE
     Qt6::WebEngineQuick
 )
 
+# The Edit page's viewers show the pictures lcut leaves on the graphics card.
+if(NOT WIN32 AND NOT APPLE)
+    find_package(Vulkan REQUIRED)
+    target_link_libraries(munkicast-ui PRIVATE Vulkan::Vulkan)
+    target_compile_definitions(munkicast-ui PRIVATE MUNKICAST_SHARED_PICTURES=1)
+endif()
+
 # The shell spawns this. A path baked in at build time is the one the self-check runs, rather
 # than whatever happens to be first on PATH.
 if(NOT WIN32)
@@ -304,7 +330,8 @@ if(MUNKICAST_BUILD_TESTS AND NOT WIN32)
         ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
     # The stage against the exported page, pixel for pixel, and its handles under a real pointer.
     add_test(NAME edit_page_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-edit)
-    set_tests_properties(edit_page_self_check PROPERTIES TIMEOUT 180 LABELS "needs-qt-threads"
+    add_test(NAME media_page_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-media)
+    set_tests_properties(edit_page_self_check media_page_self_check PROPERTIES TIMEOUT 180 LABELS "needs-qt-threads"
         ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
     add_test(NAME graphics_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-graphics)
     set_tests_properties(graphics_self_check PROPERTIES TIMEOUT 150 LABELS "needs-qt-threads"

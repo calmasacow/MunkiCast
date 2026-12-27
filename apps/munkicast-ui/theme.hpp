@@ -35,9 +35,7 @@ class Theme : public QObject {
     Q_PROPERTY(QString source READ source NOTIFY changed)
 
 public:
-    explicit Theme(QObject* parent = nullptr);
-
-    static Theme* create(QQmlEngine*, QJSEngine*) { return new Theme; }
+    static Theme* create(QQmlEngine* engine, QJSEngine*);
 
     [[nodiscard]] QVariantMap colors() const { return colors_; }
     [[nodiscard]] QString name() const { return name_; }
@@ -52,6 +50,7 @@ signals:
     void notice(const QString& text);
 
 private:
+    explicit Theme(QObject* parent = nullptr);
     void rewatch();
     void apply(const ltheme::Palette& p, QString name);
 

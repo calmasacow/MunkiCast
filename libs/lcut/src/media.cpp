@@ -3,9 +3,12 @@
 
 #include "lcut/media.hpp"
 
+#include "lcut/gpu.hpp"
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/dict.h>
 #include <libavutil/display.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -14,8 +17,13 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <list>
+#include <string_view>
 #include <thread>
 
 namespace lcut {
@@ -26,24 +34,38 @@ namespace {
 constexpr std::size_t kOpenFiles = 12;
 /// Frames kept from going backwards or stepping to and fro, by how much they weigh.
 constexpr std::size_t kFrameBytes = 192ULL * 1024 * 1024;
+/// And what the card's decoders may hold between them. One for UHD is half a gigabyte.
+constexpr std::size_t kDecoderBytes = 1536ULL * 1024 * 1024;
+/// And the frames kept on it, of all the files together.
+constexpr std::size_t kCardBytes = 192ULL * 1024 * 1024;
+/// How long before a frame that is wanted every one is decoded, so that the one before it, and
+/// how long that lasts, are what they are.
+constexpr double kNear = 0.15;
+/// How many frames may be read before a shot that was coming is taken not to be.
+constexpr std::uint64_t kReserved = 2000;
 constexpr int kSoundBlock = kSampleRate;
 constexpr std::size_t kSoundBlocks = 90;
 
 struct FormatDeleter {
     void operator()(AVFormatContext* p) const { avformat_close_input(&p); }
 };
+
 struct CodecDeleter {
     void operator()(AVCodecContext* p) const { avcodec_free_context(&p); }
 };
+
 struct FrameDeleter {
     void operator()(AVFrame* p) const { av_frame_free(&p); }
 };
+
 struct PacketDeleter {
     void operator()(AVPacket* p) const { av_packet_free(&p); }
 };
+
 struct SwsDeleter {
     void operator()(SwsContext* p) const { sws_freeContext(p); }
 };
+
 struct SwrDeleter {
     void operator()(SwrContext* p) const { swr_free(&p); }
 };
@@ -58,8 +80,20 @@ struct Stream {
     /// The time the file's own clock starts at, which is not always zero.
     double origin = 0.0;
     bool draining = false;
+    /// Pictures from before this that no other is made from need not be decoded: they are only
+    /// on the way. It is most of what a jump into the middle of a file costs.
+    double skip_before = -1.0;
 
-    bool open(const std::string& path, AVMediaType type) {
+    /// The card's decoder if there is one for it, which only the first frame can say for sure.
+    static AVPixelFormat choose(AVCodecContext* c, const AVPixelFormat* offered) {
+        for (const AVPixelFormat* f = offered; *f != AV_PIX_FMT_NONE; ++f)
+            if (*f == AV_PIX_FMT_VULKAN)
+                return *f;
+        return avcodec_default_get_format(c, offered);
+    }
+
+    /// `card` is the FFmpeg device to decode on, or null.
+    bool open(const std::string& path, AVMediaType type, AVBufferRef* card = nullptr) {
         AVFormatContext* raw = nullptr;
         if (avformat_open_input(&raw, path.c_str(), nullptr, nullptr) < 0)
             return false;
@@ -79,8 +113,20 @@ struct Stream {
             return false;
         codec->pkt_timebase = stream->time_base;
         // Half the machine at most: a show may be on air from the rest of it.
-        codec->thread_count =
-            int(std::clamp(std::thread::hardware_concurrency() / 2, 1U, 8U));
+        codec->thread_count = int(std::clamp(std::thread::hardware_concurrency() / 2, 1U, 8U));
+        for (int i = 0; card; ++i) {
+            const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, i);
+            if (!config)
+                break;
+            if (config->pix_fmt != AV_PIX_FMT_VULKAN)
+                continue;
+            codec->hw_device_ctx = av_buffer_ref(card);
+            codec->get_format = choose;
+            codec->thread_count = 1;
+            // Those in hand here, over and above what the decoder keeps for itself.
+            codec->extra_hw_frames = 4;
+            break;
+        }
         if (avcodec_open2(codec.get(), decoder, nullptr) < 0)
             return false;
         origin = raw->start_time != AV_NOPTS_VALUE ? double(raw->start_time) / AV_TIME_BASE : 0.0;
@@ -112,8 +158,15 @@ struct Stream {
                     break;
                 }
                 const bool ours = packet->stream_index == stream->index;
-                if (ours)
+                if (ours) {
+                    const std::int64_t pts = packet->pts;
+                    codec->skip_frame =
+                        pts != AV_NOPTS_VALUE &&
+                                double(pts) * av_q2d(stream->time_base) - origin < skip_before
+                            ? AVDISCARD_NONREF
+                            : AVDISCARD_DEFAULT;
                     avcodec_send_packet(codec.get(), packet.get());
+                }
                 av_packet_unref(packet.get());
                 if (ours)
                     break;
@@ -137,6 +190,11 @@ struct MediaReader::Video {
     bool good = false;
     bool still = false;
     std::uint64_t used = 0;
+    /// The picture this was last read for.
+    std::uint64_t read_for = 0;
+    /// When it was opened for a shot still to come, by the reader's clock. 0 once that has.
+    std::uint64_t expected = 0;
+    double expected_at = 0.0;
     double length = 0.0;
     /// How long one frame lasts, for when the next one does not say.
     double each = 1.0 / 30.0;
@@ -153,6 +211,23 @@ struct MediaReader::Video {
     bool finished = false;
 
     std::unique_ptr<SwsContext, SwsDeleter> scaler;
+    /// What `scaler` was made for.
+    std::array<int, 5> scales{};
+
+    /// Whether the frame in hand is the one at `at`.
+    [[nodiscard]] bool shows(double at) const {
+        return have && at >= held_at && at < (have_next ? next_at : held_at + each);
+    }
+
+    /// Whether that frame has been made this size already.
+    [[nodiscard]] bool kept_at(double at, int w, int h) const {
+        return std::ranges::any_of(
+            kept, [&](const Kept& k) { return k.w == w && k.h == h && at >= k.from && at < k.to; });
+    }
+
+    /// Whether reading on to it beats seeking.
+    [[nodiscard]] bool near(double at) const { return have && at >= held_at && at < held_at + 3.0; }
+
     struct Kept {
         double from = 0.0;
         double to = 0.0;
@@ -160,6 +235,7 @@ struct MediaReader::Video {
         int h = 0;
         ImagePtr picture;
     };
+
     std::list<Kept> kept;
     std::size_t weight = 0;
     double asked = 0.0;
@@ -192,16 +268,79 @@ struct MediaReader::Video {
         return true;
     }
 
+    static std::unique_ptr<Video> open(const std::string& path, AVBufferRef* card) {
+        auto v = std::make_unique<Video>();
+        v->good = v->in.open(path, AVMEDIA_TYPE_VIDEO, card);
+        if (!v->good)
+            return v;
+        const AVStream& s = *v->in.stream;
+        const AVRational rate = av_guess_frame_rate(v->in.format.get(), v->in.stream, nullptr);
+        if (rate.num > 0 && rate.den > 0)
+            v->each = av_q2d(av_inv_q(rate));
+        const auto duration = v->in.format->duration;
+        v->length = duration != AV_NOPTS_VALUE ? double(duration) / AV_TIME_BASE : 0.0;
+        v->still = s.nb_frames == 1 || (duration == AV_NOPTS_VALUE && s.nb_frames <= 1) ||
+                   (s.disposition & AV_DISPOSITION_ATTACHED_PIC);
+        if (const std::string_view name = v->in.format->iformat->name;
+            name.starts_with("image2") || name.ends_with("_pipe"))
+            v->still = true;
+        const AVRational sar =
+            av_guess_sample_aspect_ratio(v->in.format.get(), v->in.stream, nullptr);
+        if (sar.num > 0 && sar.den > 0)
+            v->pixel_shape = av_q2d(sar);
+        const AVCodecParameters& par = *s.codecpar;
+        if (const AVPacketSideData* side = av_packet_side_data_get(
+                par.coded_side_data, par.nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)) {
+            const double angle =
+                av_display_rotation_get(reinterpret_cast<const std::int32_t*>(side->data));
+            if (std::isfinite(angle))
+                v->turns = ((int(std::lround(-angle / 90.0)) % 4) + 4) % 4;
+        }
+        return v;
+    }
+
+    bool start(double at) {
+        in.skip_before = at - kNear;
+        in.seek(at);
+        have = have_next = finished = false;
+        return step();
+    }
+
+    /// Go to the keyframe before `at`, from where it is read up to.
+    bool go(const std::string& path, double at) {
+        const bool any = start(at);
+        if (in.codec->hw_device_ctx && (!any || held->format != AV_PIX_FMT_VULKAN)) {
+            // Not one the card can decode after all. From here on it is this side's, with threads.
+            if (!in.open(path, AVMEDIA_TYPE_VIDEO) || !start(at))
+                return false;
+        } else if (!any) {
+            return false;
+        }
+        // It can land late, which some files do. Then it is from the beginning.
+        return held_at <= at + each || start(0.0);
+    }
+
+    static std::size_t weigh(const Image& image) {
+        return image.stride() * std::size_t(image.height);
+    }
+
+    /// What its decoder holds on the card.
+    [[nodiscard]] std::size_t held_there() const {
+        if (!good || !in.codec->hw_device_ctx)
+            return 0;
+        return std::size_t(in.codec->width) * std::size_t(in.codec->height) * 3 / 2 * 40;
+    }
+
     void remember(double from, double to, ImagePtr picture, int w, int h) {
-        weight += picture->px.size();
+        weight += weigh(*picture);
         kept.push_front({from, to, w, h, std::move(picture)});
         while (weight > kFrameBytes && kept.size() > 2) {
-            weight -= kept.back().picture->px.size();
+            weight -= weigh(*kept.back().picture);
             kept.pop_back();
         }
     }
 
-    ImagePtr convert(int box_w, int box_h) {
+    ImagePtr convert(int box_w, int box_h, Gpu* gpu) {
         const AVFrame& f = *held;
         // Shaped as it should be seen: pixels that are not square, and a picture on its side.
         double pw = f.width * pixel_shape;
@@ -213,6 +352,11 @@ struct MediaReader::Video {
         const double shrink = std::min(1.0, k);
         int w = std::max(1, int(std::lround(pw * shrink)));
         int h = std::max(1, int(std::lround(ph * shrink)));
+        if (gpu)
+            if (ImagePtr made = gpu->decoded(f, w, h, turns))
+                return made;
+        if (f.format == AV_PIX_FMT_VULKAN)
+            return nullptr;
         const int sw = turns % 2 ? h : w;
         const int sh = turns % 2 ? w : h;
 
@@ -221,45 +365,84 @@ struct MediaReader::Video {
         // The old names that carried the range in them; the scaler wants the plain one.
         const auto plain = [](int format) {
             switch (format) {
-            case AV_PIX_FMT_YUVJ420P: return AV_PIX_FMT_YUV420P;
-            case AV_PIX_FMT_YUVJ422P: return AV_PIX_FMT_YUV422P;
-            case AV_PIX_FMT_YUVJ444P: return AV_PIX_FMT_YUV444P;
-            default:                  return AVPixelFormat(format);
+            case AV_PIX_FMT_YUVJ420P:
+                return AV_PIX_FMT_YUV420P;
+            case AV_PIX_FMT_YUVJ422P:
+                return AV_PIX_FMT_YUV422P;
+            case AV_PIX_FMT_YUVJ444P:
+                return AV_PIX_FMT_YUV444P;
+            default:
+                return AVPixelFormat(format);
             }
         };
-        scaler.reset(sws_getCachedContext(scaler.release(), f.width, f.height, plain(f.format),
-                                          sw, sh, AV_PIX_FMT_RGBA,
-                                          SWS_BILINEAR | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT,
-                                          nullptr, nullptr, nullptr));
-        if (!scaler)
-            return nullptr;
+        if (const std::array<int, 5> wanted{f.width, f.height, plain(f.format), sw, sh};
+            !scaler || scales != wanted) {
+            scaler.reset(sws_alloc_context());
+            SwsContext* s = scaler.get();
+            if (!s)
+                return nullptr;
+            av_opt_set_int(s, "srcw", f.width, 0);
+            av_opt_set_int(s, "srch", f.height, 0);
+            av_opt_set_int(s, "src_format", plain(f.format), 0);
+            av_opt_set_int(s, "dstw", sw, 0);
+            av_opt_set_int(s, "dsth", sh, 0);
+            av_opt_set_int(s, "dst_format", AV_PIX_FMT_RGBA, 0);
+            av_opt_set_int(s, "sws_flags", SWS_BILINEAR | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, 0);
+            // A quarter of the machine: this was most of what a frame cost.
+            av_opt_set_int(s, "threads",
+                           std::clamp(std::thread::hardware_concurrency() / 4, 1U, 4U), 0);
+            if (sws_init_context(s, nullptr, nullptr) < 0) {
+                scaler.reset();
+                return nullptr;
+            }
+            scales = wanted;
+        }
         // A file that does not say which matrix it was made with is taken to be what its size
         // says it is.
-        const int matrix = f.colorspace == AVCOL_SPC_BT2020_NCL ||
-                                   f.colorspace == AVCOL_SPC_BT2020_CL
-                               ? SWS_CS_BT2020
-                           : f.colorspace == AVCOL_SPC_BT709       ? SWS_CS_ITU709
-                           : f.colorspace == AVCOL_SPC_UNSPECIFIED ? (f.height >= 720
-                                                                          ? SWS_CS_ITU709
-                                                                          : SWS_CS_ITU601)
-                                                                   : SWS_CS_ITU601;
+        const int matrix =
+            f.colorspace == AVCOL_SPC_BT2020_NCL || f.colorspace == AVCOL_SPC_BT2020_CL
+                ? SWS_CS_BT2020
+            : f.colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709
+            : f.colorspace == AVCOL_SPC_UNSPECIFIED
+                ? (f.height >= 720 ? SWS_CS_ITU709 : SWS_CS_ITU601)
+                : SWS_CS_ITU601;
         const int* coefficients = sws_getCoefficients(matrix);
         const bool full = f.color_range == AVCOL_RANGE_JPEG || plain(f.format) != f.format;
         sws_setColorspaceDetails(scaler.get(), coefficients, full, coefficients, 1, 0, 1 << 16,
                                  1 << 16);
 
         auto out = std::make_shared<Image>(sw, sh);
-        std::uint8_t* planes[4] = {out->px.data()};
-        const int strides[4] = {int(out->stride())};
-        if (sws_scale(scaler.get(), f.data, f.linesize, 0, f.height, planes, strides) <= 0)
+        // As frames, which is the only way it will use more than one thread. The buffer is the
+        // picture's own; the frame only borrows it.
+        const std::unique_ptr<AVFrame, FrameDeleter> to{av_frame_alloc()};
+        if (!to)
+            return nullptr;
+        to->width = sw;
+        to->height = sh;
+        to->format = AV_PIX_FMT_RGBA;
+        to->data[0] = out->px.data();
+        to->linesize[0] = int(out->stride());
+        to->buf[0] = av_buffer_create(
+            out->px.data(), out->px.size(), [](void*, std::uint8_t*) {}, nullptr, 0);
+        if (!to->buf[0] || sws_scale_frame(scaler.get(), to.get(), &f) < 0)
             return nullptr;
         if (alpha) {
-            for (std::size_t i = 0; i < out->px.size(); i += 4)
-                for (std::size_t c = 0; c < 3; ++c)
-                    out->px[i + c] = std::uint8_t((out->px[i + c] * out->px[i + 3] + 127) / 255);
+            parallel(sh, [&](int y0, int y1) {
+                for (int y = y0; y < y1; ++y) {
+                    std::uint8_t* row = out->row(y);
+                    for (int x = 0; x < sw; ++x, row += 4)
+                        for (int c = 0; c < 3; ++c)
+                            row[c] = std::uint8_t((row[c] * row[3] + 127) / 255);
+                }
+            });
         } else {
-            for (std::size_t i = 3; i < out->px.size(); i += 4)
-                out->px[i] = 255;
+            parallel(sh, [&](int y0, int y1) {
+                for (int y = y0; y < y1; ++y) {
+                    std::uint8_t* row = out->row(y);
+                    for (int x = 0; x < sw; ++x)
+                        row[std::size_t(x) * 4 + 3] = 255;
+                }
+            });
             out->opaque = true;
         }
         if (turns == 0)
@@ -322,9 +505,9 @@ struct MediaReader::Audio {
         const std::size_t old = spare.size();
         spare.resize(old + std::size_t(std::max(0, room)) * 2);
         auto* to = reinterpret_cast<std::uint8_t*>(spare.data() + old);
-        const int got = swr_convert(resampler.get(), &to, room,
-                                    const_cast<const std::uint8_t**>(f.extended_data),
-                                    f.nb_samples);
+        const int got =
+            swr_convert(resampler.get(), &to, room,
+                        const_cast<const std::uint8_t**>(f.extended_data), f.nb_samples);
         spare.resize(old + std::size_t(std::max(0, got)) * 2);
         reached += std::max(0, got);
         return true;
@@ -351,8 +534,8 @@ struct MediaReader::Audio {
         if (reached < 0 || reached <= from)
             return nullptr;
         std::vector<float> made(std::size_t(kSoundBlock) * 2, 0.0F);
-        for (std::int64_t i = std::max(from, spare_at);
-             i < std::min(from + kSoundBlock, reached); ++i)
+        for (std::int64_t i = std::max(from, spare_at); i < std::min(from + kSoundBlock, reached);
+             ++i)
             for (std::int64_t c = 0; c < 2; ++c)
                 made[std::size_t((i - from) * 2 + c)] = spare[std::size_t((i - spare_at) * 2 + c)];
         // What comes after this second is the start of the next; what came before is done with.
@@ -369,59 +552,138 @@ struct MediaReader::Audio {
     }
 };
 
-MediaReader::MediaReader() = default;
+MediaReader::MediaReader(std::shared_ptr<Gpu> gpu) : gpu_(std::move(gpu)) {}
+
 MediaReader::~MediaReader() = default;
 
 void MediaReader::close() {
+    coming_.clear();
     videos_.clear();
     audios_.clear();
 }
 
 namespace {
 /// The one not used for longest makes way.
-template <typename Map> void make_room(Map& files) {
-    if (files.size() < kOpenFiles)
-        return;
-    files.erase(std::ranges::min_element(files, {}, [](const auto& f) { return f.second->used; }));
+template <typename Map>
+void make_room(Map& files) {
+    while (files.size() >= kOpenFiles)
+        files.erase(
+            std::ranges::min_element(files, {}, [](const auto& f) { return f.second->used; }));
 }
 } // namespace
 
-MediaReader::Video* MediaReader::video(const std::string& path) {
-    auto it = videos_.find(path);
-    if (it == videos_.end()) {
+struct MediaReader::Coming {
+    std::string path;
+    double seconds = 0.0;
+    /// Set when it is wanted at once, and the shot on screen is no longer to be given way to.
+    std::shared_ptr<std::atomic<bool>> hurry;
+    std::future<std::unique_ptr<Video>> video;
+};
+
+void MediaReader::expect(const std::string& path, double seconds, bool soon) {
+    seconds = std::max(0.0, seconds);
+    for (const Coming& c : coming_)
+        if (c.path == path && std::abs(c.seconds - seconds) < 0.5)
+            return;
+    for (auto [it, end] = videos_.equal_range(path); it != end; ++it)
+        if (const Video& v = *it->second;
+            !v.good || v.still || (v.expected && std::abs(v.expected_at - seconds) < 0.5))
+            return;
+    // Two at a time, or a run of short shots would be all of them being opened at once.
+    if (coming_.size() >= 2)
+        return;
+    auto hurry = std::make_shared<std::atomic<bool>>(soon);
+    auto video = std::async(std::launch::async, [path, seconds, hurry, gpu = gpu_] {
+        using Clock = std::chrono::steady_clock;
+        auto v = Video::open(path, gpu ? gpu->device() : nullptr);
+        const double at = seconds + v->each * 0.02;
+        if (v->good && !v->still && v->go(path, at))
+            for (auto began = Clock::now();
+                 v->have_next && at >= v->next_at && v->step(); began = Clock::now())
+                if (!*hurry)
+                    std::this_thread::sleep_for(Clock::now() - began);
+        return v;
+    });
+    coming_.push_back({path, seconds, std::move(hurry), std::move(video)});
+}
+
+void MediaReader::arrive(const std::string& path, double seconds) {
+    // What is playing may only be passing where another shot of the same file is to start.
+    const auto [first, last] = videos_.equal_range(path);
+    const bool playing = std::any_of(first, last, [&](const auto& f) {
+        const Video& v = *f.second;
+        return v.have && !v.expected && v.read_for + 1 == picture_ &&
+               seconds >= v.held_at - v.each && seconds < v.held_at + kNear;
+    });
+    std::erase_if(coming_, [&](Coming& c) {
+        // One that is wanted now is waited for. Starting again would take longer.
+        const bool now = !playing && c.path == path && std::abs(c.seconds - seconds) < 0.5;
+        if (now)
+            *c.hurry = true;
+        if (!now && c.video.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return false;
+        auto v = c.video.get();
+        v->used = v->expected = ++clock_;
+        v->expected_at = c.seconds;
         make_room(videos_);
-        auto v = std::make_unique<Video>();
-        v->good = v->in.open(path, AVMEDIA_TYPE_VIDEO);
-        if (v->good) {
-            const AVStream& s = *v->in.stream;
-            const AVRational rate =
-                av_guess_frame_rate(v->in.format.get(), v->in.stream, nullptr);
-            if (rate.num > 0 && rate.den > 0)
-                v->each = av_q2d(av_inv_q(rate));
-            const auto duration = v->in.format->duration;
-            v->length = duration != AV_NOPTS_VALUE ? double(duration) / AV_TIME_BASE : 0.0;
-            v->still = s.nb_frames == 1 || (duration == AV_NOPTS_VALUE && s.nb_frames <= 1) ||
-                       (s.disposition & AV_DISPOSITION_ATTACHED_PIC);
-            if (const std::string_view name = v->in.format->iformat->name;
-                name.starts_with("image2") || name.ends_with("_pipe"))
-                v->still = true;
-            const AVRational sar =
-                av_guess_sample_aspect_ratio(v->in.format.get(), v->in.stream, nullptr);
-            if (sar.num > 0 && sar.den > 0)
-                v->pixel_shape = av_q2d(sar);
-            const AVCodecParameters& par = *s.codecpar;
-            if (const AVPacketSideData* side =
-                    av_packet_side_data_get(par.coded_side_data, par.nb_coded_side_data,
-                                            AV_PKT_DATA_DISPLAYMATRIX)) {
-                const double angle =
-                    av_display_rotation_get(reinterpret_cast<const std::int32_t*>(side->data));
-                if (std::isfinite(angle))
-                    v->turns = ((int(std::lround(-angle / 90.0)) % 4) + 4) % 4;
+        videos_.emplace(c.path, std::move(v));
+        return true;
+    });
+}
+
+MediaReader::Video* MediaReader::video(const std::string& path, double seconds, int w, int h) {
+    if (!coming_.empty())
+        arrive(path, seconds);
+    auto [it, end] = videos_.equal_range(path);
+    if (it != end && seconds >= 0.0) {
+        // One with that very frame in hand, or the one that has least far to read on to it, or
+        // any. One opened ahead of time is for the shot it was opened for, and is left alone by
+        // another shot of the same file going past the same place. But for a frame in hand, not
+        // one that this picture has had a shot from already: that is the other shot's place in
+        // the file. When there is none, another is opened below.
+        auto best = end;
+        double least = 1e18;
+        for (auto f = it; f != end; ++f) {
+            const Video& v = *f->second;
+            const double at = seconds + v.each * 0.02;
+            const bool kept_for = v.expected && clock_ < v.expected + kReserved;
+            const double away = !v.good || v.still    ? -1.0
+                                : kept_for            ? (v.shows(at) ? 0.0 : 1e18)
+                                : v.shows(at)         ? -1.0
+                                : v.kept_at(at, w, h) ? 0.3
+                                : picture_ != 0 && v.read_for == picture_ ? 1e18
+                                : v.near(at)                              ? at - v.held_at
+                                                                          : 1e9;
+            if (away < least) {
+                least = away;
+                best = f;
             }
         }
-        it = videos_.emplace(path, std::move(v)).first;
+        it = best;
+    }
+    if (it == end) {
+        make_room(videos_);
+        for (;;) {
+            std::size_t there = 0;
+            for (const auto& [name, v] : videos_)
+                there += v->held_there();
+            if (there < kDecoderBytes)
+                break;
+            // Never one that this picture or the last had a shot from, whatever they weigh.
+            auto oldest = videos_.end();
+            for (auto f = videos_.begin(); f != videos_.end(); ++f)
+                if (f->second->read_for + 1 < picture_ &&
+                    (oldest == videos_.end() || f->second->used < oldest->second->used))
+                    oldest = f;
+            if (oldest == videos_.end())
+                break;
+            videos_.erase(oldest);
+        }
+        it = videos_.emplace(path, Video::open(path, gpu_ ? gpu_->device() : nullptr));
     }
     it->second->used = ++clock_;
+    it->second->read_for = picture_;
+    it->second->expected = 0;
     return it->second->good ? it->second.get() : nullptr;
 }
 
@@ -446,7 +708,7 @@ double MediaReader::seconds(const std::string& path) {
 }
 
 ImagePtr MediaReader::frame(const std::string& path, double seconds, int w, int h) {
-    Video* v = video(path);
+    Video* v = video(path, std::max(0.0, seconds), w, h);
     if (!v || w <= 0 || h <= 0)
         return nullptr;
     // A frame's time and a timeline's are the same instant written two ways; a hair's
@@ -465,34 +727,41 @@ ImagePtr MediaReader::frame(const std::string& path, double seconds, int w, int 
         return v->have_next ? v->next_at : v->still ? 1e18 : v->held_at + v->each;
     };
     // Behind what is in hand, or far enough ahead that going there beats reading up to it.
-    const bool reading_on = v->have && at >= v->held_at && at < v->held_at + 3.0;
-    if (!reading_on && !(v->still && v->have)) {
-        v->in.seek(at);
-        v->have = v->have_next = v->finished = false;
-        if (!v->step())
+    if (!v->near(at) && !(v->still && v->have)) {
+        if (!v->go(path, at))
             return nullptr;
-        if (v->held_at > at + v->each) {
-            // It landed late, which some files do. Start again from the beginning.
-            v->in.seek(0.0);
-            v->have = v->have_next = v->finished = false;
-            if (!v->step())
-                return nullptr;
-        }
     }
+    v->in.skip_before = backwards ? -1.0 : at - kNear;
     while (v->have_next && at >= v->next_at) {
         if (backwards) {
             // The ones passed on the way are the ones about to be asked for.
-            if (ImagePtr passed = v->convert(w, h))
+            if (ImagePtr passed = v->convert(w, h, gpu_.get()))
                 v->remember(v->held_at, until(), std::move(passed), w, h);
         }
         if (!v->step())
             break;
     }
-    ImagePtr made = v->convert(w, h);
+    ImagePtr made = v->convert(w, h, gpu_.get());
     if (made) {
         const bool first = v->held_at > at;
         const bool last = !v->have_next;
         v->remember(first ? 0.0 : v->held_at, last ? 1e18 : until(), made, w, h);
+        std::size_t there = 0;
+        for (const auto& [name, f] : videos_)
+            there += gpu_ ? f->weight : 0;
+        while (there > kCardBytes) {
+            // From whichever has gone longest without being looked at, and never the last one.
+            Video* oldest = nullptr;
+            for (const auto& [name, f] : videos_)
+                if (f->kept.size() > 1 && (!oldest || f->used < oldest->used))
+                    oldest = f.get();
+            if (!oldest)
+                break;
+            const std::size_t less = Video::weigh(*oldest->kept.back().picture);
+            oldest->kept.pop_back();
+            oldest->weight -= less;
+            there -= less;
+        }
     }
     return made;
 }
@@ -503,11 +772,10 @@ ImagePtr MediaReader::glance(const std::string& path, double seconds, int w, int
         return nullptr;
     v->in.seek(v->still ? 0.0 : seconds);
     v->have = v->have_next = v->finished = false;
-    return v->step() ? v->convert(w, h) : nullptr;
+    return v->step() ? v->convert(w, h, gpu_.get()) : nullptr;
 }
 
-bool MediaReader::sound(const std::string& path, double from, double step,
-                        std::span<float> out) {
+bool MediaReader::sound(const std::string& path, double from, double step, std::span<float> out) {
     std::ranges::fill(out, 0.0F);
     Audio* a = audio(path);
     if (!a)
@@ -544,14 +812,161 @@ bool MediaReader::sound(const std::string& path, double from, double step,
             const float p1 = sample(i, c);
             const float p2 = sample(i + 1, c);
             const float p3 = sample(i + 2, c);
-            out[std::size_t(n) * 2 + c] =
-                p1 + 0.5F * f *
-                         (p2 - p0 +
-                          f * (2.0F * p0 - 5.0F * p1 + 4.0F * p2 - p3 +
-                               f * (3.0F * (p1 - p2) + p3 - p0)));
+            out[std::size_t(n) * 2 + c] = p1 + 0.5F * f *
+                                                   (p2 - p0 +
+                                                    f * (2.0F * p0 - 5.0F * p1 + 4.0F * p2 - p3 +
+                                                         f * (3.0F * (p1 - p2) + p3 - p0)));
         }
     }
     return true;
+}
+
+ProbeInfo probe(const std::string& path) {
+    ProbeInfo info;
+    if (path.empty())
+        return info;
+    AVFormatContext* raw = nullptr;
+    if (avformat_open_input(&raw, path.c_str(), nullptr, nullptr) < 0)
+        return info;
+    std::unique_ptr<AVFormatContext, FormatDeleter> format(raw);
+    if (avformat_find_stream_info(raw, nullptr) < 0)
+        return info;
+
+    // Case-insensitive tag lookup matching ffprobe's behaviour across container formats.
+    const auto tag = [](const AVDictionary* dict, const char* key) -> std::string {
+        if (!dict)
+            return {};
+        if (const AVDictionaryEntry* e = av_dict_get(dict, key, nullptr, 0); e && e->value)
+            return e->value;
+        return {};
+    };
+
+    if (raw->duration != AV_NOPTS_VALUE && raw->duration > 0)
+        info.seconds = double(raw->duration) / AV_TIME_BASE;
+    info.timecode = tag(raw->metadata, "timecode");
+    info.shot = tag(raw->metadata, "creation_time");
+
+    for (unsigned i = 0; i < raw->nb_streams; ++i) {
+        const AVStream* s = raw->streams[i];
+        if (!s || !s->codecpar)
+            continue;
+        if (info.timecode.empty())
+            info.timecode = tag(s->metadata, "timecode");
+        const AVCodecParameters& par = *s->codecpar;
+        if (par.codec_type == AVMEDIA_TYPE_VIDEO && info.codec.empty() &&
+            !(s->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+            if (const char* name = avcodec_get_name(par.codec_id))
+                info.codec = name;
+            info.width = par.width;
+            info.height = par.height;
+            info.frames = s->nb_frames;
+            if (s->r_frame_rate.num > 0 && s->r_frame_rate.den > 0)
+                info.fps = av_q2d(s->r_frame_rate);
+            if (info.seconds <= 0.0 && s->duration != AV_NOPTS_VALUE && s->duration > 0 &&
+                s->time_base.den > 0)
+                info.seconds = double(s->duration) * av_q2d(s->time_base);
+            const std::string_view fmt_name =
+                raw->iformat && raw->iformat->name ? raw->iformat->name : "";
+            info.still = s->nb_frames == 1 ||
+                         (raw->duration == AV_NOPTS_VALUE && s->nb_frames <= 1) ||
+                         fmt_name.starts_with("image2") || fmt_name.ends_with("_pipe");
+        } else if (par.codec_type == AVMEDIA_TYPE_AUDIO && info.audio_codec.empty()) {
+            if (const char* name = avcodec_get_name(par.codec_id))
+                info.audio_codec = name;
+            info.channels = par.ch_layout.nb_channels;
+            info.sample_rate = par.sample_rate;
+            if (info.seconds <= 0.0 && s->duration != AV_NOPTS_VALUE && s->duration > 0 &&
+                s->time_base.den > 0)
+                info.seconds = double(s->duration) * av_q2d(s->time_base);
+        }
+    }
+    return info;
+}
+
+std::vector<float> audio_envelope(const std::string& path, int rate, double* seconds_out,
+                                  const std::atomic<bool>* stop) {
+    std::vector<float> envelope;
+    if (path.empty() || rate <= 0)
+        return envelope;
+    Stream in;
+    if (!in.open(path, AVMEDIA_TYPE_AUDIO))
+        return envelope;
+    if (seconds_out) {
+        if (in.format->duration != AV_NOPTS_VALUE && in.format->duration > 0)
+            *seconds_out = double(in.format->duration) / AV_TIME_BASE;
+        else if (in.stream->duration != AV_NOPTS_VALUE && in.stream->duration > 0 &&
+                 in.stream->time_base.den > 0)
+            *seconds_out = double(in.stream->duration) * av_q2d(in.stream->time_base);
+    }
+
+    // 8 kHz mono matches the bandwidth of the waveform and sync envelope while keeping decode
+    // and resampling cheap. Streaming buckets keep memory proportional to duration in seconds.
+    constexpr int kWorkRate = 8000;
+    const int bucket_size = std::max(1, kWorkRate / rate);
+    if (in.format->duration != AV_NOPTS_VALUE && in.format->duration > 0) {
+        const auto est = std::size_t(double(in.format->duration) / AV_TIME_BASE * double(rate)) + 4;
+        if (est < 10'000'000)
+            envelope.reserve(est);
+    }
+
+    std::unique_ptr<SwrContext, SwrDeleter> resampler;
+    std::vector<float> scratch;
+    float bucket_peak = 0.0F;
+    int bucket_count = 0;
+
+    const auto ingest = [&](const float* samples, int count) {
+        for (int i = 0; i < count; ++i) {
+            const float mag = std::min(1.0F, std::abs(samples[i]));
+            if (mag > bucket_peak)
+                bucket_peak = mag;
+            if (++bucket_count == bucket_size) {
+                envelope.push_back(bucket_peak);
+                bucket_peak = 0.0F;
+                bucket_count = 0;
+            }
+        }
+    };
+
+    while (!(stop && stop->load(std::memory_order_relaxed)) && in.next()) {
+        const AVFrame& f = *in.frame;
+        if (!resampler) {
+            AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
+            SwrContext* raw = nullptr;
+            if (swr_alloc_set_opts2(&raw, &mono, AV_SAMPLE_FMT_FLT, kWorkRate, &f.ch_layout,
+                                    AVSampleFormat(f.format), f.sample_rate, 0, nullptr) < 0)
+                return {};
+            resampler.reset(raw);
+            if (swr_init(raw) < 0)
+                return {};
+        }
+        const int room = swr_get_out_samples(resampler.get(), f.nb_samples);
+        if (room <= 0)
+            continue;
+        if (int(scratch.size()) < room)
+            scratch.resize(std::size_t(room));
+        auto* out_ptr = reinterpret_cast<std::uint8_t*>(scratch.data());
+        const int got =
+            swr_convert(resampler.get(), &out_ptr, room,
+                        const_cast<const std::uint8_t**>(f.extended_data), f.nb_samples);
+        if (got > 0)
+            ingest(scratch.data(), got);
+    }
+    if (resampler && !(stop && stop->load(std::memory_order_relaxed))) {
+        const int tail = swr_get_out_samples(resampler.get(), 0);
+        if (tail > 0) {
+            if (int(scratch.size()) < tail)
+                scratch.resize(std::size_t(tail));
+            auto* out_ptr = reinterpret_cast<std::uint8_t*>(scratch.data());
+            const int got = swr_convert(resampler.get(), &out_ptr, tail, nullptr, 0);
+            if (got > 0)
+                ingest(scratch.data(), got);
+        }
+    }
+    if (stop && stop->load(std::memory_order_relaxed))
+        return {};
+    if (bucket_count > 0)
+        envelope.push_back(bucket_peak);
+    return envelope;
 }
 
 } // namespace lcut

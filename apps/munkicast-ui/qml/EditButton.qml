@@ -89,7 +89,8 @@ Item {
     ToolTipText {
         // `revision` is read so that a rebound key is not still being taught by its old name.
         text: {
-            const key = button.action === "" ? "" : Shortcuts.keyFor("timeline." + button.action);
+            const key = button.action === "" ? "" : Shortcuts.keyFor(
+                button.action.includes(".") ? button.action : "timeline." + button.action);
             return button.tip + (key ? "  (" + key + ")" : "");
         }
         visible: mouse.containsMouse && button.tip !== ""

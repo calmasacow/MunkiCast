@@ -178,9 +178,18 @@ inline void over(std::uint8_t* d, const std::uint8_t* s, int a) {
         std::memcpy(d, s, 4);
         return;
     }
-    const int keep = 255 * 256 - s[3] * a;
-    for (int k = 0; k < 4; ++k)
-        d[k] = std::uint8_t(std::min(255, (s[k] * a * 255 + d[k] * keep + 32640) / 65280));
+    const std::uint64_t keep = static_cast<std::uint64_t>(255 * 256 - s[3] * a);
+    const std::uint64_t sa255 = static_cast<std::uint64_t>(a) * std::uint64_t{255};
+    // Exact division by 65280 via 40-bit fixed-point reciprocal (verified bit-identical across
+    // the entire 0..16,679,040 numerator range).
+    constexpr std::uint64_t kInv65280 = std::uint64_t{16843010};
+    for (int k = 0; k < 4; ++k) {
+        const std::uint64_t num =
+            static_cast<std::uint64_t>(s[k]) * sa255 + static_cast<std::uint64_t>(d[k]) * keep +
+            std::uint64_t{32640};
+        const std::uint64_t q = (num * kInv65280) >> 40;
+        d[k] = static_cast<std::uint8_t>(q > std::uint64_t{255} ? std::uint64_t{255} : q);
+    }
 }
 
 void blend(std::uint8_t* d, const std::uint8_t* s, float opacity, ldoc::BlendMode mode) {
@@ -296,6 +305,93 @@ void place(Image& canvas, const Image& picture, const Placement& where) {
                 }
                 for (int x = cx0; x < cx1; ++x, d += 4, s += 4)
                     normal ? over(d, s, a) : blend(d, s, float(a) / 256.0F, where.mode);
+            }
+        });
+        if (normal && a >= 256 && picture.opaque && cx0 == 0 && cy0 == 0 && cx1 == canvas.width &&
+            cy1 == canvas.height)
+            canvas.opaque = true;
+        return;
+    }
+
+    // Axis-aligned fast path (zoom, picture-in-picture, crop and pan with no rotation):
+    // precompute horizontal sample coordinates, weights and edge coverage once instead of per
+    // pixel.
+    if (where.xy == 0.0 && where.yx == 0.0) {
+        const double ixx = 1.0 / where.xx;
+        const double iyy = 1.0 / where.yy;
+        const double sx = std::abs(where.xx);
+        const double sy = std::abs(where.yy);
+        const double soft = std::max(0.0, where.soft);
+        const int span_x = cx1 - cx0;
+        struct XTap {
+            int u0 = 0;
+            int u1 = 0;
+            int wu = 0;
+            double cover = 0.0;
+        };
+        std::vector<XTap> xtaps(static_cast<std::size_t>(span_x));
+        int active_x0 = span_x;
+        int active_x1 = 0;
+        for (int xi = 0; xi < span_x; ++xi) {
+            const double u = (double(cx0 + xi) + 0.5 - where.tx) * ixx;
+            const double edge_x = std::min(u - x0, x1 - u);
+            if (edge_x * sx <= -0.5)
+                continue;
+            double cov = std::min(1.0, edge_x * sx + 0.5);
+            if (soft > 0.0)
+                cov *= std::clamp(edge_x / soft, 0.0, 1.0);
+            if (cov <= 0.0)
+                continue;
+            const double fu = u - 0.5;
+            const int iu = int(std::floor(fu));
+            xtaps[std::size_t(xi)] = {std::clamp(iu, 0, picture.width - 1) * 4,
+                                      std::clamp(iu + 1, 0, picture.width - 1) * 4,
+                                      int((fu - iu) * 256.0), cov};
+            active_x0 = std::min(active_x0, xi);
+            active_x1 = std::max(active_x1, xi + 1);
+        }
+        if (active_x1 <= active_x0)
+            return;
+        parallel(cy1 - cy0, [&](int from, int to) {
+            for (int y = cy0 + from; y < cy0 + to; ++y) {
+                const double v = (double(y) + 0.5 - where.ty) * iyy;
+                const double edge_y = std::min(v - y0, y1 - v);
+                if (edge_y * sy <= -0.5)
+                    continue;
+                double cov_y = std::min(1.0, edge_y * sy + 0.5);
+                if (soft > 0.0)
+                    cov_y *= std::clamp(edge_y / soft, 0.0, 1.0);
+                if (cov_y <= 0.0)
+                    continue;
+                const double fv = v - 0.5;
+                const int iv = int(std::floor(fv));
+                const int wv = int((fv - iv) * 256.0);
+                const int inv_wv = 256 - wv;
+                const std::uint8_t* up = picture.row(std::clamp(iv, 0, picture.height - 1));
+                const std::uint8_t* down = picture.row(std::clamp(iv + 1, 0, picture.height - 1));
+                std::uint8_t* d = canvas.row(y) + std::size_t(cx0 + active_x0) * 4;
+                const double a_y = double(a) * cov_y;
+                for (int xi = active_x0; xi < active_x1; ++xi, d += 4) {
+                    const XTap& xt = xtaps[std::size_t(xi)];
+                    if (xt.cover <= 0.0)
+                        continue;
+                    const int wu = xt.wu;
+                    const int inv_wu = 256 - wu;
+                    const std::uint8_t* u0_up = up + xt.u0;
+                    const std::uint8_t* u1_up = up + xt.u1;
+                    const std::uint8_t* u0_dn = down + xt.u0;
+                    const std::uint8_t* u1_dn = down + xt.u1;
+                    std::uint8_t s[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const int p = u0_up[k] * inv_wu + u1_up[k] * wu;
+                        const int q = u0_dn[k] * inv_wu + u1_dn[k] * wu;
+                        s[k] = std::uint8_t((p * inv_wv + q * wv + 32768) >> 16);
+                    }
+                    if (normal)
+                        over(d, s, int(a_y * xt.cover + 0.5));
+                    else
+                        blend(d, s, float(a_y / 256.0 * xt.cover), where.mode);
+                }
             }
         });
         return;

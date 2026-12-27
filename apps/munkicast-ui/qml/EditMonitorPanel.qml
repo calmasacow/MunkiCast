@@ -14,7 +14,7 @@ import MunkiCast
 Item {
     id: panel
 
-    readonly property var doc: Edit.timeline
+    readonly property var doc: Edit.timelineSummary
     readonly property bool ready: Edit.hasTimeline
     readonly property int total: panel.ready ? (panel.doc.duration || 0) : 0
     readonly property int inPoint: panel.ready ? (panel.doc.inPoint ?? -1) : -1
@@ -22,15 +22,8 @@ Item {
     /// "", "transform" or "crop": what is drawn over the picture to be dragged.
     property string overlay: ""
     property bool fullScreen: false
-    // Its window had the keyboard, and closing it leaves that with nobody unless it is asked for.
-    onFullScreenChanged: {
-        // It shows the timeline, so the keys are the timeline's, wherever it was opened from.
-        if (panel.fullScreen)
-            Workspace.focusPanel("edit-program");
-        const page = panel.Window.window;
-        if (!panel.fullScreen && page)
-            Qt.callLater(() => page.requestActivate());
-    }
+    // It shows the timeline, so the keys are the timeline's, wherever it was opened from.
+    onFullScreenChanged: if (panel.fullScreen) Workspace.focusPanel("edit-program")
 
     readonly property var zooms: [0, 0.25, 0.5, 0.75, 1, 1.5, 2, 4]
     function zoomName(z) { return z === 0 ? qsTr("Fit") : Math.round(z * 100) + "%"; }
@@ -83,6 +76,14 @@ Item {
                 onPressed: menus.show(this, 0, height, panel.zooms.map(z => ({
                     text: panel.zoomName(z), checked: viewer.zoom === z,
                     action: () => viewer.zoom = z})))
+            }
+            EditFps {
+                objectName: "programFps"
+                anchors.verticalCenter: parent.verticalCenter
+                visible: panel.ready
+                screen: viewer
+                source: panel.ready ? Edit.fps : 0
+                rate: Edit.rate
             }
             Text {
                 objectName: "timelineLength"
@@ -269,26 +270,44 @@ Item {
     // ---- the whole screen ----
     Loader {
         active: panel.fullScreen
-        sourceComponent: Window {
+        // Over the page in the page's own window. A window of its own leaves this one covered, and
+        // a desktop gives a covered window no frames: everything then waits a tenth of a second
+        // for each one it draws.
+        sourceComponent: Rectangle {
             id: big
 
-            objectName: "fullScreenViewer"
-            visible: true
-            visibility: Window.FullScreen
-            color: "black"
-            title: qsTr("Timeline viewer")
-            onClosing: panel.fullScreen = false
+            property var page: null
+            property int was: Window.Windowed
+            property Item had: null
 
-            Item {
-                anchors.fill: parent
-                focus: true
-                // Only this one. The page's own shortcuts reach its child windows, so any other
-                // key answered here was answered twice: two frames for one, and a Space that
-                // started and stopped in the same press.
-                Keys.onEscapePressed: panel.fullScreen = false
-                EditViewer { anchors.fill: parent }
-                TapHandler { onDoubleTapped: panel.fullScreen = false }
+            objectName: "fullScreenViewer"
+            parent: panel.Window.contentItem
+            anchors.fill: parent
+            z: 1000
+            color: "black"
+            Component.onCompleted: {
+                big.page = panel.Window.window;
+                big.was = big.page.visibility;
+                big.had = big.page.activeFocusItem;
+                big.page.visibility = Window.FullScreen;
+                big.forceActiveFocus();
             }
+            Component.onDestruction: {
+                if (big.page)
+                    big.page.visibility = big.was;
+                if (big.had)
+                    big.had.forceActiveFocus();
+            }
+            // Only this one. The page's own shortcuts answer every other key.
+            Keys.onEscapePressed: panel.fullScreen = false
+            MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.AllButtons
+                onDoubleClicked: panel.fullScreen = false
+                onWheel: wheel => wheel.accepted = true
+            }
+            EditViewer { anchors.fill: parent }
         }
     }
 }

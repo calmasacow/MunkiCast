@@ -118,7 +118,9 @@ Controls.MenuBar {
         id: act
         required property string verb
         // Asked again when any of these changes: what can be done depends on what is picked.
-        readonly property bool can: Edit.hasTimeline && (Edit.selection, Edit.timeline, Edit.source,
+        // Uses `Edit.revision` and `Edit.sourceKey` instead of `Edit.timeline` / `Edit.source` so
+        // fifty menu entries never convert maps or hundreds of clips to JavaScript on every edit.
+        readonly property bool can: Edit.hasTimeline && (Edit.selection, Edit.revision, Edit.sourceKey,
                                                          Edit.canPerform(act.verb))
         enabled: act.can
         keys: Shortcuts.keyFor("timeline." + act.verb)

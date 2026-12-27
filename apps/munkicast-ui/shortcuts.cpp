@@ -6,6 +6,7 @@
 #include "document.hpp"
 #include "edit.hpp"
 #include "graphics.hpp"
+#include "media.hpp"
 #include "onair.hpp"
 #include "preview.hpp"
 #include "workspace.hpp"
@@ -27,7 +28,7 @@ QString qstr(const std::string& s) { return QString::fromStdString(s); }
 /// Performed by the shell before `resolve`. `resolve` still says these are not available,
 /// because they are not document commands; the table should not claim nothing does them.
 bool shell_performs(const std::string& action) {
-    if (action.starts_with("timeline.") || action.starts_with("transform.") || action.starts_with("graphic."))
+    if (action.starts_with("timeline.") || action.starts_with("media.") || action.starts_with("transform.") || action.starts_with("graphic."))
         return true;
     return action == "output.save-replay" || action == "output.toggle-replay-buffer" || action == "edit.copy" || action == "edit.paste" || action == "edit.group" ||
            action == "edit.ungroup" || action == "edit.select-all" || action == "layer.delete" ||
@@ -88,6 +89,10 @@ bool Shortcuts::sub_document_workspace(bool redo) {
         redo ? edit_->redo() : edit_->undo();
         return true;
     }
+    if (active == QLatin1String("Media") && media_) {
+        redo ? media_->redo() : media_->undo();
+        return true;
+    }
     if (active == QLatin1String("Graphics") && graphics_ && graphics_->hasGraphic()) {
         redo ? graphics_->redo() : graphics_->undo();
         return true;
@@ -107,6 +112,7 @@ Shortcuts* Shortcuts::create(QQmlEngine* engine, QJSEngine*) {
         s->workspace_ = engine->singletonInstance<Workspace*>("MunkiCast", "Workspace");
         s->edit_ = engine->singletonInstance<Edit*>("MunkiCast", "Edit");
         s->graphics_ = engine->singletonInstance<Graphics*>("MunkiCast", "Graphics");
+        s->media_ = engine->singletonInstance<Media*>("MunkiCast", "Media");
         if (s->document_)
             connect(s->document_, &Document::changed, s, &Shortcuts::refresh_if_actions_changed);
         // Which keys are live depends on the page.
@@ -190,24 +196,33 @@ QVariantList Shortcuts::applicationBindings() const {
     // Two live shortcuts on one key is an ambiguity Qt answers with neither, so the Edit page's
     // keys take theirs out of the application's while it is up: Delete there is a clip and not
     // a source in a scene nobody is looking at.
-    const bool editing =
-        workspace_ && workspace_->activeWorkspaceName() == QLatin1String("Edit");
+    const QString page = workspace_ ? workspace_->activeWorkspaceName() : QString{};
+    const bool editing = page == QLatin1String("Edit");
+    const bool media = page == QLatin1String("Media");
+    // The Media page has keys of its own, and under them the Edit page's for the same viewer.
+    const auto on_page = [&](const BindingRow& r) {
+        if (r.scope == QLatin1String("media-page"))
+            return media;
+        return r.scope == QLatin1String("edit-page") &&
+               (editing || (media && Edit::drivesSource(r.ref.mid(int(sizeof "timeline.") - 1))));
+    };
     QSet<QString> taken;
-    if (editing)
-        for (const BindingRow& r : bindings_model_.rows())
-            if (r.scope == QLatin1String("edit-page"))
-                taken.insert(QKeySequence(r.trigger).toString());
-    for (const BindingRow& r : bindings_model_.rows()) {
-        const bool page = r.scope == QLatin1String("edit-page");
-        if (r.trigger.isEmpty() || (page ? !editing : r.scope != QLatin1String("application")))
-            continue;
-        if (editing && !page && taken.contains(QKeySequence(r.trigger).toString()))
-            continue;
-        QVariantMap m;
-        m["ref"] = r.ref;
-        m["trigger"] = r.trigger;
-        out.append(m);
-    }
+    for (const char* scope : {"media-page", "edit-page", "application"})
+        for (const BindingRow& r : bindings_model_.rows()) {
+            const bool application = r.scope == QLatin1String("application");
+            if (r.scope != QLatin1String(scope) || r.trigger.isEmpty() ||
+                !(application || on_page(r)))
+                continue;
+            const QString key = QKeySequence(r.trigger).toString();
+            if (taken.contains(key))
+                continue;
+            if (!application)
+                taken.insert(key);
+            QVariantMap m;
+            m["ref"] = r.ref;
+            m["trigger"] = r.trigger;
+            out.append(m);
+        }
     return out;
 }
 
@@ -258,9 +273,19 @@ void Shortcuts::perform(const QString& ref) {
         return;
     }
 
+    if (parsed->action.starts_with("media.")) {
+        if (media_)
+            media_->perform(qstr(parsed->action.substr(std::string_view{"media."}.size())));
+        return;
+    }
     if (parsed->action.starts_with("timeline.")) {
         if (!edit_)
             return;
+        if (workspace_ && workspace_->activeWorkspaceName() == QLatin1String("Media")) {
+            edit_->setViewer(QStringLiteral("source"));
+            edit_->perform(qstr(parsed->action.substr(std::string_view{"timeline."}.size())));
+            return;
+        }
         const QString panel = workspace_ ? workspace_->focusedPanel() : QString{};
         const QString verb = qstr(parsed->action.substr(std::string_view{"timeline."}.size()));
         // The Source viewer is driven while it is the panel in use, and the timeline from
@@ -269,8 +294,13 @@ void Shortcuts::perform(const QString& ref) {
                                                                : QStringLiteral("timeline"));
         static const QSet<QString> pool{"lift", "ripple-delete", "cut",  "ripple-cut",
                                         "copy", "paste",         "select-all"};
-        if (panel == QLatin1String("edit-bins") && pool.contains(verb))
+        if (panel == QLatin1String("edit-bins") && pool.contains(verb)) {
+            if (media_ && verb == QLatin1String("select-all"))
+                media_->pickAll();
+            else if (media_ && verb == QLatin1String("lift"))
+                media_->removeFromBin();
             return;
+        }
         edit_->perform(verb);
         return;
     }

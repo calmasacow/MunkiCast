@@ -395,6 +395,64 @@ LTEST_CASE(effects_and_adjustment_clips_change_the_picture) {
     CHECK_NEAR(pixel(*lcut::render(t, 2, 160, 90, colours()), 80, 45)[0], lifted, 1);
 }
 
+LTEST_CASE(two_shots_of_one_file_in_one_picture_are_each_the_right_frame) {
+    // As in a dissolve between them: neither may be handed the other's place in the file.
+    lcut::MediaReader both;
+    lcut::MediaReader alone;
+    for (int i = 0; i < 24; ++i) {
+        both.next_picture();
+        // The later one first, some of the time: whose turn it is must not matter.
+        for (const double from : {i % 8 < 4 ? 0.0 : 1.0, i % 8 < 4 ? 1.0 : 0.0}) {
+            // One small, as a picture in a picture is, and the other passing where it was.
+            const int w = from > 0.0 ? 32 : 64;
+            const auto a = both.frame(counted(), from / 3 + i / 30.0, w, w * 9 / 16);
+            const auto b = alone.frame(counted(), from / 3 + i / 30.0, w, w * 9 / 16);
+            CHECK(a && b && a->px == b->px);
+        }
+    }
+}
+
+LTEST_CASE(a_file_opened_ahead_of_time_gives_the_same_frames) {
+    lcut::MediaReader ready;
+    lcut::MediaReader plain;
+    for (int i = 0; i < 40; ++i) {
+        ready.next_picture();
+        // Said again and again, as it is while the shot comes nearer, and wanted at the end.
+        if (i < 20)
+            ready.expect(counted(), 1.0);
+        const double at = i < 20 ? i / 30.0 : 1.0 + (i - 20) / 30.0;
+        const auto a = ready.frame(counted(), at, 64, 36);
+        const auto b = plain.frame(counted(), at, 64, 36);
+        CHECK(a && b && a->px == b->px);
+    }
+    // And one that is not there is no worse for having been said.
+    ready.expect("no such file.mp4", 0.0);
+    CHECK(!ready.frame("no such file.mp4", 0.0, 64, 36));
+}
+
+LTEST_CASE(a_shot_playing_past_where_another_starts_does_not_wait_for_it) {
+    lcut::MediaReader media;
+    lcut::MediaReader plain;
+    // Playing up to and past 1.0, which is also where a later shot of the file is to start.
+    for (int i = 0; i < 45; ++i) {
+        media.next_picture();
+        if (i > 20)
+            media.expect(counted(), 1.0);
+        const auto a = media.frame(counted(), i / 30.0, 64, 36);
+        const auto b = plain.frame(counted(), i / 30.0, 64, 36);
+        CHECK(a && b && a->px == b->px);
+    }
+    // And that shot, when it comes, beside the one still playing.
+    for (int i = 0; i < 10; ++i) {
+        media.next_picture();
+        for (const double at : {1.5 + i / 30.0, 1.0 + i / 30.0}) {
+            const auto a = media.frame(counted(), at, 64, 36);
+            const auto b = plain.frame(counted(), at, 64, 36);
+            CHECK(a && b && a->px == b->px);
+        }
+    }
+}
+
 LTEST_CASE(a_retimed_clip_shows_the_frames_its_speed_says) {
     lcut::MediaReader media;
     lcut::Sources sources;

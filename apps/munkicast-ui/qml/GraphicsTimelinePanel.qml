@@ -333,13 +333,15 @@ Item {
         contentHeight: panel.rows.length * panel.rowHeight
 
         Repeater {
-            model: panel.rows
+            // Count rather than array, so editing a layer updates rows in place instead of
+            // destroying and recreating every layer delegate and keyframe diamond.
+            model: panel.rows.length
 
             delegate: Item {
                 id: row
 
-                required property var modelData
                 required property int index
+                readonly property var modelData: panel.rows[row.index] || ({layer: {id: "", name: "", kind: "", visible: true, locked: false, in: 0, out: -1, channels: {}}, index: 0, channel: ""})
                 readonly property var node: row.modelData.layer
                 readonly property bool whole: row.modelData.channel === ""
                 readonly property bool current: Graphics.selectedLayers.includes(row.node.id)

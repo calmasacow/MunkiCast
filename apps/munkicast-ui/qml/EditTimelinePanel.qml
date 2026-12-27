@@ -14,7 +14,7 @@ import MunkiCast
 FocusScope {
     id: panel
 
-    readonly property var doc: Edit.timeline
+    readonly property var doc: Edit.timelineSummary
     readonly property bool hasDocument: Edit.hasTimeline
     // `|| []`: a timeline just made is announced before its tracks are filled in.
     readonly property var tracks: panel.hasDocument ? (panel.doc.tracks || []) : []
@@ -548,7 +548,7 @@ FocusScope {
                         anchors { left: flags.left; top: flags.bottom; topMargin: 3 }
                         visible: !header.lane.audio && header.height >= 62
                         objectName: "trackCount"
-                        readonly property int count: (header.track.clips || []).length
+                        readonly property int count: header.track.clipCount || 0
                         text: count === 1 ? qsTr("1 Clip") : qsTr("%1 Clips").arg(count)
                         font.pixelSize: 10
                         color: Theme.c.textMuted
@@ -611,11 +611,11 @@ FocusScope {
 
         onMenuRequested: (what, id, x, y) => {
             let rows = menus.rulerRows();
-            if (what === "clip" || what === "transition")
-                for (const t of panel.tracks)
-                    for (const c of t.clips)
-                        if (c.id === id)
-                            rows = what === "clip" ? menus.clipRows(c) : menus.cutRows(c);
+            if (what === "clip" || what === "transition") {
+                const c = Edit.clipDetails(id);
+                if (c && c.id)
+                    rows = what === "clip" ? menus.clipRows(c) : menus.cutRows(c);
+            }
             if (what === "gap")
                 rows = menus.gapRows();
             if (what === "track")
@@ -727,9 +727,10 @@ FocusScope {
         }
 
         onEntered: drag => {
-            timelineDrop.fromPool = !!drag.source && drag.source.objectName === "poolDragGhost";
+            timelineDrop.fromPool = !!drag.source && drag.source.objectName === "poolDragGhost"
+                                    && drag.source.path !== "";
             if (timelineDrop.fromPool)
-                Edit.beginFileDrag(drag.source.path);
+                Edit.beginFileDrag(drag.source.path, drag.source.keys);
             lanes.hoverDrop(drag.x, drag.y, timelineDrop.payload(drag), Edit.insertHeld());
         }
         onPositionChanged: drag => lanes.hoverDrop(drag.x, drag.y, timelineDrop.payload(drag),

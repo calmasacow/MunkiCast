@@ -134,7 +134,7 @@ Item {
                 anchors.right: triggerBox.left
                 anchors.rightMargin: 8
                 anchors.verticalCenter: parent.verticalCenter
-                visible: row.scope === "global" || row.scope === "edit-page"
+                visible: row.scope !== "application"
                 width: scopeLabel.implicitWidth + 10
                 height: 14
                 radius: 2
@@ -146,7 +146,8 @@ Item {
                     id: scopeLabel
 
                     anchors.centerIn: parent
-                    text: row.scope === "global" ? qsTr("global") : qsTr("edit page")
+                    text: row.scope === "global" ? qsTr("global")
+                        : row.scope === "media-page" ? qsTr("media page") : qsTr("edit page")
                     font.pixelSize: 9
                     color: scopeTag.border.color
                 }

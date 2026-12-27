@@ -63,7 +63,7 @@ Item {
 
     Connections {
         target: Media
-        function onFolderChanged() { panel.all = Edit.library(); }
+        function onBinsChanged() { panel.all = Edit.library(); }
     }
 
     Rectangle {

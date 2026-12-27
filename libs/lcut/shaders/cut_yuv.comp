@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: MunkiCast contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+// A decoded frame, whatever its layout and depth, to solid RGBA at the size it will be shown.
+// The same filter swscale's bilinear is: a triangle as wide as one pixel of whichever side has
+// the bigger ones, so a picture made small is an average and not a sampling.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0, rgba8) uniform writeonly image2D target;
+layout(binding = 1) uniform sampler2D luma;
+layout(binding = 2) uniform sampler2D first;
+layout(binding = 3) uniform sampler2D second;
+layout(push_constant) uniform Push {
+    ivec4 size;   // the picture upright, and the frame it is cut from
+    ivec4 how;    // quarter turns, channel of U, channel of V, and how much smaller the colour is
+    vec4 scale;   // Y gain and bias, colour gain and bias
+    vec4 matrix;  // V to R, U to G, V to G, U to B
+} p;
+
+vec4 taken(sampler2D plane, vec2 at, vec2 n) {
+    // `at` is 0..1 across the frame, `n` the plane's own size.
+    vec2 turned = (p.how.x % 2) != 0 ? vec2(p.size.yx) : vec2(p.size.xy);
+    vec2 reach = max(vec2(1), n / turned);
+    vec2 centre = at * n - 0.5;
+    ivec2 lo = ivec2(ceil(centre - reach)), hi = ivec2(floor(centre + reach));
+    ivec2 last = ivec2(n) - 1;
+    vec4 sum = vec4(0);
+    float total = 0;
+    for (int y = lo.y; y <= hi.y; ++y) {
+        float wy = 1 - abs(float(y) - centre.y) / reach.y;
+        if (wy <= 0) continue;
+        for (int x = lo.x; x <= hi.x; ++x) {
+            float w = wy * (1 - abs(float(x) - centre.x) / reach.x);
+            if (w <= 0) continue;
+            sum += w * texelFetch(plane, clamp(ivec2(x, y), ivec2(0), last), 0);
+            total += w;
+        }
+    }
+    return sum / total;
+}
+
+void main() {
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pos, p.size.xy))) return;
+    vec2 q = (vec2(pos) + 0.5) / vec2(p.size.xy);
+    vec2 at = p.how.x == 1 ? vec2(q.y, 1 - q.x)
+            : p.how.x == 2 ? 1 - q
+            : p.how.x == 3 ? vec2(1 - q.y, q.x) : q;
+    vec2 full = vec2(p.size.zw);
+    // As shifts, across and four bits up from that down. Not from the planes' own sizes: a
+    // decoder's surface can be bigger than its picture.
+    ivec2 by = ivec2(1) << ivec2(p.how.w & 15, p.how.w >> 4);
+    vec2 part = vec2((p.size.zw + by - 1) / by);
+    float y = taken(luma, at, full).r * p.scale.x + p.scale.y;
+    float u = taken(first, at, part)[p.how.y] * p.scale.z + p.scale.w;
+    float v = taken(second, at, part)[p.how.z] * p.scale.z + p.scale.w;
+    imageStore(target, pos, vec4(clamp(vec3(y + p.matrix.x * v, y + p.matrix.y * u + p.matrix.z * v,
+                                            y + p.matrix.w * u), 0, 1), 1));
+}

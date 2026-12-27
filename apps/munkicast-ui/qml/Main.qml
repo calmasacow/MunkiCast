@@ -51,6 +51,18 @@ Window {
         function onNotice(text) { root.report(text); }
     }
     Connections {
+        target: Edit
+        function onNotice(text) { root.report(text); }
+    }
+    Connections {
+        target: Media
+        function onNotice(text) { root.report(text); }
+    }
+    Connections {
+        target: Copier
+        function onNotice(text) { root.report(text); }
+    }
+    Connections {
         target: OnAir
         function onNotice(text) { root.report(text); }
     }
@@ -177,6 +189,14 @@ Window {
         height: visible ? implicitHeight : 0
     }
 
+    MediaTopBar {
+        id: mediaBar
+        objectName: "mediaTopBar"
+        anchors { left: parent.left; right: parent.right; top: topChrome.bottom }
+        visible: Workspace.activeWorkspaceName === "Media"
+        height: visible ? implicitHeight : 0
+    }
+
     Item {
         id: workArea
 
@@ -191,7 +211,7 @@ Window {
 
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: editBar.bottom
+        anchors.top: mediaBar.visible ? mediaBar.bottom : editBar.bottom
         anchors.bottom: statusBar.top
 
         onWidthChanged: Workspace.setViewport(width, height)

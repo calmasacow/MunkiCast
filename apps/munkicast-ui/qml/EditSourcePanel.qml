@@ -17,6 +17,9 @@ import MunkiCast
 Item {
     id: panel
 
+    /// Which panel this is, for the page that has it.
+    property string panelId: "edit-source"
+
     readonly property var src: Edit.source
     readonly property bool hasSource: !!panel.src.path
     readonly property real seconds: panel.src.seconds || 0
@@ -29,6 +32,9 @@ Item {
     /// The file now in the player. Compared by path rather than on every `src` change,
     /// because marking in or out changes `src` too and must not reload the file.
     property string loadedPath: ""
+    property string pendingAddress: ""
+    property real startAt: 0
+    readonly property bool still: panel.src.kind === "still"
 
     /// Which halves a drag out of the picture carries. Both, until told otherwise.
     property bool dragVideo: true
@@ -41,15 +47,43 @@ Item {
     // fresh player has to be given it.
     Component.onCompleted: panel.load()
 
+    // Defer QMediaPlayer::setSource briefly so stepping or rating through clips never stalls
+    // the UI thread opening intermediate files that are left behind immediately.
+    Timer {
+        id: loadTimer
+        interval: 45
+        repeat: false
+        onTriggered: panel.commitLoad()
+    }
+
+    function commitLoad() {
+        loadTimer.stop();
+        const address = panel.pendingAddress;
+        const again = address === String(player.source) && address !== "";
+        player.stop();
+        player.source = address;
+        if (again)
+            Qt.callLater(() => { player.pause(); panel.seekTo(panel.startAt); });
+    }
+
     function load() {
         const path = panel.src.path || "";
-        if (path === panel.loadedPath)
+        const key = panel.src.key || "";
+        const address = !path || panel.still ? "" : String(Media.playUrl(path));
+        if (key === panel.loadedPath && address === panel.pendingAddress)
             return;
-        panel.loadedPath = path;
+        // A part of a file is opened at its beginning, and a small copy where the big one was.
+        panel.startAt = key === panel.loadedPath ? panel.position
+                                                 : (panel.src.inSeconds || 0);
+        panel.loadedPath = key;
+        panel.pendingAddress = address;
         shuttle.stop();
-        player.stop();
         panel.position = 0;
-        player.source = path ? "file://" + path : "";
+        if (address === "") {
+            panel.commitLoad();
+        } else {
+            loadTimer.restart();
+        }
     }
 
     function frameOf(secs) {
@@ -79,6 +113,8 @@ Item {
         function onSourceRequested(what) {
             if (!panel.hasSource)
                 return;
+            if (loadTimer.running)
+                panel.commitLoad();
             if (what === "reverse")
                 shuttle.reverse();
             else if (what === "stop")
@@ -119,7 +155,7 @@ Item {
         // The panel a clip is being carried into is the one being worked in: focused the
         // moment the drag crosses its edge, so its border says where the drop will go and
         // J-K-L land here once it has.
-        onEntered: Workspace.focusPanel("edit-source")
+        onEntered: Workspace.focusPanel(panel.panelId)
 
         onDropped: (drop) => {
             // From the pool the drag is internal, and the file is on the ghost that carried
@@ -129,7 +165,7 @@ Item {
             if (carried)
                 Edit.openSource(carried);
             else if (uri.startsWith("file://"))
-                Edit.openSource(decodeURIComponent(uri.split(/\r?\n/)[0].substring(7)));
+                Edit.openSource(Media.localPaths(drop.urls)[0] || "");
             drop.accept();
         }
 
@@ -162,7 +198,7 @@ Item {
             if (player.mediaStatus === MediaPlayer.LoadedMedia
                     && player.playbackState === MediaPlayer.StoppedState) {
                 player.pause();
-                player.position = 0;
+                panel.seekTo(panel.startAt);
             }
         }
     }
@@ -216,7 +252,8 @@ Item {
             // pointer was on the top track, so the drop found no track.
             drag.smoothed: false
             onPressed: (mouse) => {
-                Workspace.focusPanel("edit-source");
+                Workspace.focusPanel(panel.panelId);
+                panel.forceActiveFocus();
                 dragOut.grabbed = Qt.point(mouse.x, mouse.y);
                 Edit.beginSourceDrag(panel.dragVideo, panel.dragAudio);
             }
@@ -275,6 +312,14 @@ Item {
                 onPressed: menus.show(this, 0, height, [0, 0.5, 1, 2].map(z => ({
                     text: z === 0 ? qsTr("Fit") : Math.round(z * 100) + "%",
                     checked: panel.zoom === z, action: () => panel.zoom = z})))
+            }
+            EditFps {
+                objectName: "sourceFps"
+                anchors.verticalCenter: parent.verticalCenter
+                visible: panel.hasSource && !panel.still && (panel.src.fps || 0) > 0
+                sink: output.videoSink
+                source: panel.src.fps || 0
+                rate: shuttle.rate
             }
             Text {
                 anchors.verticalCenter: parent.verticalCenter
@@ -366,7 +411,8 @@ Item {
         rate: shuttle.rate
         canLoop: false
         onPressed: verb => {
-            Workspace.focusPanel("edit-source");
+            Workspace.focusPanel(panel.panelId);
+            panel.forceActiveFocus();
             if (verb === "first") { shuttle.stop(); panel.seekTo(0); }
             else if (verb === "last") { shuttle.stop(); panel.seekTo(panel.seconds); }
             else if (verb === "stop") shuttle.stop();

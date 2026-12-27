@@ -72,10 +72,10 @@ constexpr std::array kKnownPanels = {
     KnownPanel{"shortcuts", "Shortcuts"},
 
     // Media.
-    KnownPanel{"media-tree", "Folders", "Media"},
-    KnownPanel{"media-player", "Player", "Media"},
-    KnownPanel{"media-table", "Media", "Media"},
-    KnownPanel{"media-details", "File Details", "Media"},
+    KnownPanel{"media-tree", "Media Storage", "Media"},
+    KnownPanel{"media-player", "Viewer", "Media"},
+    KnownPanel{"media-table", "Media Pool", "Media"},
+    KnownPanel{"media-details", "Metadata", "Media"},
     KnownPanel{"export-queue", "Export Queue", "Media"},
 
     // Edit.
@@ -431,11 +431,8 @@ void Workspace::selectWorkspace(int index) {
     // after a switch should undo something done *here*, not silently rearrange the one just
     // left, which is not even on screen to see it happen.
     history_.reset(workspaces_.active_layout());
-    refresh_models();
     refresh_workspace_tabs();
-    validate_focus();
     touch();
-    scheduleSave();
 }
 
 bool Workspace::showWorkspace(const QString& name) {
@@ -471,11 +468,8 @@ void Workspace::removeWorkspace(int index) {
         return;
     }
     history_.reset(workspaces_.active_layout());
-    refresh_models();
     refresh_workspace_tabs();
-    validate_focus();
     touch();
-    scheduleSave();
 }
 
 void Workspace::renameWorkspace(int index, const QString& name) {
@@ -501,8 +495,6 @@ void Workspace::resetWorkspace(int index) {
     }
     if (static_cast<std::size_t>(index) == workspaces_.active()) {
         history_.reset(workspaces_.active_layout());
-        refresh_models();
-        validate_focus();
         touch();
     }
     refresh_workspace_tabs();
@@ -1059,6 +1051,15 @@ bool Workspace::open_at_home(const QString& panel) {
          0.18},
         {"edit-audio",
          {{"edit-timeline", Z::Right}, {"edit-program", Z::Right}}, 0.16},
+        {"media-tree", {{"media-player", Z::Left}, {"media-table", Z::Top}}, 0.24},
+        {"media-player", {{"media-tree", Z::Right}, {"media-table", Z::Top}}, 0.5},
+        {"media-details",
+         {{"export-queue", Z::Center}, {"media-player", Z::Right}, {"media-table", Z::Right}},
+         0.26},
+        {"export-queue",
+         {{"media-details", Z::Center}, {"media-player", Z::Right}, {"media-table", Z::Right}},
+         0.26},
+        {"media-table", {{"media-player", Z::Bottom}, {"media-tree", Z::Bottom}}, 0.5},
     };
     const auto home = std::ranges::find_if(
         homes, [&](const Home& h) { return panel == QLatin1String(h.panel); });

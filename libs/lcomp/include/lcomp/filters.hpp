@@ -3,6 +3,7 @@
 #pragma once
 #include <array>
 #include <expected>
+#include <functional>
 #include <ldoc/node.hpp>
 #include <memory>
 #include <span>
@@ -47,5 +48,9 @@ struct VideoFilter {
 
 [[nodiscard]] VideoFilter resolve_filter(const ldoc::Effect& effect, int width, int height,
                                          std::uint64_t time_ns = 0);
-[[nodiscard]] Picture filter_picture(const Picture& input, const VideoFilter& filter);
+/// Works `rows(from, to)` over all of `count`, on as many threads as it cares to.
+using RowRunner = std::function<void(int count, const std::function<void(int, int)>& rows)>;
+/// Every row is worked out on its own, so one that is given a runner comes out the same, sooner.
+[[nodiscard]] Picture filter_picture(const Picture& input, const VideoFilter& filter,
+                                     const RowRunner& runner = {});
 } // namespace lcomp

@@ -9,10 +9,15 @@
 #include <QQuickImageProvider>
 #include <QSet>
 #include <QString>
-#include <QThread>
 #include <QVector>
 
-#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <list>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace munkicast::ui {
 
@@ -35,8 +40,8 @@ public:
     static ClipArt* create(QQmlEngine* engine, QJSEngine*);
     ~ClipArt() override;
 
-
-    /// Ask for a file's artwork. Returns immediately; `ready` fires when it has been built.
+    /// Ask for a file's artwork. Returns immediately; `ready` and `readyFor` fire when it has
+    /// been built.
     ///
     /// Safe to call from paint: asking twice for the same file is free, and the panel has no
     /// other moment at which it knows which files are on screen.
@@ -44,6 +49,9 @@ public:
 
     /// The image provider's source for a path, or empty when nothing has been built yet.
     Q_INVOKABLE [[nodiscard]] QString source(const QString& path, bool audio) const;
+
+    /// Whether it has been, for good or ill: a file with nothing to draw has been looked at too.
+    [[nodiscard]] bool built(const QString& path, bool audio) const;
 
     /// How long the file is, in seconds, once it has been looked at. Zero until then.
     ///
@@ -71,22 +79,48 @@ public:
 
 signals:
     void ready();
+    /// Fired for the specific clip whose artwork just landed, so a tile only wakes for its own.
+    void readyFor(const QString& path, bool audio);
 
 private:
     explicit ClipArt(QObject* parent = nullptr);
 
-    void store(const QString& key, const QImage& image, const QString& path, double seconds,
-               const QVector<float>& envelope);
+    struct Job {
+        QString path;
+        bool audio = false;
+    };
 
-    class Worker;
-    std::array<QThread, 2> threads_;
-    std::array<Worker*, 2> workers_{};
-    QHash<QString, QImage> cache_;
+    struct Queue {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::vector<QString> stack;
+    };
+
+    void runWorker(bool audio);
+    void store(const QString& key, const QImage& image, const QString& path, bool audio,
+               double seconds, const QVector<float>& envelope);
+    void touchImageLocked(const QString& key) const;
+    void evictImagesLocked();
+    void evictEnvelopesLocked();
+
+    std::atomic<bool> stopping_{false};
+    Queue video_queue_;
+    Queue audio_queue_;
+    std::vector<std::thread> workers_;
+
+    mutable std::mutex cache_mutex_;
+    mutable std::list<QString> image_lru_;
+    mutable QHash<QString, std::pair<QImage, std::list<QString>::iterator>> cache_;
+    std::size_t image_bytes_ = 0;
+
     /// Media length in seconds, by path, learned while building artwork.
     QHash<QString, double> durations_;
     /// The peak envelope per path: one value per column of the waveform, 0..1. Kept rather
     /// than thrown away with the image, because a meter wants the numbers.
-    QHash<QString, QVector<float>> envelopes_;
+    mutable std::list<QString> envelope_lru_;
+    mutable QHash<QString, std::pair<QVector<float>, std::list<QString>::iterator>> envelopes_;
+    std::size_t envelope_bytes_ = 0;
+
     /// Asked for and not yet answered, so a repaint does not queue the same file sixty times.
     QSet<QString> pending_;
 };

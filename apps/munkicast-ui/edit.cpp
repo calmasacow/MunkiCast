@@ -76,6 +76,10 @@ QVariantList effects_list(const std::vector<ldoc::Effect>& effects) {
     return out;
 }
 
+inline QString from_sv(std::string_view sv) {
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
 QVariantMap clip_map(const ldoc::Clip& clip) {
     return QVariantMap{
         {QStringLiteral("id"), to_qt(clip.id)},
@@ -92,12 +96,10 @@ QVariantMap clip_map(const ldoc::Clip& clip) {
         {QStringLiteral("speed"), clip.speed},
         {QStringLiteral("hasEffects"), clip.has_effects()},
         {QStringLiteral("effects"), effects_list(clip.effects)},
-        {QStringLiteral("transition"),
-         QString::fromStdString(std::string{to_string(clip.transition.kind)})},
+        {QStringLiteral("transition"), from_sv(to_string(clip.transition.kind))},
         {QStringLiteral("transitionFrames"),
          static_cast<qlonglong>(clip.transition.real() ? clip.transition.duration : 0)},
-        {QStringLiteral("transitionAlign"),
-         QString::fromStdString(std::string{to_string(clip.transition.align)})},
+        {QStringLiteral("transitionAlign"), from_sv(to_string(clip.transition.align))},
         // How far the wedge reaches back before the cut. Derived once here rather than in the
         // painter, so the drawing and any future render cannot disagree about it.
         {QStringLiteral("transitionLead"),
@@ -143,9 +145,11 @@ Edit::Edit(QObject* parent) : QObject(parent) {
         if (engine_)
             engine_->show(playhead());
     });
-    for (const auto signal : {&Edit::changed, &Edit::previewChanged, &Edit::playheadChanged,
-                              &Edit::selectionChanged})
-        connect(this, signal, this, &Edit::inspectorChanged);
+    for (const auto signal : {&Edit::changed, &Edit::previewChanged, &Edit::selectionChanged})
+        connect(this, signal, this, [this] {
+            inspected_stale_ = true;
+            emit inspectorChanged();
+        });
     // The mixer's strips are as much the tracks as they are the meters.
     connect(this, &Edit::changed, this, &Edit::levelsChanged);
     connect(this, &Edit::modeChanged, this, [this] {
@@ -158,6 +162,10 @@ void Edit::touched() {
     // Before the signal, not on hearing it: a QML binding hears a signal ahead of every
     // connection made in C++, and would be handed the timeline as it was.
     timeline_stale_ = true;
+    summary_stale_ = true;
+    inspected_stale_ = true;
+    engine_timeline_.reset();
+    ++revision_;
     emit changed();
 }
 
@@ -218,12 +226,14 @@ QVariantMap Edit::timeline() const {
     const ldoc::Timeline& t = h->document();
 
     QVariantList tracks;
+    tracks.reserve(static_cast<qsizetype>(t.tracks.size()));
     // V1, V2, A1, A2 ... numbered per kind from the bottom up, which is the order every NLE
     // names them in and the order the timeline draws them.
     int video_n = 0;
     int audio_n = 0;
     for (const ldoc::Track& track : t.tracks) {
         QVariantList clips;
+        clips.reserve(static_cast<qsizetype>(track.clips.size()));
         for (const ldoc::Clip& clip : track.clips)
             clips.append(clip_map(clip));
         const bool is_audio = track.kind == ldoc::TrackKind::Audio;
@@ -235,7 +245,7 @@ QVariantMap Edit::timeline() const {
                                               .arg(is_audio ? QStringLiteral("A")
                                                             : QStringLiteral("V"))
                                               .arg(n)},
-            {QStringLiteral("kind"), QString::fromStdString(std::string{to_string(track.kind)})},
+            {QStringLiteral("kind"), from_sv(to_string(track.kind))},
             {QStringLiteral("enabled"), track.enabled},
             {QStringLiteral("locked"), track.locked},
             {QStringLiteral("muted"), track.muted},
@@ -281,6 +291,71 @@ QVariantMap Edit::timeline() const {
         {QStringLiteral("masterGainDb"), t.master_gain_db},
     };
     return timeline_cache_;
+}
+
+QVariantMap Edit::timelineSummary() const {
+    const ldoc::TimelineHistory* h = history();
+    if (!h)
+        return {};
+    if (!summary_stale_) {
+        summary_cache_[QStringLiteral("playhead")] =
+            static_cast<qlonglong>(h->document().playhead);
+        return summary_cache_;
+    }
+    const ldoc::Timeline& t = h->document();
+    QVariantList tracks;
+    tracks.reserve(static_cast<qsizetype>(t.tracks.size()));
+    int video_n = 0;
+    int audio_n = 0;
+    for (const ldoc::Track& track : t.tracks) {
+        const bool is_audio = track.kind == ldoc::TrackKind::Audio;
+        const int n = is_audio ? ++audio_n : ++video_n;
+        tracks.append(QVariantMap{
+            {QStringLiteral("id"), to_qt(track.id)},
+            {QStringLiteral("name"), QString::fromStdString(track.name)},
+            {QStringLiteral("shortName"), QStringLiteral("%1%2")
+                                              .arg(is_audio ? QStringLiteral("A")
+                                                            : QStringLiteral("V"))
+                                              .arg(n)},
+            {QStringLiteral("kind"), QString::fromStdString(std::string{to_string(track.kind)})},
+            {QStringLiteral("enabled"), track.enabled},
+            {QStringLiteral("locked"), track.locked},
+            {QStringLiteral("muted"), track.muted},
+            {QStringLiteral("solo"), track.solo},
+            {QStringLiteral("patched"), track.patched},
+            {QStringLiteral("armed"), track.armed},
+            {QStringLiteral("autoSelect"), track.auto_select},
+            {QStringLiteral("color"), track.color},
+            {QStringLiteral("height"), track.height},
+            {QStringLiteral("gainDb"), track.gain_db},
+            {QStringLiteral("pan"), track.pan},
+            {QStringLiteral("audible"), t.audible(track)},
+            {QStringLiteral("clipCount"), static_cast<int>(track.clips.size())},
+        });
+    }
+    summary_stale_ = false;
+    summary_cache_ = QVariantMap{
+        {QStringLiteral("id"), to_qt(t.id)},
+        {QStringLiteral("name"), QString::fromStdString(t.name)},
+        {QStringLiteral("firstTimecode"), static_cast<qlonglong>(t.first_timecode)},
+        {QStringLiteral("fps"), t.fps.hz()},
+        {QStringLiteral("width"), t.width},
+        {QStringLiteral("height"), t.height},
+        {QStringLiteral("playhead"), static_cast<qlonglong>(t.playhead)},
+        {QStringLiteral("duration"), static_cast<qlonglong>(t.duration())},
+        {QStringLiteral("inPoint"),
+         t.in_point ? static_cast<qlonglong>(*t.in_point) : qlonglong{-1}},
+        {QStringLiteral("outPoint"),
+         t.out_point ? static_cast<qlonglong>(*t.out_point) : qlonglong{-1}},
+        {QStringLiteral("tracks"), tracks},
+        {QStringLiteral("masterGainDb"), t.master_gain_db},
+    };
+    return summary_cache_;
+}
+
+QVariantMap Edit::clipDetails(const QString& id) const {
+    const ldoc::Clip* clip = findClip(from_qt(id));
+    return clip ? clip_map(*clip) : QVariantMap{};
 }
 
 QVariantList Edit::timelines() const {
@@ -361,6 +436,7 @@ void Edit::setProject(const std::filesystem::path& dir) {
     preview_.reset();
     setSelection({});
     dir_ = dir;
+    closeSource();
     touched();
     emit listChanged();
     emit selectionChanged();
@@ -613,6 +689,32 @@ void Edit::setPlayhead(int frame) {
     if (preview_)
         preview_->playhead = at;
     emit playheadChanged();
+    // Building the inspector again takes longer than a frame lasts. It waits for the stop.
+    if (rate_ == 0.0)
+        inspectUnderPlayhead();
+}
+
+void Edit::inspectUnderPlayhead() {
+    const ldoc::TimelineHistory* h = history();
+    if (!h)
+        return;
+    const ldoc::Frame at = h->document().playhead;
+    // Only rebuild the inspector when scrubbing changes which clip is inspected, whether it sits
+    // under the playhead, or when the inspected clip has animated parameters.
+    const ldoc::Clip* video = inspectedClip(ldoc::TrackKind::Video);
+    const ldoc::Clip* audio = inspectedClip(ldoc::TrackKind::Audio);
+    const ldoc::Clip* clip = video ? video : audio;
+    const ldoc::Id vid = video ? video->id : ldoc::Id{};
+    const ldoc::Id aid = audio ? audio->id : ldoc::Id{};
+    const bool under = clip && clip->covers(at);
+    const auto animated = [](const ldoc::Clip* c) {
+        return c && std::ranges::any_of(c->params, [](const auto& p) { return p.second.animated(); });
+    };
+    if (inspected_stale_ || vid != last_inspected_video_ || aid != last_inspected_audio_ ||
+        under != last_inspected_under_ || animated(video) || animated(audio)) {
+        inspected_stale_ = true;
+        emit inspectorChanged();
+    }
 }
 
 int Edit::playhead() const {
@@ -911,9 +1013,14 @@ QVariantMap Edit::sourceMap() const {
     const ldoc::TimelineHistory* h = history();
     const double fps = h ? h->document().fps.hz() : 30.0;
     const ldoc::Frame out = source_out_ > source_in_ ? source_out_ : frames;
+    const Media* pool = media();
     return QVariantMap{
+        {QStringLiteral("key"), source_key_},
         {QStringLiteral("path"), source_path_},
-        {QStringLiteral("name"), QFileInfo(source_path_).fileName()},
+        {QStringLiteral("name"),
+         pool ? pool->nameOf(source_key_) : QFileInfo(source_path_).fileName()},
+        {QStringLiteral("kind"), Media::kindOf(source_path_)},
+        {QStringLiteral("markers"), pool ? pool->markersOf(source_key_) : QVariantList{}},
         {QStringLiteral("fps"), fps},
         {QStringLiteral("frames"), frames},
         {QStringLiteral("in"), static_cast<qlonglong>(source_in_)},
@@ -924,22 +1031,6 @@ QVariantMap Edit::sourceMap() const {
     };
 }
 
-void Edit::openSource(const QString& path) {
-    if (path.isEmpty())
-        return;
-    source_path_ = path;
-    source_in_ = 0;
-    source_out_ = 0;
-    source_position_ = 0;
-    // Asking for the artwork is also what measures the file, and `sourceMap` needs that
-    // length to know where the out point is.
-    if (art_) {
-        art_->request(path, false);
-        art_->request(path, true);
-    }
-    emit sourceChanged();
-}
-
 void Edit::setSourceIn(int frame) {
     if (source_path_.isEmpty())
         return;
@@ -948,6 +1039,7 @@ void Edit::setSourceIn(int frame) {
     // new range, and making them clear the old one first is a step for nothing.
     if (source_out_ > 0 && source_out_ <= source_in_)
         source_out_ = 0;
+    keepMarks();
     emit sourceChanged();
 }
 
@@ -957,11 +1049,13 @@ void Edit::setSourceOut(int frame) {
     source_out_ = std::max(0, frame);
     if (source_out_ <= source_in_)
         source_in_ = 0;
+    keepMarks();
     emit sourceChanged();
 }
 
 void Edit::clearSourceOut() {
     source_out_ = 0;
+    keepMarks();
     emit sourceChanged();
 }
 
@@ -975,6 +1069,7 @@ void Edit::setSourcePosition(int frame) {
 void Edit::clearSourceRange() {
     source_in_ = 0;
     source_out_ = 0;
+    keepMarks();
     emit sourceChanged();
 }
 
@@ -1009,6 +1104,8 @@ void Edit::beginSourceDrag(bool video, bool audio) {
     // Snapshotted now, not read at the drop: an operator who nudges the in point mid-drag
     // means to place what they picked up.
     drag_path_ = source_path_;
+    drag_key_ = source_key_;
+    drag_rest_.clear();
     drag_in_ = source_in_;
     drag_out_ = out;
     drag_video_ = wants_video;
@@ -1016,25 +1113,12 @@ void Edit::beginSourceDrag(bool video, bool audio) {
     emit dragPayloadChanged();
 }
 
-void Edit::beginFileDrag(const QString& path) {
-    if (path.isEmpty() || path == drag_path_)
-        return;
-    const int frames = sourceFrames(path);
-    const Probe& probe = probed(path);
-    if (frames <= 0 || (probe.size.isEmpty() && probe.audio_codec.isEmpty()))
-        return;
-    drag_path_ = path;
-    drag_in_ = 0;
-    drag_out_ = frames;
-    drag_video_ = !probe.size.isEmpty();
-    drag_audio_ = !probe.audio_codec.isEmpty();
-    emit dragPayloadChanged();
-}
-
 void Edit::cancelSourceDrag() {
     if (drag_path_.isEmpty())
         return;
     drag_path_.clear();
+    drag_key_.clear();
+    drag_rest_.clear();
     drag_video_ = false;
     drag_audio_ = false;
     emit dragPayloadChanged();
@@ -1046,7 +1130,7 @@ bool Edit::dropOnTimeline(const QString& trackId, int frame, bool overwrite) {
         return false;
     const ldoc::Id track = from_qt(trackId);
     const ldoc::Frame at = std::max(0, frame);
-    const ldoc::Frame length = drag_out_ - drag_in_;
+    const ldoc::Frame length = dragLength();
     const std::string name = QFileInfo(drag_path_).fileName().toStdString();
     const bool made = apply(
         std::format("{} '{}'", overwrite ? "Overwrite" : "Insert", name),
@@ -1227,6 +1311,7 @@ void Edit::setRate(double rate) {
         emit transportChanged();
         return;
     }
+    const bool was_playing = rate_ != 0.0;
     rate_ = rate;
     if (rate_ == 0.0) {
         play_range_.reset();
@@ -1240,25 +1325,38 @@ void Edit::setRate(double rate) {
             trimming_from_.reset();
             commitPreview();
         }
+        inspectUnderPlayhead();
     } else {
+        if (!was_playing)
+            inspecting_at_ = h->document().playhead;
         // Where and when this run started, so the playhead is computed from the clock rather
         // than accumulated from timer ticks -- which drift, and drift more under load.
         started_frame_ = h->document().playhead;
-        started_ms_ = QDateTime::currentMSecsSinceEpoch();
+        started_.start();
+        screenful_.invalidate();
         engine()->run(started_frame_, rate_);
         if (!transport_) {
             transport_ = new QTimer(this);
             // Faster than any timeline's frame rate, so the playhead lands on the right frame
             // rather than on the nearest tick of a coarser timer.
             transport_->setInterval(8);
-            connect(transport_, &QTimer::timeout, this, &Edit::tick);
+            connect(transport_, &QTimer::timeout, this, [this] {
+                // A viewer on screen says when. This is for when there is none, or it is hidden.
+                if (!screenful_.isValid() || screenful_.elapsed() > 100)
+                    tick(false);
+            });
         }
         transport_->start();
     }
     emit transportChanged();
 }
 
-void Edit::tick() {
+void Edit::screenful() {
+    screenful_.start();
+    tick(true);
+}
+
+void Edit::tick(bool on_screen) {
     ldoc::TimelineHistory* h = history();
     if (!h || rate_ == 0.0) {
         setRate(0.0);
@@ -1269,9 +1367,15 @@ void Edit::tick() {
     if (fps <= 0.0)
         return;
 
-    const double elapsed = (QDateTime::currentMSecsSinceEpoch() - started_ms_) / 1000.0;
-    auto at = static_cast<ldoc::Frame>(std::floor(
-        static_cast<double>(started_frame_) + elapsed * fps * rate_ + 1e-6));
+    const double elapsed = double(started_.nsecsElapsed()) / 1e9;
+    const double due = static_cast<double>(started_frame_) + elapsed * fps * rate_ + 1e-6;
+    auto at = static_cast<ldoc::Frame>(std::floor(due));
+    // A frame lasts about as long as a screenful, and neither comes exactly on time. Going only by
+    // the clock, one screenful would skip a frame and the next show the same one twice. The one
+    // that would be skipped is shown instead, up to a frame and a half late.
+    if (on_screen && rate_ > 0.0 && rate_ <= 1.0 && !trimming_from_ && at == t.playhead + 2 &&
+        due < static_cast<double>(at) + 0.5)
+        --at;
 
     if (trimming_from_) {
         // What is selected follows the playhead for as long as it runs.
@@ -1496,7 +1600,38 @@ void Edit::feedEngine() {
         engine_->setTimeline(nullptr, {});
         return;
     }
-    engine_->setTimeline(std::make_shared<const ldoc::Timeline>(*t), inside(*t));
+    const Media* pool = media();
+    const bool use_proxies = pool && pool->proxies();
+    std::shared_ptr<const ldoc::Timeline> seen;
+    if (!use_proxies) {
+        if (preview_) {
+            seen = preview_;
+        } else {
+            if (!engine_timeline_)
+                engine_timeline_ = std::make_shared<ldoc::Timeline>(*t);
+            seen = engine_timeline_;
+        }
+    } else {
+        auto copy = std::make_shared<ldoc::Timeline>(*t);
+        for (ldoc::Track& track : copy->tracks)
+            for (ldoc::Clip& c : track.clips)
+                if (c.is_media())
+                    c.source = pool->playPath(QString::fromStdString(c.source)).toStdString();
+        seen = std::move(copy);
+    }
+    NestedTimelines nests = inside(*t);
+    if (use_proxies && !nests.empty()) {
+        for (auto& [path, inner] : nests) {
+            auto copy = std::make_shared<ldoc::Timeline>(*inner);
+            for (ldoc::Track& track : copy->tracks)
+                for (ldoc::Clip& c : track.clips)
+                    if (c.is_media())
+                        c.source =
+                            pool->playPath(QString::fromStdString(c.source)).toStdString();
+            inner = std::move(copy);
+        }
+    }
+    engine_->setTimeline(std::move(seen), std::move(nests));
 }
 
 void Edit::readMeters() {

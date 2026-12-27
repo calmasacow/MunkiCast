@@ -3,11 +3,13 @@
 
 #include "lcut/render.hpp"
 
-#include <lcomp/composite.hpp>
-#include <lcomp/filters.hpp>
+#include "lcut/gpu.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <lcomp/composite.hpp>
+#include <lcomp/filters.hpp>
 #include <numbers>
 #include <span>
 
@@ -31,6 +33,17 @@ struct Job {
 
 ImagePtr render_at(const Job& job, int w, int h);
 
+void lay(Gpu* gpu, Image& under, const Image& over, double opacity, ldoc::BlendMode mode) {
+    if (!gpu)
+        return lay_over(under, over, opacity, mode);
+    Placement whole;
+    whole.right = over.width;
+    whole.bottom = over.height;
+    whole.opacity = opacity;
+    whole.mode = mode;
+    gpu->place(under, over, whole);
+}
+
 bool has_pictures_effects(const Clip& clip) {
     return std::ranges::any_of(clip.effects, [](const ldoc::Effect& e) {
         const auto* info = lcomp::filter_info(e.type);
@@ -47,13 +60,16 @@ lcomp::Picture to_picture(const Image& image) {
     out.pixels = image.px;
     if (!image.opaque)
         // The filters work on colour that has not been multiplied.
-        for (std::size_t i = 0; i < out.pixels.size(); i += 4) {
-            const int a = out.pixels[i + 3];
-            if (a != 0 && a != 255)
-                for (std::size_t k = 0; k < 3; ++k)
-                    out.pixels[i + k] =
-                        std::uint8_t(std::min(255, (out.pixels[i + k] * 255 + a / 2) / a));
-        }
+        parallel(image.height, [&](int y0, int y1) {
+            for (std::size_t i = std::size_t(y0) * out.stride; i < std::size_t(y1) * out.stride;
+                 i += 4) {
+                const int a = out.pixels[i + 3];
+                if (a != 0 && a != 255)
+                    for (std::size_t k = 0; k < 3; ++k)
+                        out.pixels[i + k] =
+                            std::uint8_t(std::min(255, (out.pixels[i + k] * 255 + a / 2) / a));
+            }
+        });
     return out;
 }
 
@@ -62,18 +78,27 @@ Image from_picture(lcomp::Picture picture) {
     out.width = picture.width;
     out.height = picture.height;
     out.px = std::move(picture.pixels);
-    bool solid = true;
-    for (std::size_t i = 0; i < out.px.size(); i += 4) {
-        const int a = out.px[i + 3];
-        if (a == 255)
-            continue;
-        solid = false;
-        for (std::size_t k = 0; k < 3; ++k)
-            out.px[i + k] = std::uint8_t((out.px[i + k] * a + 127) / 255);
-    }
+    std::atomic<bool> solid = true;
+    parallel(out.height, [&](int y0, int y1) {
+        bool all = true;
+        for (std::size_t i = std::size_t(y0) * out.stride(); i < std::size_t(y1) * out.stride();
+             i += 4) {
+            const int a = out.px[i + 3];
+            if (a == 255)
+                continue;
+            all = false;
+            for (std::size_t k = 0; k < 3; ++k)
+                out.px[i + k] = std::uint8_t((out.px[i + k] * a + 127) / 255);
+        }
+        if (!all)
+            solid = false;
+    });
     out.opaque = solid;
     return out;
 }
+
+/// The same, on the card. Video delay is the one it leaves to the CPU: it is a store of frames.
+Image with_effects(Gpu& gpu, const Image& image, const Clip& clip, Frame into, double fps);
 
 Image with_effects(const Image& image, const Clip& clip, Frame into, double fps) {
     lcomp::Picture picture = to_picture(image);
@@ -87,9 +112,31 @@ Image with_effects(const Image& image, const Clip& clip, Frame into, double fps)
         if (!size || size->x < 1.0 || size->y < 1.0)
             continue;
         picture = lcomp::filter_picture(
-            picture, lcomp::resolve_filter(e, picture.width, picture.height, time));
+            picture, lcomp::resolve_filter(e, picture.width, picture.height, time), parallel);
     }
     return from_picture(std::move(picture));
+}
+
+Image with_effects(Gpu& gpu, const Image& image, const Clip& clip, Frame into, double fps) {
+    Image picture = image;
+    const auto time = std::uint64_t(std::max<double>(0.0, double(into)) / fps * 1e9);
+    for (const ldoc::Effect& e : clip.effects) {
+        const auto* info = lcomp::filter_info(e.type);
+        if (!e.enabled || !info || info->audio)
+            continue;
+        const auto size = lcomp::filter_size(std::span{&e, 1}, picture.width, picture.height);
+        if (!size || size->x < 1.0 || size->y < 1.0)
+            continue;
+        const auto filter = lcomp::resolve_filter(e, picture.width, picture.height, time);
+        if (filter.kind == 13) {
+            if (filter.values[0] <= 0 || !gpu.finish(picture, true))
+                continue;
+            picture = from_picture(lcomp::filter_picture(to_picture(picture), filter, parallel));
+        } else {
+            picture = gpu.filtered(picture, filter);
+        }
+    }
+    return picture;
 }
 
 /// Draw one clip where its settings put it.
@@ -105,17 +152,22 @@ void draw(Image& canvas, const Job& job, const Clip& clip, bool alone) {
     if (clip.fade_in > 0 && into < clip.fade_in)
         opacity *= std::clamp((double(into) + 0.5) / double(clip.fade_in), 0.0, 1.0);
     if (clip.fade_out > 0 && clip.end() - job.at <= clip.fade_out)
-        opacity *= std::clamp((double(clip.end() - job.at) - 0.5) / double(clip.fade_out), 0.0,
-                              1.0);
+        opacity *=
+            std::clamp((double(clip.end() - job.at) - 0.5) / double(clip.fade_out), 0.0, 1.0);
     if (opacity <= 0.0 || zoom_x <= 0.0 || zoom_y <= 0.0)
         return;
     const bool effects = has_pictures_effects(clip);
+    Gpu* const gpu = job.options.gpu;
+    const auto worked_on = [&](const Image& image) {
+        return gpu ? with_effects(*gpu, image, clip, into, fps)
+                   : with_effects(image, clip, into, fps);
+    };
 
     if (clip.generator == "adjustment") {
         // Everything under it, worked on, and laid back over itself.
         if (!effects)
             return;
-        lay_over(canvas, with_effects(canvas, clip, into, fps), opacity, clip.blend);
+        lay(gpu, canvas, worked_on(canvas), opacity, clip.blend);
         return;
     }
 
@@ -134,8 +186,9 @@ void draw(Image& canvas, const Job& job, const Clip& clip, bool alone) {
     } else if (clip.generator == "timeline") {
         if (job.sources.nested && job.depth < kDeepest)
             if (const auto inner = job.sources.nested(clip.source)) {
-                const double k = std::min(double(t.width) / inner->width,
-                                          double(t.height) / inner->height) * wanted;
+                const double k =
+                    std::min(double(t.width) / inner->width, double(t.height) / inner->height) *
+                    wanted;
                 RenderOptions options = job.options;
                 options.over_black = false;
                 picture = render_at(
@@ -150,7 +203,7 @@ void draw(Image& canvas, const Job& job, const Clip& clip, bool alone) {
     if (!picture || picture->empty())
         return;
     if (effects)
-        picture = std::make_shared<Image>(with_effects(*picture, clip, into, fps));
+        picture = std::make_shared<Image>(worked_on(*picture));
 
     // The picture fills the frame as far as its shape lets it, then is zoomed, turned and moved
     // about the frame's middle and its anchor.
@@ -200,14 +253,22 @@ void draw(Image& canvas, const Job& job, const Clip& clip, bool alone) {
     where.soft = clip.param("crop_soft", job.at) * crop;
     where.opacity = opacity;
     where.mode = alone || clip.bypassed("composite") ? ldoc::BlendMode::Normal : clip.blend;
-    place(canvas, *picture, where);
+    gpu ? gpu->place(canvas, *picture, where) : place(canvas, *picture, where);
 }
 
 ImagePtr render_at(const Job& job, int w, int h) {
-    auto canvas = std::make_shared<Image>(w, h);
-    if (job.options.over_black) {
-        for (std::size_t i = 3; i < canvas->px.size(); i += 4)
-            canvas->px[i] = 255;
+    Gpu* const gpu = job.options.gpu;
+    const auto blank = [&] { return gpu ? gpu->canvas(w, h) : Image(w, h); };
+    auto canvas =
+        std::make_shared<Image>(gpu ? gpu->canvas(w, h, job.options.over_black) : Image(w, h));
+    if (job.options.over_black && !gpu) {
+        parallel(h, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                std::uint8_t* row = canvas->row(y);
+                for (int x = 0; x < w; ++x)
+                    row[std::size_t(x) * 4 + 3] = 255;
+            }
+        });
         canvas->opaque = true;
     }
     for (const ldoc::Track& track : job.timeline.tracks) {
@@ -229,16 +290,18 @@ ImagePtr render_at(const Job& job, int w, int h) {
         for (const Clip& c : track.clips)
             if (c.end() == moving->start)
                 before = &c;
-        Image from(w, h);
-        Image to(w, h);
+        Image from = blank();
+        Image to = blank();
         if (before && before->enabled)
             draw(from, job, *before, true);
         if (moving->enabled)
             draw(to, job, *moving, true);
         const double done = (double(job.at - (moving->start - moving->transition.lead())) + 0.5) /
                             double(moving->transition.duration);
-        lay_over(*canvas, transition(moving->transition.kind, &from, &to, done, w, h), 1.0,
-                 moving->blend);
+        const auto kind = moving->transition.kind;
+        lay(gpu, *canvas,
+            gpu ? gpu->transition(kind, from, to, done) : transition(kind, &from, &to, done, w, h),
+            1.0, moving->blend);
     }
     return canvas;
 }
@@ -250,9 +313,13 @@ Image transition(ldoc::TransitionKind kind, const Image* from, const Image* to, 
     using K = ldoc::TransitionKind;
     t = std::clamp(t, 0.0, 1.0);
     Image out(w, h);
-    const Image nothing(w, h);
+    // Avoid allocating and zeroing an empty canvas when both sides of the transition exist.
+    Image nothing;
+    if (!from || !to)
+        nothing = Image(w, h);
     const Image& a = from ? *from : nothing;
     const Image& b = to ? *to : nothing;
+    bool out_opaque = false;
 
     // How much of the incoming picture shows at a point, for those that are a shape.
     const auto shaped = [&](const auto& share) {
@@ -279,8 +346,25 @@ Image transition(ldoc::TransitionKind kind, const Image* from, const Image* to, 
     switch (kind) {
     case K::Cut:
         out = t < 0.5 ? a : b;
+        out_opaque = out.opaque;
         break;
-    case K::CrossDissolve: shaped([&](double, double) { return t; }); break;
+    case K::CrossDissolve: {
+        // Constant blend weight across the frame lets the inner loop vectorize over flat bytes.
+        const int m = int(t * 256.0);
+        const int inv = 256 - m;
+        const std::size_t bytes = std::size_t(w) * 4;
+        parallel(h, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                std::uint8_t* d = out.row(y);
+                const std::uint8_t* p = a.row(y);
+                const std::uint8_t* q = b.row(y);
+                for (std::size_t i = 0; i < bytes; ++i)
+                    d[i] = std::uint8_t((p[i] * inv + q[i] * m + 128) >> 8);
+            }
+        });
+        out_opaque = a.opaque && b.opaque;
+        break;
+    }
     case K::DipToBlack:
     case K::DipToWhite: {
         const int dip = kind == K::DipToWhite ? 255 : 0;
@@ -297,6 +381,7 @@ Image transition(ldoc::TransitionKind kind, const Image* from, const Image* to, 
                 }
             }
         });
+        out_opaque = shot.opaque;
         break;
     }
     case K::Push:
@@ -307,19 +392,22 @@ Image transition(ldoc::TransitionKind kind, const Image* from, const Image* to, 
         shifted(a, 0.0);
         shifted(b, (1.0 - t) * w);
         break;
-    case K::WipeRight: shaped([&](double x, double) { return t * (w + 1.0) - x + 0.5; }); break;
+    case K::WipeRight:
+        shaped([&](double x, double) { return t * (w + 1.0) - x + 0.5; });
+        break;
     case K::WipeLeft:
         shaped([&](double x, double) { return x - (1.0 - t) * (w + 1.0) + 0.5; });
         break;
-    case K::WipeDown: shaped([&](double, double y) { return t * (h + 1.0) - y + 0.5; }); break;
+    case K::WipeDown:
+        shaped([&](double, double y) { return t * (h + 1.0) - y + 0.5; });
+        break;
     case K::WipeUp:
         shaped([&](double, double y) { return y - (1.0 - t) * (h + 1.0) + 0.5; });
         break;
     case K::Iris: {
         const double reach = std::hypot(w, h) / 2.0 * t;
-        shaped([&](double x, double y) {
-            return reach - std::hypot(x - w / 2.0, y - h / 2.0) + 0.5;
-        });
+        shaped(
+            [&](double x, double y) { return reach - std::hypot(x - w / 2.0, y - h / 2.0) + 0.5; });
         break;
     }
     case K::ClockWipe:
@@ -346,7 +434,7 @@ Image transition(ldoc::TransitionKind kind, const Image* from, const Image* to, 
         break;
     }
     }
-    out.opaque = false;
+    out.opaque = out_opaque;
     return out;
 }
 
@@ -354,7 +442,11 @@ ImagePtr render(const Timeline& timeline, Frame at, int w, int h, const Sources&
                 const RenderOptions& options) {
     if (w <= 0 || h <= 0)
         return nullptr;
-    return render_at({timeline, at, sources, options, 0}, w, h);
+    ImagePtr made = render_at({timeline, at, sources, options, 0}, w, h);
+    // Made here a moment ago, and nobody else's yet.
+    if (options.gpu && !options.gpu->finish(const_cast<Image&>(*made), options.to_memory))
+        return nullptr;
+    return made;
 }
 
 } // namespace lcut

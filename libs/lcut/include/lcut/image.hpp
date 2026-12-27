@@ -24,6 +24,9 @@ struct Image {
     std::vector<std::uint8_t> px;
     /// Every pixel is known to be solid, so nothing under it needs reading.
     bool opaque = false;
+    /// The same picture on the graphics card, for one made there or already sent. See gpu.hpp.
+    /// Only the thread that has the picture's `Gpu` touches it.
+    mutable std::shared_ptr<void> card;
 
     Image() = default;
     Image(int w, int h) : width(w), height(h), px(std::size_t(w) * std::size_t(h) * 4) {}

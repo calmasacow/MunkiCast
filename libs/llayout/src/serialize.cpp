@@ -334,6 +334,12 @@ bool first_edit_layout(const Layout& l) {
                " (- edit-timeline| edit-audio|))";
 }
 
+/// The same for the Media page, which was a list of files with a player over it.
+bool first_media_layout(const Layout& l) {
+    return shape(l, l.root()) ==
+           "(- media-tree| (/ media-player| media-table|) media-details|export-queue|)";
+}
+
 /// Reached by every file written by an older build, which is the common case rather than the
 /// exceptional one: a build that adds a built-in has to be able to open yesterday's file.
 std::expected<void, std::string> backfill_builtins(Workspaces& w) {
@@ -408,6 +414,8 @@ std::expected<Workspaces, std::string> workspaces_from_toml(std::string_view tex
         const bool builtin = Workspaces::is_builtin_name(*name);
         if (*name == Workspaces::kEdit && first_edit_layout(*layout))
             layout = Layout::default_edit();
+        if (*name == Workspaces::kMedia && first_media_layout(*layout))
+            layout = Layout::default_media();
         if (builtin) {
             if (const auto r = w.add(*name, std::move(*layout)); !r)
                 return std::unexpected(r.error());

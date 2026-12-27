@@ -8,6 +8,7 @@
 #include "document.hpp"
 #include "deliver.hpp"
 #include "edit.hpp"
+#include "sharedpicture.hpp"
 #include "editcheck.hpp"
 #include "editengine.hpp"
 #include "graphics.hpp"
@@ -224,6 +225,9 @@ int main(int argc, char** argv) {
     const QCommandLineOption edit_check_opt{QStringLiteral("check-edit"),
         QStringLiteral("With --check, work the Edit page by mouse and by key.")};
     parser.addOption(edit_check_opt);
+    const QCommandLineOption media_check_opt{QStringLiteral("check-media"),
+        QStringLiteral("With --check, work the Media page by mouse and by key.")};
+    parser.addOption(media_check_opt);
     const QCommandLineOption subdocument_check_opt{QStringLiteral("check-subdocuments"),
         QStringLiteral("With --check, run the timeline and graphic undo isolation checks.")};
     parser.addOption(subdocument_check_opt);
@@ -458,6 +462,8 @@ int main(int argc, char** argv) {
 
     if (engine.rootObjects().isEmpty())
         return fail("the QML shell failed to load");
+    munkicast::ui::allow_shared_pictures(
+        qobject_cast<QQuickWindow*>(engine.rootObjects().first()));
 
     auto* mcp = engine.singletonInstance<munkicast::ui::McpServer*>("MunkiCast", "McpServer");
     if (!mcp) return fail("the MCP server could not be created");
@@ -2076,6 +2082,12 @@ int main(int argc, char** argv) {
                          rc == 0 ? "sub-document check passed" : "SUB-DOCUMENT CHECK FAILED");
             return rc;
         }
+
+        if (parser.isSet(media_check_opt))
+            return munkicast::ui::check_media_page(engine, *window,
+                                                   parser.value(shot_opt).split(QLatin1Char(',')).front()) == 0
+                       ? 0
+                       : 1;
 
         if (parser.isSet(edit_check_opt))
             return munkicast::ui::check_edit_page(engine, *window,
@@ -10090,6 +10102,16 @@ int main(int argc, char** argv) {
                             const int had = countClips();
                             // Beside the first one, not on it: a drop records over what is there.
                             const QPointF beside = land + QPointF(target->width() * 0.25, 0);
+                            // A clip keeps its marks, and is carried by them. The whole of it is
+                            // wanted here, so that there is picture right up to the cut below.
+                            edit->beginFileDrag(seedPath);
+                            const int marked = edit->dragPayload().value(QStringLiteral("frames")).toInt();
+                            edit->cancelSourceDrag();
+                            const QVariantMap range = edit->sourceMap();
+                            report(marked == range.value(QStringLiteral("rangeFrames")).toInt() &&
+                                       marked < range.value(QStringLiteral("frames")).toInt(),
+                                   "a clip in the pool is as much of it as was marked");
+                            edit->clearSourceRange();
                             drag(r->mapToScene(QPointF(r->width() / 2, r->height() / 2)), beside);
                             report(!edit->dragPayload().isEmpty(),
                                    "a pool file carried over the timeline is a clip to drop");

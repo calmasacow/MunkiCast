@@ -39,6 +39,8 @@ enum class Scope : std::uint8_t {
     /// Delivered by the focused window while the Edit page is the one on screen, ahead of an
     /// application shortcut on the same key.
     EditPage,
+    /// The same, for the Media page.
+    MediaPage,
 };
 
 [[nodiscard]] std::string_view to_string(Scope s);

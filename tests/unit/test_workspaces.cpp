@@ -314,6 +314,48 @@ fractions = [0.72, 0.28]
     CHECK(!edit(*theirs).has_panel("edit-effects"));
 }
 
+LTEST_CASE(a_media_page_nobody_rearranged_gets_the_new_arrangement) {
+    const std::string version = to_toml(Workspaces::defaults());
+    const std::size_t at = version.find("version = ");
+    const auto file = [&](const std::string& last) {
+        const auto tabs = [](int id, const std::string& names) {
+            return "[[workspace.node]]\nid = " + std::to_string(id) +
+                   "\nkind = \"tabs\"\nactive = 0\npanels = [" + names + "]\n";
+        };
+        return version.substr(at, version.find('\n', at) - at + 1) + R"(active = 0
+[[workspace]]
+name = "Media"
+builtin = true
+root = 1
+[[workspace.node]]
+id = 1
+kind = "split"
+axis = "h"
+children = [2, 3, 4]
+fractions = [0.16, 0.64, 0.2]
+[[workspace.node]]
+id = 3
+kind = "split"
+axis = "v"
+children = [5, 6]
+fractions = [0.52, 0.48]
+)" + tabs(2, "\"media-tree\"") + tabs(4, last) + tabs(5, "\"media-player\"") +
+               tabs(6, "\"media-table\"");
+    };
+    const auto media = [](const Workspaces& w) {
+        for (const auto& item : w.items())
+            if (item.name == Workspaces::kMedia)
+                return item.layout;
+        return Layout{};
+    };
+    const auto untouched = workspaces_from_toml(file("\"media-details\", \"export-queue\""));
+    REQUIRE_MSG(untouched.has_value(), "{}", untouched ? std::string{} : untouched.error());
+    CHECK(media(*untouched) == Layout::default_media());
+    const auto theirs = workspaces_from_toml(file("\"media-details\""));
+    REQUIRE(theirs.has_value());
+    CHECK(!media(*theirs).has_panel("export-queue"));
+}
+
 LTEST_CASE(a_set_missing_a_built_in_is_refused) {
     // Added one at a time: every built-in is required, so the set is invalid until the last
     // one is in. Driven off the real list rather than a copy of it, so adding a built-in

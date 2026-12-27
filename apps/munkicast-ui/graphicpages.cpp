@@ -38,16 +38,36 @@ QString script_of(const QJsonObject& o) {
         .replace(QLatin1Char('<'), QStringLiteral("\\u003c"));
 }
 
-QString nested_script(const GraphicBundle& bundle) {
-    QJsonObject nested;
-    for (const auto& [id, g] : bundle.nested)
-        nested[qs(id.to_string())] = object_of(g);
-    return script_of(nested);
+/// Escape `<` in a JSON string so it can sit inside a `<script>` tag safely without round-
+/// tripping through QJsonDocument.
+QString script_from_json(const std::string& json) {
+    QString out = QString::fromStdString(json);
+    out.replace(QLatin1Char('<'), QStringLiteral("\\u003c"));
+    return out;
 }
 
-QString runtime() {
-    QFile file(QStringLiteral(":/graphics/data/graphics-runtime.js"));
-    return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString{};
+QString nested_script(const GraphicBundle& bundle) {
+    if (bundle.nested.empty())
+        return QStringLiteral("{}");
+    QString out = QStringLiteral("{");
+    bool first = true;
+    for (const auto& [id, g] : bundle.nested) {
+        if (!first)
+            out += QLatin1Char(',');
+        first = false;
+        out += QLatin1Char('"') + qs(id.to_string()) + QStringLiteral("\":") +
+               script_from_json(ldoc::graphic_to_json(g, 0));
+    }
+    out += QLatin1Char('}');
+    return out;
+}
+
+const QString& runtime() {
+    static const QString cached = [] {
+        QFile file(QStringLiteral(":/graphics/data/graphics-runtime.js"));
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString{};
+    }();
+    return cached;
 }
 
 QString data_url(const QString& path) {
@@ -292,11 +312,13 @@ QStringList embed_files(GraphicBundle& bundle, bool pictures) {
 
 QString show_arguments(const GraphicBundle& bundle, ldoc::Frame frame) {
     return QStringLiteral("%1, %2, %3")
-        .arg(script_of(object_of(bundle.root)), QString::number(frame), nested_script(bundle));
+        .arg(script_from_json(ldoc::graphic_to_json(bundle.root, 0)), QString::number(frame),
+             nested_script(bundle));
 }
 
 QString open_arguments(const GraphicBundle& bundle) {
-    return QStringLiteral("%1, %2").arg(script_of(object_of(bundle.root)), nested_script(bundle));
+    return QStringLiteral("%1, %2")
+        .arg(script_from_json(ldoc::graphic_to_json(bundle.root, 0)), nested_script(bundle));
 }
 
 QString graphic_page(const QString& title, const QString& body, const QString& head) {

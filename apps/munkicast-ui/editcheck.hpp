@@ -11,4 +11,7 @@ namespace munkicast::ui {
 /// Captures go into `shots` if it is not empty. Returns how many things were wrong.
 [[nodiscard]] int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& shots);
 
+/// The same for the Media page.
+int check_media_page(QQmlEngine& engine, QQuickWindow& window, const QString& shots);
+
 } // namespace munkicast::ui

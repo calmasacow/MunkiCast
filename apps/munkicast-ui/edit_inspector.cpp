@@ -203,7 +203,7 @@ const ldoc::Clip* Edit::inspectedClip(TrackKind kind) const {
     for (const ldoc::Track& track : t->tracks) {
         if (track.kind != kind || !track.auto_select)
             continue;
-        const ldoc::Clip* c = track.clip_at(t->playhead);
+        const ldoc::Clip* c = track.clip_at(playing() ? inspecting_at_ : t->playhead);
         if (c && (kind == TrackKind::Video || !found))
             found = c;
     }
@@ -224,12 +224,20 @@ std::vector<Id> Edit::inspectedClips(const QString& param) const {
 }
 
 QVariantMap Edit::inspected() const {
+    if (!inspected_stale_)
+        return inspected_cache_;
     const ldoc::Timeline* t = shown();
     const ldoc::Clip* video = inspectedClip(TrackKind::Video);
     const ldoc::Clip* audio = inspectedClip(TrackKind::Audio);
     const ldoc::Clip* clip = video ? video : audio;
-    if (!t || (!clip && transition_.is_nil()))
-        return {};
+    const_cast<Edit*>(this)->last_inspected_video_ = video ? video->id : ldoc::Id{};
+    const_cast<Edit*>(this)->last_inspected_audio_ = audio ? audio->id : ldoc::Id{};
+    const_cast<Edit*>(this)->last_inspected_under_ = t && clip && clip->covers(t->playhead);
+    if (!t || (!clip && transition_.is_nil())) {
+        inspected_cache_.clear();
+        inspected_stale_ = false;
+        return inspected_cache_;
+    }
 
     const auto params = [&](const ldoc::Clip* c, bool sound) {
         QVariantMap out;
@@ -361,7 +369,9 @@ QVariantMap Edit::inspected() const {
                         QString::fromUtf8(align.data(), qsizetype(align.size()))}});
     }
     out.insert(QStringLiteral("transitionPicked"), !transition_.is_nil());
-    return out;
+    inspected_cache_ = std::move(out);
+    inspected_stale_ = false;
+    return inspected_cache_;
 }
 
 // ---- values and keyframes --------------------------------------------------------------------
