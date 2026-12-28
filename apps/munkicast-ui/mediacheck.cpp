@@ -528,6 +528,18 @@ int check_media_page(QQmlEngine& engine, QQuickWindow& window, const QString& sh
     hands.click(stored(loose));
     report(edit->sourceMap().value("path").toString() == loose && !media->holds(loose),
            "a file there can be looked at without being brought in");
+    const auto about = [&](const char* what) { return media->selectedItem().value(what).toString(); };
+    report(hands.until([&] { return about("resolution") == QLatin1String("320x180"); }) &&
+               about("path") == loose && media->pickedCount() == 0 &&
+               hands.one(QStringLiteral("detailName"))->property("text").toString() ==
+                   QLatin1String("C0001.mp4"),
+           "with its details beside it");
+    hands.key(Qt::Key_4);
+    report(media->said(loose) && media->said(loose)->rating == 4 && media->holds(loose) &&
+               about("path") == loose,
+           "and rating it there puts it in the pool");
+    hands.key(Qt::Key_Z, Qt::ControlModifier);
+    report(!media->holds(loose) && about("path") == loose, "which can be undone");
     carry(stored(loose), place(work));
     report(media->holds(loose), "and dragged into a bin");
     hands.click(QStringLiteral("storageUp"));

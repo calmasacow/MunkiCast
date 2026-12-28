@@ -231,6 +231,9 @@ public:
     Q_INVOKABLE void pick(int row, const QString& how = {});
     Q_INVOKABLE void pickAll();
     Q_INVOKABLE void pickNone();
+    /// Files on a disk, looked at from where they are, in place of whatever is picked. What is
+    /// said is said about them, and saying something is what puts one in the pool.
+    Q_INVOKABLE void look(const QStringList& paths);
     /// The clip `by` rows on. Stops at either end.
     Q_INVOKABLE void step(int by);
 
@@ -456,6 +459,8 @@ private:
     [[nodiscard]] ldoc::ClipFacts factsOf(const MediaItem& item, qint64 today_epoch) const;
     void arrange(QVector<MediaItem>& rows) const;
     void probeNext();
+    /// What is said goes to these: the files looked at, or else the clips picked.
+    [[nodiscard]] QStringList subjects() const;
     void runProbeWorker();
     void applyPendingProbes();
     [[nodiscard]] class Edit* edit() const;
@@ -513,6 +518,8 @@ private:
     bool sort_down_ = false;
     QSet<QString> picked_;
     QString current_;
+    /// The files being looked at outside the pool's list. Never at the same time as `picked_`.
+    QStringList looked_;
     /// Where a run of rows is taken from.
     QString anchor_;
 

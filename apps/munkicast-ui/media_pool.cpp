@@ -1142,6 +1142,8 @@ void Media::setCurrent(const QString& key) {
     if (key == current_)
         return;
     current_ = key;
+    if (!key.isEmpty())
+        looked_.clear();
     pool_.end_gesture();
     if (!key.isEmpty())
         emit currentChanged(key);
@@ -1200,14 +1202,27 @@ void Media::pickAll() {
 }
 
 void Media::pickNone() {
-    if (picked_.isEmpty() && current_.isEmpty())
+    if (picked_.isEmpty() && current_.isEmpty() && looked_.isEmpty())
         return;
     picked_.clear();
+    looked_.clear();
     setCurrent({});
     if (!items_.isEmpty())
         emit dataChanged(index(0), index(count() - 1), {PickedRole});
     emit selectedChanged();
 }
+
+void Media::look(const QStringList& paths) {
+    if (paths.isEmpty() || paths == looked_)
+        return;
+    pickNone();
+    looked_ = paths;
+    pool_.end_gesture();
+    probeNext();
+    emit selectedChanged();
+}
+
+QStringList Media::subjects() const { return looked_.isEmpty() ? pickedKeys() : looked_; }
 
 void Media::step(int by) {
     if (items_.isEmpty())
@@ -1218,7 +1233,7 @@ void Media::step(int by) {
 
 QVariantMap Media::pickedMap() const {
     QVariantMap out;
-    const int n = static_cast<int>(picked_.size());
+    const int n = static_cast<int>(looked_.isEmpty() ? picked_.size() : looked_.size());
     out.insert(QStringLiteral("count"), n);
     if (n == 0)
         return out;
@@ -1228,6 +1243,11 @@ QVariantMap Media::pickedMap() const {
     for (const QString& k : std::as_const(picked_))
         if (const auto it = all_.constFind(k); it != all_.constEnd())
             clips.push_back(&it->said);
+    static const PoolClip nothing;
+    for (const QString& path : std::as_const(looked_)) {
+        const PoolClip* held = said(path);
+        clips.push_back(held ? held : &nothing);
+    }
     if (clips.isEmpty()) {
         out.insert(QStringLiteral("count"), 0);
         return out;
@@ -1306,7 +1326,7 @@ void Media::judge(const char* label, const std::function<void(PoolClip&)>& what)
     // When auto-advance will move straight to the next clip, skip emitting selection/source
     // updates for the outgoing clip so the details panel and viewer update once instead of twice.
     const bool will_advance = auto_advance_ && alone && was_row >= 0 && was_row + 1 < count();
-    const bool changed_any = say(label, pickedKeys(), what, {}, will_advance);
+    const bool changed_any = say(label, subjects(), what, {}, will_advance);
     if (auto_advance_ && alone && current_ == was && was_row >= 0 && was_row + 1 < count()) {
         step(1);
     } else if (changed_any && will_advance) {
@@ -1334,7 +1354,7 @@ void Media::setRejected(bool on) {
 }
 
 void Media::setColor(int color) {
-    say("Clip colour", pickedKeys(),
+    say("Clip colour", subjects(),
         [&](PoolClip& c) { c.color = static_cast<std::uint32_t>(std::max(0, color)); });
 }
 
@@ -1342,7 +1362,7 @@ void Media::setNote(const QString& field, const QString& words) {
     static const QStringList known{"description", "comments", "scene", "shot", "take", "camera"};
     if (!known.contains(field))
         return;
-    say("Describe", pickedKeys(), [&](PoolClip& c) {
+    say("Describe", subjects(), [&](PoolClip& c) {
         if (words.trimmed().isEmpty())
             c.notes.erase(field.toStdString());
         else
@@ -1350,7 +1370,7 @@ void Media::setNote(const QString& field, const QString& words) {
     });
 }
 
-void Media::addKeyword(const QString& word) { addKeywordTo(pickedKeys(), word); }
+void Media::addKeyword(const QString& word) { addKeywordTo(subjects(), word); }
 
 void Media::addKeywordTo(const QStringList& keys, const QString& word) {
     QString clean = word.simplified();
@@ -1368,7 +1388,7 @@ void Media::addKeywordTo(const QStringList& keys, const QString& word) {
 }
 
 void Media::removeKeyword(const QString& word) {
-    say("Remove keyword", pickedKeys(),
+    say("Remove keyword", subjects(),
         [w = word.toStdString()](PoolClip& c) { std::erase(c.keywords, w); });
 }
 

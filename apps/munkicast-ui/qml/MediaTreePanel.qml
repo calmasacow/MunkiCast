@@ -43,6 +43,11 @@ Item {
         target: Storage
         function onChanged() { panel.picked = []; }
     }
+    Connections {
+        target: Media
+        // A clip picked in the pool is the one being looked at now.
+        function onCurrentChanged() { panel.picked = []; }
+    }
 
     function pick(row, mods) {
         const path = panel.rows[row].path;
@@ -52,11 +57,12 @@ Item {
         } else if (mods & Qt.ShiftModifier) {
             const from = Math.max(0, panel.rows.findIndex(r => r.path === panel.anchor));
             panel.picked = panel.rows.slice(Math.min(from, row), Math.max(from, row) + 1).map(r => r.path);
-            return;
         } else {
             panel.picked = [path];
         }
-        panel.anchor = path;
+        if (!(mods & Qt.ShiftModifier))
+            panel.anchor = path;
+        Media.look(panel.rows.filter(r => !r.dir && panel.picked.includes(r.path)).map(r => r.path));
     }
     function bring(paths) { Media.takeIn(paths, Media.openBin); }
 
@@ -265,7 +271,7 @@ Item {
                         if (Math.abs(ev.x - mouse.from.x) + Math.abs(ev.y - mouse.from.y) < 6)
                             return;
                         if (!row.chosen)
-                            panel.picked = [row.modelData.path];
+                            panel.pick(row.index, 0);
                         ghost.path = row.modelData.dir ? "" : row.modelData.path;
                         ghost.keys = panel.picked;
                         ghost.label = panel.picked.length > 1 ? qsTr("%1 items").arg(panel.picked.length)

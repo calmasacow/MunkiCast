@@ -318,6 +318,7 @@ void Media::setProjectDirectory(const QString& dir) {
     filter_.clear();
     rules_.clear();
     picked_.clear();
+    looked_.clear();
     syncing_.clear();
     used_.clear();
     counts_.clear();
@@ -379,6 +380,8 @@ void Media::probeNext() {
         seen_[item.path] = {item.bytes, item.modified, false, {}};
         batch.push_back({item.path, item.bytes, item.modified, project_gen_});
     };
+    for (const QString& path : std::as_const(looked_))
+        enqueue(itemFor(inner(path), path, nullptr));
     // What is on screen first, and then everything else: a smart bin asks about all of it.
     for (const MediaItem& item : std::as_const(items_))
         enqueue(item);
@@ -474,6 +477,7 @@ void Media::applyPendingProbes() {
         seen.probed = true;
         seen.probe = res.found;
 
+        selected_touched = selected_touched || looked_.contains(res.path);
         const auto keys_it = keys_for_path_.constFind(res.path);
         if (keys_it == keys_for_path_.constEnd())
             continue;
@@ -520,10 +524,12 @@ void Media::applyPendingProbes() {
 }
 
 QVariantMap Media::selectedItem() const {
-    const auto it = all_.constFind(current_);
-    if (it == all_.constEnd())
+    const QString key = looked_.isEmpty() ? current_ : looked_.back();
+    const auto it = all_.constFind(key);
+    if (it == all_.constEnd() && looked_.isEmpty())
         return {};
-    const MediaItem& item = *it;
+    const MediaItem item =
+        it != all_.constEnd() ? *it : itemFor(inner(key), fileOf(key), nullptr);
     const QFileInfo sound(soundOf(item.key));
     return QVariantMap{
         {QStringLiteral("key"), item.key},
