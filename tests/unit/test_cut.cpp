@@ -148,6 +148,44 @@ LTEST_CASE(a_frame_is_the_one_asked_for_whatever_order_they_are_asked_in) {
         check(n);
 }
 
+LTEST_CASE(stepping_back_from_somewhere_new_gives_each_frame_in_turn) {
+    REQUIRE(!counted().empty());
+    // Nothing seen yet, so nothing kept from the way there.
+    for (const int from : {59, 47, 23}) {
+        lcut::MediaReader media;
+        REQUIRE(media.frame(counted(), from / 30.0, 128, 72) != nullptr);
+        for (int n = from - 1; n >= 0; --n) {
+            const auto image = media.frame(counted(), n / 30.0, 128, 72);
+            REQUIRE_MSG(image != nullptr, "frame {}", n);
+            CHECK_MSG(frame_number(*image) == n, "back from {}: asked for {}, got {}", from, n,
+                      frame_number(*image));
+        }
+    }
+}
+
+LTEST_CASE(a_still_picture_is_there_at_any_time) {
+    for (const std::string name : {"still.png", "still.jpg", "still.bmp"}) {
+        const std::string p = (folder() / name).string();
+        REQUIRE(ffmpeg("-f lavfi -i color=red:s=64x36 -frames:v 1 -update 1 " + p));
+        const auto red = [](const Image& i) {
+            const auto* px = i.row(18) + 32 * 4;
+            return i.width == 64 && px[0] > 235 && px[1] < 20 && px[2] < 20;
+        };
+        lcut::MediaReader media;
+        for (const double at : {0.0, 7.0, 3.0}) {
+            const auto image = media.frame(p, at, 64, 36);
+            REQUIRE_MSG(image != nullptr, "{} at {}", name, at);
+            CHECK_MSG(red(*image), "{} at {}", name, at);
+        }
+        const auto again = media.glance(p, 0.0, 64, 36);
+        REQUIRE_MSG(again != nullptr, "{} at a glance", name);
+        lcut::MediaReader other;
+        const auto first = other.glance(p, 5.0, 64, 36);
+        REQUIRE_MSG(first != nullptr, "{} at a first glance", name);
+        CHECK_MSG(red(*again) && red(*first), "{} at a glance", name);
+    }
+}
+
 LTEST_CASE(a_glance_is_a_picture_from_at_or_before_the_time) {
     lcut::MediaReader media;
     const auto start = media.frame(counted(), 0.0, 128, 72);
@@ -160,6 +198,18 @@ LTEST_CASE(a_glance_is_a_picture_from_at_or_before_the_time) {
     const auto again = media.frame(counted(), 0.0, 128, 72);
     REQUIRE(again != nullptr);
     CHECK(again->px == start->px);
+    // Not even from the frames just after the one glanced at.
+    for (const int n : {59, 40, 58, 33}) {
+        lcut::MediaReader other;
+        REQUIRE(other.frame(counted(), n / 30.0, 128, 72) != nullptr);
+        REQUIRE(other.glance(counted(), 0.0, 128, 72) != nullptr);
+        for (int k = 1; k < 8; ++k) {
+            const auto image = other.frame(counted(), k / 30.0, 128, 72);
+            REQUIRE(image != nullptr);
+            CHECK_MSG(frame_number(*image) == k, "after a glance: asked for {}, got {}", k,
+                      frame_number(*image));
+        }
+    }
     CHECK(media.glance("/no/such/file.mp4", 0.0, 128, 72) == nullptr);
 }
 

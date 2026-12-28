@@ -31,7 +31,7 @@ vec3 with_sat(vec3 c, float s) {
 }
 float burn(float x, float y) { return x >= 1 ? 1 : y <= 0 ? 0 : 1 - min(1, (1 - x) / y); }
 float dodge(float x, float y) { return x <= 0 ? 0 : y >= 1 ? 1 : min(1, x / (1 - y)); }
-// Matches ldoc::BlendMode, which gpu.cpp checks.
+// Matches ldoc::BlendMode, which each gpu_*.cpp checks.
 float mixed(float b, float s) {
     switch (p.mode) {
     case 2: return min(b, s);

@@ -10,6 +10,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/dict.h>
 #include <libavutil/display.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
@@ -22,9 +23,11 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <lcomp/image.hpp>
 #include <list>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #include <filesystem>
@@ -146,6 +149,22 @@ struct SwrDeleter {
     void operator()(SwrContext* p) const { swr_free(&p); }
 };
 
+/// What frames decoded on a card are called: by Vulkan, Direct3D or VideoToolbox.
+AVPixelFormat format_on(const AVBufferRef* card) {
+    if (!card)
+        return AV_PIX_FMT_NONE;
+    switch (reinterpret_cast<const AVHWDeviceContext*>(card->data)->type) {
+    case AV_HWDEVICE_TYPE_VULKAN:
+        return AV_PIX_FMT_VULKAN;
+    case AV_HWDEVICE_TYPE_D3D11VA:
+        return AV_PIX_FMT_D3D11;
+    case AV_HWDEVICE_TYPE_VIDEOTOOLBOX:
+        return AV_PIX_FMT_VIDEOTOOLBOX;
+    default:
+        return AV_PIX_FMT_NONE;
+    }
+}
+
 /// One stream of one file, open and decoding.
 struct Stream {
     std::unique_ptr<AVFormatContext, FormatDeleter> format;
@@ -156,20 +175,41 @@ struct Stream {
     /// The time the file's own clock starts at, which is not always zero.
     double origin = 0.0;
     bool draining = false;
+    /// Nothing has been read since it was opened, so it is at its beginning.
+    bool fresh = false;
     /// Pictures from before this that no other is made from need not be decoded: they are only
     /// on the way. It is most of what a jump into the middle of a file costs.
-    double skip_before = -1.0;
+    std::atomic<double> skip_before = -1.0;
+
+    /// The frame after `frame`, being decoded while that one is drawn. Two shots in a transition
+    /// are then decoded side by side, and not one after the other. Last, so that it is the first
+    /// to go: that waits for it.
+    std::unique_ptr<AVFrame, FrameDeleter> coming{av_frame_alloc()};
+    std::future<bool> ahead;
+
+    void read_ahead() {
+        if (!ahead.valid())
+            ahead = std::async(std::launch::async, [this] { return decode(*coming); });
+    }
+
+    /// Whatever was read ahead is not wanted after all.
+    void settle() {
+        if (ahead.valid() && ahead.get())
+            av_frame_unref(coming.get());
+    }
 
     /// The card's decoder if there is one for it, which only the first frame can say for sure.
     static AVPixelFormat choose(AVCodecContext* c, const AVPixelFormat* offered) {
+        const AVPixelFormat wanted = format_on(c->hw_device_ctx);
         for (const AVPixelFormat* f = offered; *f != AV_PIX_FMT_NONE; ++f)
-            if (*f == AV_PIX_FMT_VULKAN)
+            if (*f == wanted)
                 return *f;
         return avcodec_default_get_format(c, offered);
     }
 
     /// `card` is the FFmpeg device to decode on, or null.
     bool open(const std::string& path, AVMediaType type, AVBufferRef* card = nullptr) {
+        settle();
         AVFormatContext* raw = open_file(path);
         if (!raw)
             return false;
@@ -194,22 +234,28 @@ struct Stream {
             const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, i);
             if (!config)
                 break;
-            if (config->pix_fmt != AV_PIX_FMT_VULKAN)
+            if (config->pix_fmt != format_on(card) ||
+                !(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
                 continue;
             codec->hw_device_ctx = av_buffer_ref(card);
             codec->get_format = choose;
             codec->thread_count = 1;
             // Those in hand here, over and above what the decoder keeps for itself.
-            codec->extra_hw_frames = 4;
+            codec->extra_hw_frames = 5;
             break;
         }
         if (avcodec_open2(codec.get(), decoder, nullptr) < 0)
             return false;
         origin = raw->start_time != AV_NOPTS_VALUE ? double(raw->start_time) / AV_TIME_BASE : 0.0;
+        fresh = true;
         return true;
     }
 
     void seek(double seconds) {
+        settle();
+        // A JPEG on its own has nothing more to give, in some FFmpegs, once told to go anywhere.
+        if (std::exchange(fresh, false) && seconds <= 0.0)
+            return;
         const auto to = std::int64_t((std::max(0.0, seconds) + origin) * AV_TIME_BASE);
         // To the keyframe at or before it. Some containers cannot say; then from the start.
         if (avformat_seek_file(format.get(), -1, INT64_MIN, to, to, 0) < 0)
@@ -220,8 +266,19 @@ struct Stream {
 
     /// The next frame, into `frame`. False at the end of the file.
     bool next() {
+        if (!ahead.valid())
+            return decode(*frame);
+        if (!ahead.get())
+            return false;
+        av_frame_unref(frame.get());
+        av_frame_move_ref(frame.get(), coming.get());
+        return true;
+    }
+
+    bool decode(AVFrame& into) {
+        fresh = false;
         for (;;) {
-            const int got = avcodec_receive_frame(codec.get(), frame.get());
+            const int got = avcodec_receive_frame(codec.get(), &into);
             if (got == 0)
                 return true;
             if (got != AVERROR(EAGAIN) || draining)
@@ -277,6 +334,7 @@ struct MediaReader::Video {
     /// Quarter turns clockwise to put a phone's picture the right way up.
     int turns = 0;
     double pixel_shape = 1.0;
+    std::size_t pixels = 0;
 
     /// The frame last decoded and the one after it, which is what says how long it lasts.
     std::unique_ptr<AVFrame, FrameDeleter> held{av_frame_alloc()};
@@ -347,8 +405,12 @@ struct MediaReader::Video {
     static std::unique_ptr<Video> open(const std::string& path, AVBufferRef* card) {
         auto v = std::make_unique<Video>();
         v->good = v->in.open(path, AVMEDIA_TYPE_VIDEO, card);
-        if (!v->good)
+        if (!v->good) {
+            // One that was there and would not open is not one to ask for frames.
+            v->in.codec.reset();
+            v->good = v->read_still(path);
             return v;
+        }
         const AVStream& s = *v->in.stream;
         const AVRational rate = av_guess_frame_rate(v->in.format.get(), v->in.stream, nullptr);
         if (rate.num > 0 && rate.den > 0)
@@ -365,6 +427,7 @@ struct MediaReader::Video {
         if (sar.num > 0 && sar.den > 0)
             v->pixel_shape = av_q2d(sar);
         const AVCodecParameters& par = *s.codecpar;
+        v->pixels = std::size_t(par.width) * std::size_t(par.height);
         if (const AVPacketSideData* side = av_packet_side_data_get(
                 par.coded_side_data, par.nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)) {
             const double angle =
@@ -375,25 +438,46 @@ struct MediaReader::Video {
         return v;
     }
 
-    bool start(double at) {
-        in.skip_before = at - kNear;
+    /// A picture FFmpeg here cannot read: the one that comes with Qt has no PNG in it. Then it is
+    /// all in hand from the start, with no file open behind it.
+    bool read_still(const std::string& path) {
+        const auto image = lcomp::decode_image(path);
+        if (!image)
+            return false;
+        held->format = AV_PIX_FMT_RGBA;
+        held->width = image->width;
+        held->height = image->height;
+        if (av_frame_get_buffer(held.get(), 0) < 0)
+            return false;
+        const auto row = std::size_t(image->width) * 4;
+        for (int y = 0; y < image->height; ++y)
+            std::copy_n(image->pixels.data() + std::size_t(y) * row, row,
+                        held->data[0] + std::ptrdiff_t(y) * held->linesize[0]);
+        held_at = 0.0;
+        still = have = finished = true;
+        return true;
+    }
+
+    /// Going `backwards`, the ones passed on the way are kept, so none of them can be skipped.
+    bool start(double at, bool backwards) {
+        in.skip_before = backwards ? -1.0 : at - kNear;
         in.seek(at);
         have = have_next = finished = false;
         return step();
     }
 
     /// Go to the keyframe before `at`, from where it is read up to.
-    bool go(const std::string& path, double at) {
-        const bool any = start(at);
-        if (in.codec->hw_device_ctx && (!any || held->format != AV_PIX_FMT_VULKAN)) {
+    bool go(const std::string& path, double at, bool backwards = false) {
+        const bool any = start(at, backwards);
+        if (in.codec->hw_device_ctx && (!any || !held->hw_frames_ctx)) {
             // Not one the card can decode after all. From here on it is this side's, with threads.
-            if (!in.open(path, AVMEDIA_TYPE_VIDEO) || !start(at))
+            if (!in.open(path, AVMEDIA_TYPE_VIDEO) || !start(at, backwards))
                 return false;
         } else if (!any) {
             return false;
         }
         // It can land late, which some files do. Then it is from the beginning.
-        return held_at <= at + each || start(0.0);
+        return held_at <= at + each || start(0.0, backwards);
     }
 
     static std::size_t weigh(const Image& image) {
@@ -402,9 +486,9 @@ struct MediaReader::Video {
 
     /// What its decoder holds on the card.
     [[nodiscard]] std::size_t held_there() const {
-        if (!good || !in.codec->hw_device_ctx)
+        if (!good || !in.codec || !in.codec->hw_device_ctx)
             return 0;
-        return std::size_t(in.codec->width) * std::size_t(in.codec->height) * 3 / 2 * 40;
+        return pixels * 3 / 2 * 40;
     }
 
     void remember(double from, double to, ImagePtr picture, int w, int h) {
@@ -431,7 +515,7 @@ struct MediaReader::Video {
         if (gpu)
             if (ImagePtr made = gpu->decoded(f, w, h, turns))
                 return made;
-        if (f.format == AV_PIX_FMT_VULKAN)
+        if (f.hw_frames_ctx)
             return nullptr;
         const int sw = turns % 2 ? h : w;
         const int sh = turns % 2 ? w : h;
@@ -803,10 +887,9 @@ ImagePtr MediaReader::frame(const std::string& path, double seconds, int w, int 
         return v->have_next ? v->next_at : v->still ? 1e18 : v->held_at + v->each;
     };
     // Behind what is in hand, or far enough ahead that going there beats reading up to it.
-    if (!v->nearby(at) && !(v->still && v->have)) {
-        if (!v->go(path, at))
-            return nullptr;
-    }
+    const bool reading_on = v->nearby(at) || (v->still && v->have);
+    if (!reading_on && !v->go(path, at, backwards))
+        return nullptr;
     v->in.skip_before = backwards ? -1.0 : at - kNear;
     while (v->have_next && at >= v->next_at) {
         if (backwards) {
@@ -817,6 +900,9 @@ ImagePtr MediaReader::frame(const std::string& path, double seconds, int w, int 
         if (!v->step())
             break;
     }
+    // Playing on, the next picture will want one more than is in hand.
+    if (reading_on && !backwards && v->have_next)
+        v->in.read_ahead();
     ImagePtr made = v->convert(w, h, gpu_.get());
     if (made) {
         const bool first = v->held_at > at;
@@ -846,7 +932,11 @@ ImagePtr MediaReader::glance(const std::string& path, double seconds, int w, int
     Video* v = video(path);
     if (!v || w <= 0 || h <= 0)
         return nullptr;
+    if (v->still && v->have)
+        return v->convert(w, h, gpu_.get());
     v->in.seek(v->still ? 0.0 : seconds);
+    // Whoever plays on from here must find none left out.
+    v->in.skip_before = -1.0;
     v->have = v->have_next = v->finished = false;
     return v->step() ? v->convert(w, h, gpu_.get()) : nullptr;
 }

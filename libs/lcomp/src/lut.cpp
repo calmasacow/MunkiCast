@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "lut.hpp"
 
-#include "image.hpp"
+#include "lcomp/image.hpp"
 
 #include <algorithm>
 #include <cmath>

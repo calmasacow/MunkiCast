@@ -112,9 +112,13 @@ std::filesystem::path made(const std::string& name, const std::string& args) {
                             ("munkicast-cut-gpu-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(dir);
     const auto path = dir / name;
-    if (std::system((std::string("\"") + MUNKICAST_TEST_FFMPEG + "\" -v error -y -f lavfi -i " +
-                     args + " \"" + path.string() + "\"")
-                        .c_str()) != 0)
+    std::string command = std::string("\"") + MUNKICAST_TEST_FFMPEG +
+                          "\" -v error -y -f lavfi -i " + args + " \"" + path.string() + "\"";
+#ifdef _WIN32
+    // cmd /c otherwise strips the first and last quotes from this command.
+    command = "\"" + command + "\"";
+#endif
+    if (std::system(command.c_str()) != 0)
         return {};
     return path;
 }
@@ -170,6 +174,18 @@ LTEST_CASE(pictures_are_put_in_the_same_place) {
     p.clear();
     t.tracks[1].clips[0].flip_x = t.tracks[1].clips[0].flip_y = true;
     same(t, 2, "both ways round", 0.01);
+
+    const auto opaque = pattern(64, 36, 17, false);
+    lcut::Placement whole;
+    whole.right = 64;
+    whole.bottom = 36;
+    auto canvas = card()->canvas(64, 36);
+    card()->place(canvas, *opaque, whole);
+    REQUIRE(card()->finish(canvas, true));
+    CHECK(canvas.px == opaque->px);
+    card()->place(canvas, canvas, whole);
+    REQUIRE(card()->finish(canvas, true));
+    CHECK(canvas.px == opaque->px);
 }
 
 LTEST_CASE(effects_are_the_same_picture) {

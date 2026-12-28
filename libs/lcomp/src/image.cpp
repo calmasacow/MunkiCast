@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: MunkiCast contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "image.hpp"
+#include "lcomp/image.hpp"
 
 #include "lcomp/composite.hpp"
 

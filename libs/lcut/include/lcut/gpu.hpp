@@ -57,12 +57,15 @@ class Gpu {
     /// The FFmpeg device its decoders run on.
     [[nodiscard]] AVBufferRef* device() const;
 
-    /// What another Vulkan device on the same card needs to show a finished picture without a
-    /// copy of it: the same VkImage made there, on this memory. The image is an RGBA8 one with
-    /// these `usage` bits, exportable as an opaque descriptor, and left in the general layout.
+    /// What the window's own device on the same card needs to show a finished RGBA8 picture
+    /// without a copy of it. Linux: the same VkImage made there on this memory, with these `usage`
+    /// bits, exportable as the opaque descriptor `fd`, and left in the general layout. Windows:
+    /// `handle` is the texture's shared handle, and `card` starts with the adapter's LUID. Mac:
+    /// `handle` is the id<MTLTexture> itself, as there is one device.
     struct Shared {
         std::uint64_t id = 0;
         int fd = -1;
+        void* handle = nullptr;
         int width = 0;
         int height = 0;
         std::uint32_t usage = 0;
@@ -71,7 +74,7 @@ class Gpu {
         std::array<std::uint8_t, 16> card{};
     };
 
-    /// Null when it cannot be shared. The descriptor stays this side's; import a copy.
+    /// Null when it cannot be shared. The descriptor or handle stays this side's.
     [[nodiscard]] static const Shared* shared(const Image& image);
 
   private:

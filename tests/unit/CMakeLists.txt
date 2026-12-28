@@ -24,12 +24,10 @@ munkicast_unit_test(test_pool             munkicast::ldoc)
 if(TARGET lcut)
     munkicast_unit_test(test_cut          munkicast::ldoc munkicast::lcut)
     munkicast_unit_test(test_sync         munkicast::lcut)
-    if(NOT WIN32 AND NOT APPLE)
-        munkicast_unit_test(test_cut_gpu  munkicast::ldoc munkicast::lcut)
-        set_tests_properties(test_cut_gpu PROPERTIES SKIP_RETURN_CODE 77)
-        target_compile_definitions(test_cut_gpu PRIVATE
-            MUNKICAST_TEST_FFMPEG="$<IF:$<BOOL:${MUNKICAST_USE_SYSTEM_FFMPEG}>,ffmpeg,${MUNKICAST_FFMPEG_PREFIX}/bin/ffmpeg>")
-    endif()
+    munkicast_unit_test(test_cut_gpu      munkicast::ldoc munkicast::lcut)
+    set_tests_properties(test_cut_gpu PROPERTIES SKIP_RETURN_CODE 77)
+    target_compile_definitions(test_cut_gpu PRIVATE
+        MUNKICAST_TEST_FFMPEG="$<IF:$<BOOL:${MUNKICAST_USE_SYSTEM_FFMPEG}>,ffmpeg,${MUNKICAST_FFMPEG_PREFIX}/bin/ffmpeg>")
     target_compile_definitions(test_cut PRIVATE
         MUNKICAST_TEST_FFMPEG="$<IF:$<BOOL:${MUNKICAST_USE_SYSTEM_FFMPEG}>,ffmpeg,${MUNKICAST_FFMPEG_PREFIX}/bin/ffmpeg>")
 endif()

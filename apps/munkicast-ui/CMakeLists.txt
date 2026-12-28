@@ -285,10 +285,17 @@ target_link_libraries(munkicast-ui PRIVATE
 )
 
 # The Edit page's viewers show the pictures lcut leaves on the graphics card.
-if(NOT WIN32 AND NOT APPLE)
+if(WIN32)
+    target_sources(munkicast-ui PRIVATE sharedpicture_d3d11.cpp)
+    target_link_libraries(munkicast-ui PRIVATE d3d11 dxgi)
+elseif(APPLE)
+    target_sources(munkicast-ui PRIVATE sharedpicture_metal.mm)
+    set_source_files_properties(sharedpicture_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(munkicast-ui PRIVATE "-framework Metal")
+else()
     find_package(Vulkan REQUIRED)
+    target_sources(munkicast-ui PRIVATE sharedpicture_vulkan.cpp)
     target_link_libraries(munkicast-ui PRIVATE Vulkan::Vulkan)
-    target_compile_definitions(munkicast-ui PRIVATE MUNKICAST_SHARED_PICTURES=1)
 endif()
 
 # The shell spawns this. A path baked in at build time is the one the self-check runs, rather

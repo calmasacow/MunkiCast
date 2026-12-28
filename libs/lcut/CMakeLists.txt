@@ -8,7 +8,6 @@
 # code, what is exported is what was seen.
 
 add_library(lcut STATIC
-    src/gpu.cpp
     src/image.cpp
     src/render.cpp
     src/media.cpp
@@ -17,10 +16,13 @@ add_library(lcut STATIC
 )
 add_library(munkicast::lcut ALIAS lcut)
 target_include_directories(lcut PUBLIC include)
+# Decoding, compositing and colour on the card: Direct3D 11 on Windows, Metal on a Mac and Vulkan
+# elsewhere. Where there is no card that can, Gpu::open says so and the rest of this does it all.
 if(WIN32)
     include(WindowsFFmpeg)
+    target_sources(lcut PRIVATE src/gpu_d3d11.cpp)
     target_link_libraries(lcut PUBLIC munkicast::ldoc
-        PRIVATE munkicast::lcomp munkicast::windows_ffmpeg)
+        PRIVATE munkicast::lcomp munkicast::windows_ffmpeg d3d11 dxgi d3dcompiler)
     return()
 endif()
 find_package(PkgConfig REQUIRED)
@@ -31,10 +33,13 @@ target_link_libraries(lcut
     PRIVATE munkicast::flags munkicast::lcomp munkicast::lcore PkgConfig::LCUT_FFMPEG
 )
 if(APPLE)
+    target_sources(lcut PRIVATE src/gpu_metal.mm)
+    set_source_files_properties(src/gpu_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(lcut PRIVATE "-framework Metal" "-framework Foundation"
+        "-framework CoreVideo")
     return()
 endif()
-# Decoding, compositing and colour on the card. Elsewhere gpu.cpp says there is no card, and the
-# rest of this library does it all.
+target_sources(lcut PRIVATE src/gpu_vulkan.cpp)
 find_package(Vulkan REQUIRED)
 include(CompileShader)
 munkicast_compile_shader(lcut shaders/cut_yuv.comp)
@@ -44,4 +49,3 @@ munkicast_compile_shader(lcut shaders/cut_wire.comp)
 # The effects are the live compositor's own.
 munkicast_compile_shader(lcut ../lrhi/shaders/filter.comp)
 target_link_libraries(lcut PRIVATE Vulkan::Vulkan)
-target_compile_definitions(lcut PRIVATE MUNKICAST_CUT_GPU=1)

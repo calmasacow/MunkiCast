@@ -3,7 +3,7 @@
 
 #include "lcomp/composite.hpp"
 
-#include "image.hpp"
+#include "lcomp/image.hpp"
 #include "lcomp/filters.hpp"
 
 #include <algorithm>
