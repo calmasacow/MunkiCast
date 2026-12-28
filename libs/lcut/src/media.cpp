@@ -26,6 +26,11 @@ extern "C" {
 #include <string_view>
 #include <thread>
 
+#ifdef _WIN32
+#include <filesystem>
+#include <windows.h>
+#endif
+
 namespace lcut {
 namespace {
 
@@ -46,8 +51,79 @@ constexpr std::uint64_t kReserved = 2000;
 constexpr int kSoundBlock = kSampleRate;
 constexpr std::size_t kSoundBlocks = 90;
 
+#ifdef _WIN32
+int read_shared(void* file, std::uint8_t* to, int size) {
+    DWORD got = 0;
+    if (!ReadFile(file, to, DWORD(size), &got, nullptr))
+        return AVERROR(EIO);
+    return got > 0 ? int(got) : AVERROR_EOF;
+}
+
+std::int64_t seek_shared(void* file, std::int64_t to, int whence) {
+    LARGE_INTEGER at{};
+    if ((whence & AVSEEK_SIZE) != 0)
+        return GetFileSizeEx(file, &at) ? at.QuadPart : AVERROR(EIO);
+    // SEEK_SET, SEEK_CUR and SEEK_END are FILE_BEGIN, FILE_CURRENT and FILE_END.
+    LARGE_INTEGER wanted{};
+    wanted.QuadPart = to;
+    return SetFilePointerEx(file, wanted, &at, DWORD(whence & ~AVSEEK_FORCE)) ? at.QuadPart
+                                                                              : AVERROR(EIO);
+}
+#endif
+
+void close_file(AVFormatContext* p) {
+#ifdef _WIN32
+    AVIOContext* io = p && (p->flags & AVFMT_FLAG_CUSTOM_IO) != 0 ? p->pb : nullptr;
+    avformat_close_input(&p);
+    if (io) {
+        CloseHandle(io->opaque);
+        av_freep(&io->buffer);
+        avio_context_free(&io);
+    }
+#else
+    avformat_close_input(&p);
+#endif
+}
+
+/// Null if it is not a file FFmpeg can read.
+AVFormatContext* open_file(const std::string& path) {
+    AVFormatContext* raw = nullptr;
+#ifdef _WIN32
+    // FFmpeg's own way of opening a file keeps anybody from moving or renaming it for as long
+    // as it is open, and here that is for as long as a timeline has it.
+    const std::filesystem::path wide(std::u8string(path.begin(), path.end()));
+    HANDLE file = CreateFileW(wide.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return nullptr;
+    constexpr int kBuffer = 64 * 1024;
+    auto* buffer = static_cast<unsigned char*>(av_malloc(kBuffer));
+    AVIOContext* io = buffer ? avio_alloc_context(buffer, kBuffer, 0, file, read_shared, nullptr,
+                                                  seek_shared)
+                             : nullptr;
+    raw = io ? avformat_alloc_context() : nullptr;
+    if (raw) {
+        raw->pb = io;
+        raw->flags |= AVFMT_FLAG_CUSTOM_IO;
+        if (avformat_open_input(&raw, path.c_str(), nullptr, nullptr) >= 0)
+            return raw;
+    }
+    // Not opened: FFmpeg has let go of its own part, and the rest is ours.
+    if (io)
+        av_freep(&io->buffer);
+    else
+        av_free(buffer);
+    avio_context_free(&io);
+    CloseHandle(file);
+    return nullptr;
+#else
+    return avformat_open_input(&raw, path.c_str(), nullptr, nullptr) >= 0 ? raw : nullptr;
+#endif
+}
+
 struct FormatDeleter {
-    void operator()(AVFormatContext* p) const { avformat_close_input(&p); }
+    void operator()(AVFormatContext* p) const { close_file(p); }
 };
 
 struct CodecDeleter {
@@ -94,8 +170,8 @@ struct Stream {
 
     /// `card` is the FFmpeg device to decode on, or null.
     bool open(const std::string& path, AVMediaType type, AVBufferRef* card = nullptr) {
-        AVFormatContext* raw = nullptr;
-        if (avformat_open_input(&raw, path.c_str(), nullptr, nullptr) < 0)
+        AVFormatContext* raw = open_file(path);
+        if (!raw)
             return false;
         format.reset(raw);
         if (avformat_find_stream_info(raw, nullptr) < 0)
@@ -226,7 +302,7 @@ struct MediaReader::Video {
     }
 
     /// Whether reading on to it beats seeking.
-    [[nodiscard]] bool near(double at) const { return have && at >= held_at && at < held_at + 3.0; }
+    [[nodiscard]] bool nearby(double at) const { return have && at >= held_at && at < held_at + 3.0; }
 
     struct Kept {
         double from = 0.0;
@@ -552,6 +628,14 @@ struct MediaReader::Audio {
     }
 };
 
+struct MediaReader::Coming {
+    std::string path;
+    double seconds = 0.0;
+    /// Set when it is wanted at once, and the shot on screen is no longer to be given way to.
+    std::shared_ptr<std::atomic<bool>> hurry;
+    std::future<std::unique_ptr<Video>> video;
+};
+
 MediaReader::MediaReader(std::shared_ptr<Gpu> gpu) : gpu_(std::move(gpu)) {}
 
 MediaReader::~MediaReader() = default;
@@ -571,14 +655,6 @@ void make_room(Map& files) {
             std::ranges::min_element(files, {}, [](const auto& f) { return f.second->used; }));
 }
 } // namespace
-
-struct MediaReader::Coming {
-    std::string path;
-    double seconds = 0.0;
-    /// Set when it is wanted at once, and the shot on screen is no longer to be given way to.
-    std::shared_ptr<std::atomic<bool>> hurry;
-    std::future<std::unique_ptr<Video>> video;
-};
 
 void MediaReader::expect(const std::string& path, double seconds, bool soon) {
     seconds = std::max(0.0, seconds);
@@ -652,7 +728,7 @@ MediaReader::Video* MediaReader::video(const std::string& path, double seconds, 
                                 : v.shows(at)         ? -1.0
                                 : v.kept_at(at, w, h) ? 0.3
                                 : picture_ != 0 && v.read_for == picture_ ? 1e18
-                                : v.near(at)                              ? at - v.held_at
+                                : v.nearby(at)                            ? at - v.held_at
                                                                           : 1e9;
             if (away < least) {
                 least = away;
@@ -727,7 +803,7 @@ ImagePtr MediaReader::frame(const std::string& path, double seconds, int w, int 
         return v->have_next ? v->next_at : v->still ? 1e18 : v->held_at + v->each;
     };
     // Behind what is in hand, or far enough ahead that going there beats reading up to it.
-    if (!v->near(at) && !(v->still && v->have)) {
+    if (!v->nearby(at) && !(v->still && v->have)) {
         if (!v->go(path, at))
             return nullptr;
     }
@@ -825,8 +901,8 @@ ProbeInfo probe(const std::string& path) {
     ProbeInfo info;
     if (path.empty())
         return info;
-    AVFormatContext* raw = nullptr;
-    if (avformat_open_input(&raw, path.c_str(), nullptr, nullptr) < 0)
+    AVFormatContext* raw = open_file(path);
+    if (!raw)
         return info;
     std::unique_ptr<AVFormatContext, FormatDeleter> format(raw);
     if (avformat_find_stream_info(raw, nullptr) < 0)

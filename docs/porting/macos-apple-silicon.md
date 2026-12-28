@@ -205,13 +205,19 @@ brew install cmake ninja pkgconf jsoncpp tomlplusplus qt ffmpeg libpng jpeg-turb
   speexdsp libsoup msgpack-c autoconf automake libtool
 ```
 
-Homebrew's RNNoise cask was disabled on this host. Build upstream RNNoise v0.1.1 instead; the tag
-resolves to `6cbfd53eb348a8d394e0757b4025c6ded34eb2b6`. Build output stays untracked:
+Homebrew's RNNoise cask was disabled on this host. Build upstream RNNoise v0.2 instead, one commit
+past the tag: the tag itself (`904a876dce1f9ab8860c0a5000ed151f9f6eef58`) does not compile on arm64,
+and `372f7b4b76cde4ca1ec4605353dd17898a99de38` is upstream's fix for that. The model is the one the
+tag names, fetched with curl because `autogen.sh` would otherwise need wget. Build output stays
+untracked:
 
 ```sh
-git clone --depth 1 --branch v0.1.1 https://github.com/xiph/rnnoise.git build/deps/rnnoise
+git clone https://github.com/xiph/rnnoise.git build/deps/rnnoise
 cd build/deps/rnnoise
-./autogen.sh
+git checkout 372f7b4b76cde4ca1ec4605353dd17898a99de38
+curl -fO https://media.xiph.org/rnnoise/models/rnnoise_data-0b50c45.tar.gz
+echo "4ac81c5c0884ec4bd5907026aaae16209b7b76cd9d7f71af582094a2f98f4b43  rnnoise_data-0b50c45.tar.gz" |
+  shasum -a 256 -c - && ./autogen.sh
 ./configure --prefix="$(cd ../.. && pwd)/deps/prefix" --disable-examples --disable-doc
 make -j6
 make install

@@ -47,6 +47,10 @@ struct DeliveryFormat {
 [[nodiscard]] const std::vector<DeliveryFormat>& delivery_formats();
 [[nodiscard]] const DeliveryFormat* delivery_format(const QString& id);
 
+/// Whether this machine really can encode on the GPU. Asked by encoding a frame: an ffmpeg
+/// that was built with the encoder lists it whether or not there is a card to run it.
+[[nodiscard]] bool gpu_encodes(const QString& encoder);
+
 /// True when this process was started to export a timeline, rather than to be the studio.
 ///
 /// Exporting is a process of its own. It draws for minutes at a time with every core it can

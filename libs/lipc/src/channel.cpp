@@ -13,6 +13,9 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 
 namespace lipc {
 namespace {
@@ -287,9 +290,6 @@ std::expected<bool, std::string> Channel::wait(int timeout_ms) const {
 std::expected<bool, std::string> Channel::wait_ns(std::chrono::nanoseconds timeout) const {
     if (!socket_.valid())
         return std::unexpected(std::string{"the channel is closed"});
-    pollfd p{};
-    p.fd = socket_.get();
-    p.events = POLLIN;
     timespec ts{};
     timespec* tsp = nullptr;
     if (timeout >= std::chrono::nanoseconds::zero()) {
@@ -300,12 +300,31 @@ std::expected<bool, std::string> Channel::wait_ns(std::chrono::nanoseconds timeo
         tsp = &ts;
     }
     int n = 0;
+#ifdef __APPLE__
+    // No ppoll() here. kevent() takes the same timespec, and the peer hanging up wakes it too.
+    const Fd queue{::kqueue()};
+    if (!queue.valid())
+        return std::unexpected(why("kqueue"));
+    struct kevent watch{};
+    struct kevent event{};
+    EV_SET(&watch, socket_.get(), EVFILT_READ, EV_ADD, 0, 0, nullptr);
+    do {
+        n = ::kevent(queue.get(), &watch, 1, &event, 1, tsp);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0)
+        return std::unexpected(why("kevent"));
+    return n > 0 && (event.flags & EV_ERROR) == 0;
+#else
+    pollfd p{};
+    p.fd = socket_.get();
+    p.events = POLLIN;
     do {
         n = ::ppoll(&p, 1, tsp, nullptr);
     } while (n < 0 && errno == EINTR);
     if (n < 0)
         return std::unexpected(why("ppoll"));
     return n > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+#endif
 }
 
 } // namespace lipc

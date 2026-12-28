@@ -24,6 +24,10 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace munkicast::ui {
 
 namespace {
@@ -33,15 +37,16 @@ constexpr int kRate = 48000;
 /// Set by a signal, read between frames: a cancelled export takes its working files with it.
 volatile std::sig_atomic_t g_stop = 0;
 
-/// Whether this machine really can encode on the GPU. Asked by encoding a frame: an ffmpeg
-/// that was built with the encoder lists it whether or not there is a card to run it.
-bool gpu_encodes(const QString& encoder) {
-    QProcess probe;
-    probe.start(QStringLiteral("ffmpeg"),
-                {"-v", "quiet", "-f", "lavfi", "-i", "color=s=256x256:d=0.1:r=30", "-c:v", encoder,
-                 "-f", "null", "-"});
-    return probe.waitForFinished(8000) && probe.exitStatus() == QProcess::NormalExit &&
-           probe.exitCode() == 0;
+/// Whether the export is to be given up. Windows has no signal to send a program without a
+/// window, so there the studio writes to its standard input instead.
+bool stopping() {
+#ifdef _WIN32
+    DWORD waiting = 0;
+    if (PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &waiting, nullptr) &&
+        waiting > 0)
+        g_stop = 1;
+#endif
+    return g_stop != 0;
 }
 
 QStringList encoder_args(const QString& format, const QString& destination) {
@@ -74,6 +79,15 @@ int fail(const QString& why) {
 }
 
 } // namespace
+
+bool gpu_encodes(const QString& encoder) {
+    QProcess probe;
+    probe.start(QStringLiteral("ffmpeg"),
+                {"-v", "quiet", "-f", "lavfi", "-i", "color=s=256x256:d=0.1:r=30", "-c:v", encoder,
+                 "-f", "null", "-"});
+    return probe.waitForFinished(8000) && probe.exitStatus() == QProcess::NormalExit &&
+           probe.exitCode() == 0;
+}
 
 const std::vector<DeliveryFormat>& delivery_formats() {
     static const std::vector<DeliveryFormat> all{{"h264", "H.264 Master", "mp4"},
@@ -210,7 +224,7 @@ int run_delivery(int argc, char** argv) {
         std::vector<float> block(std::size_t(lcut::Mixer::kBlock) * 2);
         const auto total = std::int64_t(std::llround(double(end - first) / fps * kRate));
         for (std::int64_t at = 0; at < total; at += lcut::Mixer::kBlock) {
-            if (g_stop)
+            if (stopping())
                 return tidy(2);
             mixer.mix(t, double(first) + double(at) * fps / kRate, fps / kRate, block, media,
                       sources);
@@ -266,7 +280,7 @@ int run_delivery(int argc, char** argv) {
         if (picture) {
             const std::vector<std::uint8_t> black(std::size_t(w) * std::size_t(h) * 4, 0);
             for (ldoc::Frame at = first; at < end; ++at) {
-                if (g_stop || encoder.state() != QProcess::Running)
+                if (stopping() || encoder.state() != QProcess::Running)
                     break;
                 reader.next_picture();
                 const auto made = lcut::render(t, at, w, h, sources, {.gpu = gpu.get()});
@@ -284,14 +298,14 @@ int run_delivery(int argc, char** argv) {
                 // No more than a frame or two waiting: a picture is thirty megabytes at UHD.
                 while (encoder.bytesToWrite() > qint64(bytes.size()) &&
                        encoder.state() == QProcess::Running)
-                    if (!encoder.waitForBytesWritten(1000) && g_stop)
+                    if (!encoder.waitForBytesWritten(1000) && stopping())
                         break;
                 say(double(at + 1 - first) / double(end - first));
             }
-            while (encoder.bytesToWrite() > 0 && encoder.state() == QProcess::Running && !g_stop)
+            while (encoder.bytesToWrite() > 0 && encoder.state() == QProcess::Running && !stopping())
                 encoder.waitForBytesWritten(1000);
         }
-        if (g_stop) {
+        if (stopping()) {
             encoder.kill();
             encoder.waitForFinished(3000);
             return tidy(2);

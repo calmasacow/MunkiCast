@@ -25,6 +25,11 @@
 #include "theme.hpp"
 #include "workspace.hpp"
 
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#undef nil // A macro in there, and the name of ldoc::Id::nil().
+#endif
+
 #include <QApplication>
 #include <QTcpServer>
 #include <QCommandLineOption>
@@ -177,6 +182,14 @@ int main(int argc, char** argv) {
     QtWebEngineQuick::initialize();
     QApplication app(argc, argv);
 #ifdef __APPLE__
+    // AVFoundation answers on the main run loop. The offscreen platform has none, and a file
+    // opened there would load forever.
+    QTimer main_loop;
+    if (check) {
+        QObject::connect(&main_loop, &QTimer::timeout,
+                         [] { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false); });
+        main_loop.start(5);
+    }
     qputenv("PATH", QCoreApplication::applicationDirPath().toUtf8() + ":" + qgetenv("PATH"));
 #endif
     QGuiApplication::setApplicationName(QStringLiteral("munkicast"));
@@ -275,6 +288,10 @@ int main(int argc, char** argv) {
     if (check) {
         qputenv("XDG_DATA_HOME", checkCollections.path().toUtf8());
         qputenv("XDG_CONFIG_HOME", checkConfig.path().toUtf8());
+#ifdef __APPLE__
+        // Qt asks Foundation for both folders here, and Foundation does not read the XDG names.
+        qputenv("CFFIXED_USER_HOME", checkConfig.path().toUtf8());
+#endif
     }
     const auto collectionsBase = check ? std::filesystem::path(checkCollections.path().toStdString())
         : std::filesystem::path(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation).toStdString());

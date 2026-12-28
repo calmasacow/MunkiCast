@@ -221,7 +221,7 @@ LTEST_CASE(a_batch_that_fails_part_way_changes_nothing) {
     Fixture f;
     const Timeline before = f.timeline;
     // The first step is fine; the second overlaps A.
-    const auto refused = apply(
+    const auto refused = ldoc::apply(
         f.timeline, make_timeline_batch({AddClip{f.track, make_clip("C", 100, 50)},
                                          AddClip{f.track, make_clip("D", 20, 50)}},
                                         "Add two"));

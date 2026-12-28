@@ -82,15 +82,7 @@ const Preset* preset_named(const QString& name) {
 /// encoder rather than offering a choice. A machine without NVENC falls back silently; the
 /// output is the same file either way.
 bool nvenc_available() {
-    static const bool available = [] {
-        QProcess probe;
-        probe.start(QStringLiteral("ffmpeg"),
-                    {QStringLiteral("-hide_banner"), QStringLiteral("-encoders")});
-        if (!probe.waitForFinished(8000) || probe.exitCode() != 0)
-            return false;
-        return QString::fromUtf8(probe.readAllStandardOutput())
-            .contains(QLatin1String("h264_nvenc"));
-    }();
+    static const bool available = gpu_encodes(QStringLiteral("h264_nvenc"));
     return available;
 }
 
@@ -868,7 +860,16 @@ void Media::cancelJob(const QString& id) {
             // terminate() first: ffmpeg closes its output file on SIGTERM, so the partial is a
             // readable file rather than a truncated one, and it is removed either way.
             job.cancelled = true;
+#ifdef Q_OS_WIN
+            // Neither has a window to be told by. An export of a timeline looks at its standard
+            // input, and takes its own ffmpeg with it.
+            if (!job.plan.isEmpty())
+                running_->write("q");
+            else
+                running_->kill();
+#else
             running_->terminate();
+#endif
             if (!running_->waitForFinished(3000))
                 running_->kill();
         }

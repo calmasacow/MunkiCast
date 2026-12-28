@@ -4,6 +4,7 @@
 #include "connectors.hpp"
 #include "deliver.hpp"
 #include "document.hpp"
+#include "editcheck.hpp"
 #include "graphics.hpp"
 #include "ldoc/json.hpp"
 #include "ldoc/project_io.hpp"
@@ -33,6 +34,7 @@
 #include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QUuid>
 #include <QtWebEngineQuick/qquickwebengineprofile.h>
 #include <QtWebEngineQuick/qtwebenginequickglobal.h>
 #include <cmath>
@@ -79,7 +81,10 @@ int main(int argc, char** argv) {
     }
     QtWebEngineQuick::initialize();
     QApplication app(argc, argv);
-    app.setApplicationName("munkicast");
+    // A check starts from nothing: not from the operator's settings, nor from the last check's.
+    app.setApplicationName(
+        check ? "munkicast-check-" + QUuid::createUuid().toString(QUuid::WithoutBraces)
+              : QStringLiteral("munkicast"));
     app.setOrganizationName("MunkiCast");
     app.setApplicationVersion("0.0.1");
     QCommandLineParser parser;
@@ -99,6 +104,9 @@ int main(int argc, char** argv) {
     const QCommandLineOption telemetry_opt("check-telemetry", "Validate native machine telemetry.");
     const QCommandLineOption gpu_telemetry_opt(
         "check-gpu-telemetry", "Validate telemetry requiring an installed NVIDIA GPU.");
+    const QCommandLineOption edit_check_opt("check-edit", "With --check, work the Edit page.");
+    const QCommandLineOption media_check_opt("check-media", "With --check, work the Media page.");
+    parser.addOptions({edit_check_opt, media_check_opt});
     parser.addOptions({websocket_opt, telemetry_opt, gpu_telemetry_opt});
     parser.addOptions({check_opt, native_opt, project_opt, layout_opt, shot_opt, capture_opt});
     parser.process(app);
@@ -393,6 +401,16 @@ int main(int argc, char** argv) {
         return app.exec();
     }
 #endif
+
+    if (check && (parser.isSet(edit_check_opt) || parser.isSet(media_check_opt))) {
+        auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        if (!window)
+            return fail("the QML shell is not a window");
+        const int failures = parser.isSet(media_check_opt)
+                                 ? munkicast::ui::check_media_page(engine, *window, {})
+                                 : munkicast::ui::check_edit_page(engine, *window, {});
+        return failures == 0 ? 0 : 1;
+    }
 
     if (check) {
         auto imported = document.projectForBindings();

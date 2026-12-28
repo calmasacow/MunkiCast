@@ -1289,7 +1289,8 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
                      meter.property("fps").toDouble(), meter.target());
         return meter.property("lost").toInt();
     };
-    report(lost(0) == 0 && lost(100) == 1 && lost(8) > 1,
+    // The meter looks after 200 ms, by when a slow timer has shown it no more than 13 frames.
+    report(lost(0) == 0 && lost(100) == 1 && lost(6) > 1,
            "and knows no frames lost from one, and one from several");
         report(int(seen.size()) > int(2.0 * edit->fps()), "and at full size it keeps up");
         auto* art = engine.singletonInstance<ClipArt*>("MunkiCast", "ClipArt");
@@ -1412,7 +1413,14 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
         std::error_code failed;
         std::filesystem::copy(project.toStdString(), elsewhere.toStdString(),
                               std::filesystem::copy_options::recursive, failed);
-        QDir().rename(project + QStringLiteral("/Clips"), project + QStringLiteral("/Clips gone"));
+        // One at a time: Windows will not rename a folder with a file open in it.
+        const QString gone = project + QStringLiteral("/Clips gone/");
+        QDir().mkpath(gone);
+        const QDir had(project + QStringLiteral("/Clips"));
+        bool taken = true;
+        for (const QString& name : had.entryList(QDir::Files))
+            taken = QFile::rename(had.filePath(name), gone + name) && taken;
+        report(taken && had.entryList(QDir::Files).isEmpty(), "clips are taken while they are open");
         if (!report(!failed && document->openProject(elsewhere), "a project that was moved opens"))
             return failures;
         workspace->showWorkspace(QStringLiteral("Edit"));

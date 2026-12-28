@@ -36,8 +36,10 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <sys/prctl.h>
 #include <vector>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 namespace {
 
@@ -861,8 +863,10 @@ class Renderer {
 } // namespace
 
 int main() {
+#ifdef __linux__
     // Reduce Linux kernel timer slack to 50 us so output frame wakeups stay on schedule.
     (void)::prctl(PR_SET_TIMERSLACK, 50'000UL, 0, 0, 0);
+#endif
     const int fd = channel_fd();
     if (fd < 0) {
         std::fprintf(stderr, "munkicast-render: MUNKICAST_CHANNEL_FD is not a descriptor\n");

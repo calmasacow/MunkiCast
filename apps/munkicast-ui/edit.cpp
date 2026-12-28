@@ -555,7 +555,7 @@ void Edit::bringHome(ldoc::Timeline& timeline) const {
                     for (std::size_t i = from; i < parts.size(); ++i)
                         here /= parts[i];
                     if (std::filesystem::exists(here, none)) {
-                        at->second = here.string();
+                        at->second = here.generic_string();
                         break;
                     }
                 }

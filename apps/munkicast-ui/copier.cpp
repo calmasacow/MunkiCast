@@ -110,15 +110,15 @@ QVariantList Copier::volumes() const {
     QList<QByteArray> seen;
     for (const QStorageInfo& v : QStorageInfo::mountedVolumes()) {
         const QString at = v.rootPath();
+#ifdef Q_OS_WIN
+        const bool wanted = v.isReady();
+#else
         // Not the system's own: what is under /boot and /run is no place to look for footage.
         // Removable disks are mounted under /run/media, /media or /mnt; a Mac's in /Volumes.
         const bool plugged = at.startsWith(QLatin1String("/run/media/")) ||
                              at.startsWith(QLatin1String("/media/")) ||
                              at.startsWith(QLatin1String("/mnt/")) ||
                              at.startsWith(QLatin1String("/Volumes/")) || at == QLatin1String("/mnt");
-#ifdef Q_OS_WIN
-        const bool wanted = v.isReady();
-#else
         // Filter the path before calling isReady(), which stats the mount point and can stall on
         // unrelated virtual or network mounts.
         const bool wanted = (plugged || at == QLatin1String("/")) && v.isReady();

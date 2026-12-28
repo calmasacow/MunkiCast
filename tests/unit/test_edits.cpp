@@ -412,7 +412,7 @@ LTEST_CASE(any_run_of_edits_leaves_a_valid_timeline_and_undoes_to_where_it_began
             ++done;
         }
         for (std::size_t i = undo.size(); i-- > 0;) {
-            REQUIRE(apply(live, undo[i]).has_value());
+            REQUIRE(ldoc::apply(live, undo[i]).has_value());
             CHECK_EQ(live, states[i]);
         }
     }

@@ -7,6 +7,7 @@
 #include "lipc/fd.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -352,6 +353,32 @@ LTEST_CASE(wait_wakes_for_a_message_and_for_the_peer_closing) {
     REQUIRE(hung_up.has_value());
     CHECK_MSG(*hung_up, "wait() slept through the peer closing");
 }
+
+#ifndef _WIN32
+LTEST_CASE(a_nanosecond_wait_wakes_like_a_plain_one_and_keeps_its_deadline) {
+    auto made = Channel::pair();
+    REQUIRE(made.has_value());
+    auto& [a, b] = *made;
+
+    const auto began = std::chrono::steady_clock::now();
+    const auto idle = b.wait_ns(std::chrono::microseconds{2500});
+    REQUIRE(idle.has_value());
+    CHECK_MSG(!*idle, "wait_ns() claimed a message was ready on an idle channel");
+    CHECK_MSG(std::chrono::steady_clock::now() - began >= std::chrono::microseconds{2500},
+              "wait_ns() came back before its deadline");
+
+    REQUIRE(a.send(bytes_of("wake up")).has_value());
+    const auto ready = b.wait_ns(std::chrono::nanoseconds{-1});
+    REQUIRE(ready.has_value());
+    CHECK(*ready);
+    (void)b.receive();
+
+    a.close();
+    const auto hung_up = b.wait_ns(std::chrono::seconds{1});
+    REQUIRE(hung_up.has_value());
+    CHECK_MSG(*hung_up, "wait_ns() slept through the peer closing");
+}
+#endif
 
 LTEST_CASE(a_channel_survives_being_used_from_two_threads_in_turn) {
     // Not concurrent access -- one owner at a time -- but a handoff, which is what a renderer

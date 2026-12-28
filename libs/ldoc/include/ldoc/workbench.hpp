@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ldoc {
@@ -77,7 +78,7 @@ public:
             return std::unexpected("there is nothing to undo");
         Step step = std::move(past_.back());
         past_.pop_back();
-        auto applied = apply(doc_, step.undo);
+        auto applied = apply(doc_, std::as_const(step.undo));
         if (!applied) {
             past_.push_back(std::move(step));
             return std::unexpected(applied.error());
@@ -95,7 +96,7 @@ public:
             return std::unexpected("there is nothing to redo");
         Step step = std::move(future_.back());
         future_.pop_back();
-        auto applied = apply(doc_, step.undo);
+        auto applied = apply(doc_, std::as_const(step.undo));
         if (!applied) {
             future_.push_back(std::move(step));
             return std::unexpected(applied.error());
