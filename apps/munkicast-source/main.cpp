@@ -283,9 +283,20 @@ class Content : public QObject {
         return fallback;
     }
 
+    void publish_planes(lcomp::Picture planes) {
+        publish_as(true);
+        packed_ = std::move(planes);
+        dirty = true;
+    }
+
     void publish(const QImage& image) {
+        publish_as(!image.isNull());
+        show(image);
+    }
+
+    void publish_as(bool valid) {
         packed_.reset();
-        valid_ = !image.isNull();
+        valid_ = valid;
         if (valid_ && !active_ && flag("restartOnActivate", true)) {
 #ifdef __APPLE__
             native_playing_ = false;
@@ -296,6 +307,9 @@ class Content : public QObject {
 
             if (movie_) movie_->setPaused(true);
         }
+    }
+
+    void show(const QImage& image) {
         if (valid_ &&
             (image.width() > 8192 || image.height() > 8192 ||
              static_cast<std::int64_t>(image.width()) * image.height() * 4 > 128 * 1024 * 1024)) {
@@ -433,7 +447,7 @@ class Content : public QObject {
         if (!allow_player_) { waiting_for_player_ = true; return; }
         waiting_for_player_ = false;
         auto decoded = std::make_unique<AlphaVideo>();
-        if (decoded->open(path, false)) alpha_ = std::move(decoded);
+        if (decoded->open(path, false, flag("hardwareDecode", true))) alpha_ = std::move(decoded);
         const double speed = std::clamp(number("speedPercent", 100), 25, 400) / 100.0;
         native_playing_ = true;
         native_offset_ = 0;
@@ -449,8 +463,13 @@ class Content : public QObject {
                 throw std::runtime_error("Media audio decoder could not open.");
             file_audio_ = std::move(audio);
         }
-        // ponytail: native media uses CPU FFmpeg decoding; add VideoToolbox after pixel parity.
-        if (alpha_) alpha_->start(speed, position, [this](const QImage& image) { publish(image); }, finished);
+        // ponytail: decoded and coloured on the card, but copied from one process to the other as
+        // NV12. Pass the IOSurface itself when two copies of a frame are too many.
+        if (alpha_)
+            alpha_->start(speed, position, [this](const QImage& image) { publish(image); }, finished,
+                          flag("worker.rawYuv", false)
+                              ? [this](lcomp::Picture planes) { publish_planes(std::move(planes)); }
+                              : std::function<void(lcomp::Picture)>{});
         else {
             if (!file_audio_) throw std::runtime_error("Media file has no supported audio or video.");
             QImage silence(size_, QImage::Format_RGBA8888);

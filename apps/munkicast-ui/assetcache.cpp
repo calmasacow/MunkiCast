@@ -567,36 +567,49 @@ bool AssetCache::build(bool rebuild, QStringList originals) {
                     error.clear();
                     QStringList args{QStringLiteral("-nostdin"), QStringLiteral("-y"),
                                      QStringLiteral("-v"), QStringLiteral("error")};
+#ifdef __APPLE__
+                    // The same three steps, on what a Mac has for them.
+                    constexpr const char* kCard = "videotoolbox";
+                    constexpr const char* kFrames = "videotoolbox_vld";
+                    constexpr const char* kScale = "scale_vt=%1:%2";
+                    constexpr const char* kEncoder = "h264_videotoolbox";
+#else
+                    constexpr const char* kCard = "cuda";
+                    constexpr const char* kFrames = "cuda";
+                    constexpr const char* kScale = "scale_cuda=%1:%2:format=yuv420p";
+                    constexpr const char* kEncoder = "h264_nvenc";
+#endif
                     if (gpu)
-                        args << QStringLiteral("-hwaccel") << QStringLiteral("cuda")
-                             << QStringLiteral("-hwaccel_output_format") << QStringLiteral("cuda");
+                        args << QStringLiteral("-hwaccel") << QLatin1String(kCard)
+                             << QStringLiteral("-hwaccel_output_format") << QLatin1String(kFrames);
                     // The pixel format is set inside `scale_cuda` on the GPU path and with
                     // `-pix_fmt` on the CPU one. They are not interchangeable: frames leaving
                     // `scale_cuda` are CUDA frames, and a `-pix_fmt yuv420p` against those is
                     // refused with "Function not implemented", which leaves NVENC unable to
                     // open and the output file empty.
                     args << QStringLiteral("-i") << job.original << QStringLiteral("-vf")
-                         << (gpu ? QStringLiteral("scale_cuda=%1:%2:format=yuv420p")
-                                       .arg(recipe.target.width())
-                                       .arg(recipe.target.height())
-                                 : QStringLiteral("scale=%1:%2")
-                                       .arg(recipe.target.width())
-                                       .arg(recipe.target.height()))
+                         << (gpu ? QString::fromLatin1(kScale) : QStringLiteral("scale=%1:%2"))
+                                .arg(recipe.target.width())
+                                .arg(recipe.target.height())
                          // H.264 rather than HEVC: NVDEC and NVENC handle both, but H.264 is
                          // what Qt's FFmpeg backend opens most reliably, and at canvas sizes
                          // the bitrate saving does not pay for the risk (ADR-0069).
                          << QStringLiteral("-c:v")
-                         << (gpu ? QStringLiteral("h264_nvenc") : QStringLiteral("libx264"))
-                         << QStringLiteral("-preset") << (gpu ? QStringLiteral("p5")
-                                                              : QStringLiteral("veryfast"));
+                         << (gpu ? QString::fromLatin1(kEncoder) : QStringLiteral("libx264"));
                     if (gpu)
-                        args << QStringLiteral("-rc") << QStringLiteral("vbr")
+#ifdef __APPLE__
+                        args << QStringLiteral("-q:v") << QStringLiteral("61");
+#else
+                        args << QStringLiteral("-preset") << QStringLiteral("p5")
+                             << QStringLiteral("-rc") << QStringLiteral("vbr")
                              << QStringLiteral("-cq") << QStringLiteral("21");
+#endif
                     else
                         // yuv420p explicitly: a 10-bit or 4:4:4 source would otherwise produce
                         // a profile Qt's decoder opens but the compositor's YUV path does not
                         // expect.
-                        args << QStringLiteral("-crf") << QStringLiteral("21")
+                        args << QStringLiteral("-preset") << QStringLiteral("veryfast")
+                             << QStringLiteral("-crf") << QStringLiteral("21")
                              << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");
                     args
                         // Audio copied rather than re-encoded: nothing about it is oversized,

@@ -51,6 +51,10 @@ struct DeliveryFormat {
 /// that was built with the encoder lists it whether or not there is a card to run it.
 [[nodiscard]] bool gpu_encodes(const QString& encoder);
 
+/// The encoder this machine has on its card for "h264", "hevc" or "prores", or empty when the
+/// processor has to. Asked of the machine once.
+[[nodiscard]] QString card_encoder(const QString& codec);
+
 /// True when this process was started to export a timeline, rather than to be the studio.
 ///
 /// Exporting is a process of its own. It draws for minutes at a time with every core it can

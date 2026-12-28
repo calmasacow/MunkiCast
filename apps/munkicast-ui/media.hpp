@@ -95,6 +95,8 @@ struct ExportJob {
     QString about{};
     /// Where the picture changes, in seconds, as they are found.
     QVector<double> scenes{};
+    /// How tall a small copy is, or 0 for as tall as what it is of.
+    int height = 0;
 };
 
 /// The media pool: what a project has to work with, how it is arranged, and what is being made
@@ -153,6 +155,9 @@ class Media : public QAbstractListModel {
     Q_PROPERTY(bool autoAdvance READ autoAdvance WRITE setAutoAdvance NOTIFY optionsChanged)
     /// Play the small copies where there are any. Exports never do.
     Q_PROPERTY(bool proxies READ proxies WRITE setProxies NOTIFY optionsChanged)
+    /// What small copies are made as: "h264" or "prores", and how tall, or 0 for full size.
+    Q_PROPERTY(QString proxyFormat READ proxyFormat WRITE setProxyFormat NOTIFY optionsChanged)
+    Q_PROPERTY(int proxyHeight READ proxyHeight WRITE setProxyHeight NOTIFY optionsChanged)
     /// What is being worked out behind the page, in words, or empty.
     Q_PROPERTY(QString working READ working NOTIFY workingChanged)
 
@@ -377,6 +382,10 @@ public:
     void setAutoAdvance(bool on);
     [[nodiscard]] bool proxies() const { return proxies_; }
     void setProxies(bool on);
+    [[nodiscard]] QString proxyFormat() const;
+    void setProxyFormat(const QString& format);
+    [[nodiscard]] int proxyHeight() const;
+    void setProxyHeight(int height);
     [[nodiscard]] QString working() const { return working_; }
 
     // ---- the export queue ------------------------------------------------------------
@@ -487,7 +496,7 @@ private:
     void relink(const QHash<QString, QString>& moved);
     void setWorking(const QString& what);
     void trySync();
-    /// Where a file's small copy would be, and where it is, if there is one.
+    /// Where a file's small copy would be, short of its ending, and where it is, if there is one.
     void refreshProxies();
     [[nodiscard]] QString proxyPath(const QString& path) const;
     [[nodiscard]] QString proxyOf(const QString& path) const;
@@ -542,12 +551,12 @@ private:
     mutable QVariantList tree_cache_;
     mutable bool tree_stale_ = true;
     /// Cached proxy directory listing and path hashes, so `proxyOf` never hashes or stats in paint.
-    QSet<QString> existing_proxies_;
+    QHash<QString, QString> existing_proxies_;
     bool proxies_scanned_ = false;
     struct ProxyEntry {
         qint64 bytes = -1;
         qint64 modified = -1;
-        QString fileName;
+        QString stem;
         QString fullPath;
     };
     mutable QHash<QString, ProxyEntry> proxy_cache_;

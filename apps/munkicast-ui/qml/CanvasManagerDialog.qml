@@ -265,33 +265,12 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 spacing: 8
 
-                                // 60000/1001 and 60/1 are different clocks, and the first is
-                                // not "59.94" rounded. Offered as the fractions they are,
-                                // rather than as a decimal the model would have to guess back.
-                                ChoiceField {
+                                CanvasRateField {
                                     width: 200
                                     label: qsTr("Rate")
                                     labelWidth: 56
-                                    choices: ["60000/1001", "60/1", "30000/1001", "30/1",
-                                              "50/1", "25/1", "24000/1001", "24/1"]
-                                    value: {
-                                        const r = block.fps;
-                                        if (Math.abs(r - 59.94) < 0.01) return "60000/1001";
-                                        if (Math.abs(r - 60) < 0.01) return "60/1";
-                                        if (Math.abs(r - 29.97) < 0.01) return "30000/1001";
-                                        if (Math.abs(r - 30) < 0.01) return "30/1";
-                                        if (Math.abs(r - 50) < 0.01) return "50/1";
-                                        if (Math.abs(r - 25) < 0.01) return "25/1";
-                                        if (Math.abs(r - 23.976) < 0.01) return "24000/1001";
-                                        if (Math.abs(r - 24) < 0.01) return "24/1";
-                                        return "60/1";
-                                    }
-                                    onCommitted: (v) => {
-                                        const parts = v.split("/");
-                                        Document.setCanvasFps(block.canvasId,
-                                                              parseInt(parts[0], 10),
-                                                              parseInt(parts[1], 10));
-                                    }
+                                    canvasId: block.canvasId
+                                    fps: block.fps
                                 }
 
                                 Text {

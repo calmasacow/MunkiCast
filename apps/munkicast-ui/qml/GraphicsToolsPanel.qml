@@ -274,13 +274,6 @@ Item {
             height: panel.lying ? parent.height : 1
             color: divider.containsMouse || divider.pressed ? Theme.c.accent : Theme.c.divider
         }
-        // Something to see that it can be taken hold of.
-        Rectangle {
-            anchors.centerIn: parent
-            width: panel.lying ? 3 : 16
-            height: panel.lying ? 16 : 3
-            radius: 1
-            color: divider.containsMouse || divider.pressed ? Theme.c.accent : Theme.c.textMuted
-        }
+        GripDots { anchors.centerIn: parent; lying: !panel.lying }
     }
 }

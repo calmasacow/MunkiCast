@@ -17,6 +17,7 @@
 #include <chrono>
 #include <csignal>
 #include <filesystem>
+#include <format>
 #include <sys/wait.h>
 #include <thread>
 #include <cstring>
@@ -236,6 +237,61 @@ LTEST_CASE(native_media_delivers_video_and_routed_audio) {
     }
     CHECK(complete);
     CHECK(renderer.peak > 0.001f);
+}
+
+LTEST_CASE(media_files_keep_their_colours) {
+    const auto folder = std::filesystem::temp_directory_path() /
+                        ("munkicast-colours-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(folder);
+    const std::string bt709 = "scale=out_color_matrix=bt709:out_range=tv,format=";
+    const std::string tags = " -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv ";
+    const std::vector<std::pair<std::string, std::string>> files{
+        {"h264.mp4", bt709 + "yuv420p" + tags + "-c:v libx264"},
+        {"hevc.mp4", bt709 + "yuv420p10le" + tags + "-c:v libx265 -x265-params log-level=error"},
+        {"prores.mov", bt709 + "yuv422p10le" + tags + "-c:v prores_ks"},
+        {"small.mp4", "scale=640:360:out_color_matrix=bt601:out_range=tv,format=yuv420p "
+                      "-colorspace smpte170m -color_range tv -c:v libx264"}};
+    const char* was = std::getenv("MUNKICAST_RENDER_BACKEND");
+    const std::string before = was ? was : "";
+    for (const auto& [name, how] : files) {
+        const auto path = (folder / name).string();
+        if (std::system(("ffmpeg -v error -y -f lavfi -i color=0xC83C28:s=1280x720:r=30:d=1 -vf " + how +
+                         " " + path).c_str()) != 0) {
+            std::fprintf(stderr, "       %s could not be made here\n", name.c_str());
+            continue;
+        }
+        for (const char* backend : {"cpu", "gpu"}) {
+            if (backend == std::string_view{"gpu"} && !std::getenv("MUNKICAST_TEST_METAL")) continue;
+            ::setenv("MUNKICAST_RENDER_BACKEND", backend, 1);
+            for (const bool hardware : {true, false}) {
+                auto project = red_project();
+                auto& source = project.sources[0];
+                source.type = "source.media";
+                source.settings["localFile"] = path;
+                source.settings["loop"] = true;
+                source.settings["hardwareDecode"] = hardware;
+                source.settings.erase("color");
+                Renderer renderer;
+                lcomp::PreviewFrame frame;
+                bool right = false;
+                std::string got = "nothing";
+                for (int i = 0; i < 100 && !right; ++i) {
+                    frame = renderer.commit(project);
+                    if (const auto bytes = frame.bytes(); !bytes.empty()) {
+                        const auto* p = bytes.data() + std::size_t(16) * frame.stride + 16 * 4;
+                        got = std::format("{},{},{}", p[0], p[1], p[2]);
+                        right = std::abs(p[0] - 200) < 8 && std::abs(p[1] - 60) < 8 && std::abs(p[2] - 40) < 8;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                }
+                CHECK_MSG(right, "{} on the {}, {} decoder: {}", name, backend,
+                          hardware ? "hardware" : "software", got);
+            }
+        }
+    }
+    if (was) ::setenv("MUNKICAST_RENDER_BACKEND", before.c_str(), 1);
+    else ::unsetenv("MUNKICAST_RENDER_BACKEND");
+    std::filesystem::remove_all(folder);
 }
 
 LTEST_CASE(screen_capture_delivers_native_pixels_when_acceptance_is_requested) {

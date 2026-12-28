@@ -397,11 +397,12 @@ void TimelineView::paint(QPainter* painter) {
         p.restore();
     }
     p.fillRect(QRectF(0, divider_, width(), kSplit), ink_.lane_line);
-    p.fillRect(QRectF(width() / 2.0 - 14.0, divider_ + 2.0, 28.0, 1.0), ink_.tick);
+    for (int i = 0; i < 4; ++i) // As GripDots.qml draws it on the other dividers.
+        p.fillRect(QRectF(std::round(width() / 2.0) - 8.5 + i * 5, divider_ + 1.5, 2.0, 2.0), ink_.dim);
     paintRuler(p);
 
     if (snap_line_) {
-        p.setPen(QPen(faint(ink_.text, 190), 1, Qt::DashLine));
+        p.setPen(QPen(ink_.picked, 1));
         const double x = std::round(xOf(double(*snap_line_))) + 0.5;
         p.drawLine(QPointF(x, kRuler), QPointF(x, height()));
     }
@@ -1027,13 +1028,16 @@ void TimelineView::setCursorFor(const Hit& h, Qt::KeyboardModifiers modifiers) {
     }
 }
 
+/// How near is near enough to be pulled in, in pixels.
+static constexpr double kSnap = 12.0;
+
 ldoc::Frame TimelineView::snapped(double frame, const std::vector<Id>& moving, bool playhead) {
     snap_line_.reset();
     const auto plain = static_cast<Frame>(std::llround(frame));
     if (!edit_->snapping())
         return plain;
     const Timeline& t = *edit_->current();
-    double best = 9.0 / scale_;
+    double best = kSnap / scale_;
     Frame found = plain;
     const auto consider = [&](Frame at) {
         const double off = std::abs(double(at) - frame);
@@ -1623,6 +1627,20 @@ ldoc::Frame TimelineView::clipFrame(double x) const {
 
 // ---- things carried in -----------------------------------------------------------------------
 
+ldoc::Frame TimelineView::dropFrame(double x, Frame length) {
+    // Either end of it, whichever is nearer something, as when a clip is moved.
+    const double wanted = offset_ + x / scale_;
+    const Frame head = snapped(wanted, {});
+    const auto line = snap_line_;
+    if (length > 0) {
+        const Frame tail = snapped(wanted + double(length), {}) - length;
+        if (snap_line_ && (!line || std::abs(double(tail) - wanted) < std::abs(double(head) - wanted)))
+            return std::max<Frame>(0, tail);
+        snap_line_ = line;
+    }
+    return std::max<Frame>(0, head);
+}
+
 void TimelineView::hoverDrop(double x, double y, const QVariantMap& payload, bool inserting) {
     if (!edit_ || !edit_->current())
         return;
@@ -1642,7 +1660,7 @@ void TimelineView::hoverDrop(double x, double y, const QVariantMap& payload, boo
         update();
         return;
     }
-    const Frame at = std::max<Frame>(0, snapped(offset_ + x / scale_, {}));
+    const Frame at = dropFrame(x, edit_->dragLength());
     const Id track = lane->id;
     edit_->preview("Drop", [&](Timeline& n) -> ldoc::Edited {
         auto clips = edit_->dragPlacements(n, track, at);
@@ -1661,9 +1679,9 @@ bool TimelineView::drop(double x, double y, const QVariantMap& payload, bool ins
     edit_->cancelPreview();
     const Lane* lane = laneAt(y);
     const QString track = lane ? to_qt(lane->id) : QString{};
-    const Frame at = std::max<Frame>(0, snapped(offset_ + x / scale_, {}));
-    leaveDrop();
     const QString kind = payload.value(QStringLiteral("kind")).toString();
+    const Frame at = dropFrame(x, kind.isEmpty() ? edit_->dragLength() : 0);
+    leaveDrop();
     if (kind.isEmpty()) {
         if (track.isEmpty()) {
             edit_->finishDrag();

@@ -60,6 +60,7 @@ Item {
 
     property size canvasSize: Qt.size(0, 0)
     property string videoCanvasId: ""
+    property var canvas: ({name: "", width: 0, height: 0, fps: 0})
     property var canvasIds: []
     property var canvasLabels: ({})
     readonly property bool rescaled: (panel.encode.width || 0) > 0
@@ -79,6 +80,10 @@ Item {
         panel.canvasSize = Document.canvasSizeOf(Document.encodeCanvasOf(panel.selectedId));
         panel.videoCanvasId = Document.encodeCanvasOf(panel.selectedId);
         panel.canvasIds = Document.canvasIds();
+        const own = panel.selectedKind === "canvas" ? panel.selectedId : "";
+        const size = own ? Document.canvasSizeOf(own) : Qt.size(0, 0);
+        panel.canvas = {name: own ? Document.canvasNameOf(own) : "", width: size.width,
+                        height: size.height, fps: own ? Document.canvasFpsOf(own) : 0};
         const labels = {};
         for (const id of panel.canvasIds)
             labels[id] = Document.canvasNameOf(id);
@@ -301,15 +306,13 @@ Item {
                     width: parent.width
                     label: qsTr("Video Encoder")
                     labelWidth: 150
-                    choices: Document.codecs.map(c => c.title)
-                    value: {
-                        for (const c of Document.codecs)
-                            if (c.codec === panel.encode.codec && c.implementation === panel.implementation)
-                                return c.title;
-                        return panel.encode.codec + "/" + panel.implementation;
-                    }
+                    readonly property string title: Document.encoderTitle(panel.encode.codec || "",
+                                                                          panel.implementation)
+                    readonly property bool here: Document.encoders.some(c => c.title === title)
+                    choices: Document.encoders.map(c => c.title)
+                    value: here ? title : qsTr("%1, not on this computer").arg(title)
                     onCommitted: value => {
-                        const codec = Document.codecs.find(c => c.title === value);
+                        const codec = Document.encoders.find(c => c.title === value);
                         if (codec) Document.setEncodeEncoder(panel.selectedId, codec.codec, codec.implementation);
                     }
                 }
@@ -973,23 +976,86 @@ Item {
                 }
             }
 
-            // --- a canvas or an audio track ---------------------------------------------
-            //
-            // These are what the project has rather than what the operator arranged, so they
-            // are edited where they are owned -- the canvas manager and the mixer -- and said
-            // here rather than given a second set of fields that could disagree.
+            // --- a canvas ---------------------------------------------------------------
             Column {
                 width: parent.width
                 spacing: 6
-                visible: panel.selectedKind === "canvas" || panel.selectedKind === "bus"
+                visible: panel.selectedKind === "canvas"
+
+                TextLine {
+                    objectName: "canvasName"
+                    width: parent.width
+                    label: qsTr("Name")
+                    labelWidth: 150
+                    // The first canvas is the one a project always has, under the name it has.
+                    enabled: panel.canvasIds[0] !== panel.selectedId
+                    value: panel.canvas.name
+                    onCommitted: value => Document.renameCanvas(panel.selectedId, value)
+                }
+                ChoiceField {
+                    objectName: "canvasResolution"
+                    width: parent.width
+                    label: qsTr("Resolution")
+                    labelWidth: 150
+                    readonly property string current: panel.canvas.width + "x" + panel.canvas.height
+                    readonly property var sizes: ["3840x2160", "2560x1440", "1920x1080", "1280x720",
+                                                  "1080x1920", "1440x2560", "720x1280"]
+                    choices: sizes.includes(current) ? sizes : [current].concat(sizes)
+                    value: current
+                    onCommitted: value => {
+                        const size = value.split("x").map(Number);
+                        Document.setCanvasSize(panel.selectedId, size[0], size[1]);
+                    }
+                }
+                Row {
+                    width: parent.width
+                    spacing: 8
+                    NumberField {
+                        objectName: "canvasWidth"
+                        width: (parent.width - 8) / 2
+                        label: qsTr("Width")
+                        decimals: 0
+                        minimum: 2
+                        maximum: 16384
+                        value: panel.canvas.width
+                        onCommitted: value => Document.setCanvasSize(panel.selectedId, Math.round(value),
+                                                                     panel.canvas.height)
+                    }
+                    NumberField {
+                        objectName: "canvasHeight"
+                        width: (parent.width - 8) / 2
+                        label: qsTr("Height")
+                        decimals: 0
+                        minimum: 2
+                        maximum: 16384
+                        value: panel.canvas.height
+                        onCommitted: value => Document.setCanvasSize(panel.selectedId, panel.canvas.width,
+                                                                     Math.round(value))
+                    }
+                }
+                CanvasRateField {
+                    objectName: "canvasRate"
+                    width: parent.width
+                    label: qsTr("Frame rate")
+                    labelWidth: 150
+                    canvasId: panel.selectedId
+                    fps: panel.canvas.fps
+                }
+            }
+
+            // --- an audio track ---------------------------------------------------------
+            //
+            // Edited where it is owned, in the mixer, and said here rather than given a second
+            // set of fields that could disagree.
+            Column {
+                width: parent.width
+                spacing: 6
+                visible: panel.selectedKind === "bus"
 
                 Text {
                     width: parent.width
                     wrapMode: Text.WordWrap
-                    text: panel.selectedKind === "canvas"
-                          ? qsTr("Canvases are sources on this graph. Size, rate and colour "
-                               + "space are set in the canvas manager.")
-                          : qsTr("Audio tracks are sources on this graph. Levels and routing "
+                    text: qsTr("Audio tracks are sources on this graph. Levels and routing "
                                + "are set in the mixer.")
                     font.pixelSize: 10
                     color: Theme.c.textMuted

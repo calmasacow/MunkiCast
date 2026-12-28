@@ -52,8 +52,8 @@ struct Preset {
     /// the one that loses nothing.
     const char* video;
     const char* audio;
-    /// The NVENC equivalent, used when the machine has it. Empty where there is none.
-    const char* gpu_video;
+    /// What to ask `card_encoder` for. Empty where there is nothing to ask.
+    const char* card;
 };
 
 /// Deliberately short. Every entry here is one somebody asked for by name; a list of forty
@@ -62,9 +62,9 @@ struct Preset {
 constexpr std::array kPresets = {
     Preset{"Remux to MP4", "mp4", "", "", ""},
     Preset{"Remux to MKV", "mkv", "", "", ""},
-    Preset{"H.264 MP4", "mp4", "libx264", "aac", "h264_nvenc"},
-    Preset{"HEVC MP4", "mp4", "libx265", "aac", "hevc_nvenc"},
-    Preset{"ProRes MOV", "mov", "prores_ks", "pcm_s16le", ""},
+    Preset{"H.264 MP4", "mp4", "libx264", "aac", "h264"},
+    Preset{"HEVC MP4", "mp4", "libx265", "aac", "hevc"},
+    Preset{"ProRes MOV", "mov", "prores_ks", "pcm_s16le", "prores"},
     Preset{"Audio only (WAV)", "wav", "", "pcm_s16le", ""},
 };
 
@@ -76,14 +76,24 @@ const Preset* preset_named(const QString& name) {
     return nullptr;
 }
 
-/// Whether this machine can encode on the GPU, asked once.
-///
-/// The operator's standing preference is the GPU path wherever one exists, so this decides the
-/// encoder rather than offering a choice. A machine without NVENC falls back silently; the
-/// output is the same file either way.
-bool nvenc_available() {
-    static const bool available = gpu_encodes(QStringLiteral("h264_nvenc"));
-    return available;
+/// How finely an encoder on the card is asked to work. `constant` is NVIDIA's and Intel's constant
+/// quality, where less is better, and `apple` is VideoToolbox's, where more is.
+QStringList on_card(const QString& encoder, const char* preset, const char* constant,
+                    const char* apple) {
+    if (encoder.endsWith(QLatin1String("_nvenc")))
+        return {"-c:v", encoder, "-preset", preset, "-rc", "vbr", "-cq", constant};
+    if (encoder.endsWith(QLatin1String("_qsv")))
+        return {"-c:v", encoder, "-global_quality", constant};
+    return {"-c:v", encoder, "-q:v", apple};
+}
+
+/// Decoded on the card as well, where there is one. FFmpeg goes on without if it cannot be.
+QStringList decoded_on_card(const QString& encoder) {
+    return encoder.isEmpty() ? QStringList{}
+           : encoder.endsWith(QLatin1String("_nvenc"))
+               ? QStringList{"-hwaccel", "cuda"}
+           : encoder.endsWith(QLatin1String("_qsv")) ? QStringList{"-hwaccel", "auto"}
+                                                     : QStringList{"-hwaccel", "videotoolbox"};
 }
 
 QString human_size(qint64 bytes) {
@@ -127,16 +137,12 @@ Media* Media::create(QQmlEngine* engine, QJSEngine*) {
             // The *project's* directory, not the collection's. The pool is the project's own
             // folders -- Clips, Recordings, Graphics -- and a collection is one show inside
             // it, so following `projectOpened` pointed the pool at a scene collection and
-            // left it with no bins at all.
+            // left it with no bins at all. With no project there is no pool: timelines have
+            // nowhere to go, and bins that look usable say otherwise.
             const auto follow = [m, document] {
-                m->setProjectDirectory(document->hasProject() ? document->openProjectPath()
-                                                              : document->projectDirectory());
+                m->setProjectDirectory(document->openProjectPath());
             };
             connect(document, &Document::projectChanged, m, follow);
-            // A collection opening inside the project does not move the pool, but a shell
-            // started on a bare collection has no project, and then the collection's own
-            // folder is the best answer there is.
-            connect(document, &Document::projectOpened, m, follow);
             connect(document, &Document::saving, m, [m] { m->flushSave(true); });
             // Created lazily, so it can miss the signal for a project already open.
             follow();
@@ -590,6 +596,9 @@ void Media::setProxies(bool on) {
 
 // ---- small copies ------------------------------------------------------------------------
 
+/// How much of a small copy's name says which file it is of.
+static constexpr int kProxyStem = 24;
+
 void Media::refreshProxies() {
     existing_proxies_.clear();
     proxy_cache_.clear();
@@ -599,8 +608,9 @@ void Media::refreshProxies() {
     const QDir dir(QStringLiteral("%1/CacheMedia/Proxies").arg(projectDir_));
     if (!dir.exists())
         return;
-    for (const QString& name : dir.entryList(QDir::Files))
-        existing_proxies_.insert(name);
+    // One made again with other settings has another name; the newest is the one to use.
+    for (const QString& name : dir.entryList({"*.mp4", "*.mov"}, QDir::Files, QDir::Time | QDir::Reversed))
+        existing_proxies_.insert(name.left(kProxyStem), name);
 }
 
 QString Media::proxyPath(const QString& path) const {
@@ -628,10 +638,9 @@ QString Media::proxyPath(const QString& path) const {
     const QByteArray stamp = path.toUtf8() + '\n' + QByteArray::number(bytes) + '\n' +
                              QByteArray::number(modified);
     const QByteArray sum = QCryptographicHash::hash(stamp, QCryptographicHash::Sha256).toHex();
-    const QString fileName = QString::fromLatin1(sum.left(24)) + QStringLiteral(".mp4");
-    const QString fullPath =
-        QStringLiteral("%1/CacheMedia/Proxies/%2").arg(projectDir_, fileName);
-    proxy_cache_.insert(path, {bytes, modified, fileName, fullPath});
+    const QString stem = QString::fromLatin1(sum.left(kProxyStem));
+    const QString fullPath = QStringLiteral("%1/CacheMedia/Proxies/%2").arg(projectDir_, stem);
+    proxy_cache_.insert(path, {bytes, modified, stem, fullPath});
     return fullPath;
 }
 
@@ -643,12 +652,35 @@ QString Media::proxyOf(const QString& path) const {
     const QString at = proxyPath(path);
     if (at.isEmpty())
         return {};
-    if (proxies_scanned_) {
-        const auto cached = proxy_cache_.constFind(path);
-        if (cached != proxy_cache_.constEnd())
-            return existing_proxies_.contains(cached->fileName) ? cached->fullPath : QString{};
-    }
-    return QFileInfo::exists(at) ? at : QString{};
+    const auto made = existing_proxies_.constFind(at.right(kProxyStem));
+    return made != existing_proxies_.constEnd()
+               ? QStringLiteral("%1/CacheMedia/Proxies/%2").arg(projectDir_, *made)
+               : QString{};
+}
+
+QString Media::proxyFormat() const {
+    return preferences_ && preferences_->editPage().value(QStringLiteral("proxyFormat")) ==
+                               QLatin1String("prores")
+               ? QStringLiteral("prores")
+               : QStringLiteral("h264");
+}
+
+int Media::proxyHeight() const {
+    const QVariant held = preferences_ ? preferences_->editPage().value(QStringLiteral("proxyHeight"))
+                                       : QVariant{};
+    return held.isValid() ? std::clamp(held.toInt(), 0, 4320) : 540;
+}
+
+void Media::setProxyFormat(const QString& format) {
+    if (preferences_)
+        preferences_->setEditPage(QStringLiteral("proxyFormat"), format);
+    emit optionsChanged();
+}
+
+void Media::setProxyHeight(int height) {
+    if (preferences_)
+        preferences_->setEditPage(QStringLiteral("proxyHeight"), height);
+    emit optionsChanged();
 }
 
 QUrl Media::playUrl(const QString& path) const { return QUrl::fromLocalFile(playPath(path)); }
@@ -673,21 +705,29 @@ void Media::addJob(ExportJob job) {
 
 void Media::makeProxies() {
     int asked = 0;
+    const int height = proxyHeight();
+    // H.264 at 540 was the only kind there was, and has the plain name.
+    const QString ending = proxyFormat() == QLatin1String("prores")
+                               ? QStringLiteral("-%1.mov").arg(height)
+                           : height == 540 ? QStringLiteral(".mp4")
+                                           : QStringLiteral("-%1.mp4").arg(height);
     for (const QString& key : pickedKeys()) {
         const MediaItem item = all_.value(key);
-        if (item.kind != QLatin1String("video") || item.offline || !proxyOf(item.path).isEmpty())
+        if (item.kind != QLatin1String("video") || item.offline ||
+            proxyOf(item.path) == proxyPath(item.path) + ending)
             continue;
         ExportJob job;
         job.kind = QStringLiteral("proxy");
         job.source = job.about = item.path;
         job.preset = tr("Proxy");
-        job.destination = proxyPath(item.path);
+        job.destination = proxyPath(item.path) + ending;
+        job.height = height;
         QDir().mkpath(QFileInfo(job.destination).path());
         addJob(std::move(job));
         ++asked;
     }
     if (!asked)
-        emit notice(tr("Every clip picked has a proxy, or is not a video."));
+        emit notice(tr("Every clip picked has a proxy like that, or is not a video."));
     else
         setProxies(true);
 }
@@ -898,12 +938,11 @@ void Media::clearFinished() {
 /// What ffmpeg is told to turn one file into another.
 static QStringList conversion(const Preset& recipe, const QString& source,
                               const QString& destination) {
-    const bool gpu = recipe.gpu_video[0] != '\0' && nvenc_available();
+    const QString card =
+        recipe.card[0] != '\0' ? card_encoder(QLatin1String(recipe.card)) : QString{};
 
     QStringList args{QStringLiteral("-hide_banner"), QStringLiteral("-y")};
-    if (gpu)
-        args << QStringLiteral("-hwaccel") << QStringLiteral("cuda");
-    args << QStringLiteral("-i") << source;
+    args << decoded_on_card(card) << QStringLiteral("-i") << source;
 
     const bool audio_only = QLatin1String(recipe.suffix) == QLatin1String("wav");
     if (audio_only) {
@@ -912,18 +951,20 @@ static QStringList conversion(const Preset& recipe, const QString& source,
         // Remux: the streams are copied, which is why this takes seconds rather than minutes.
         args << QStringLiteral("-c:v") << QStringLiteral("copy");
     } else {
-        args << QStringLiteral("-c:v")
-             << QString::fromLatin1(gpu ? recipe.gpu_video : recipe.video);
-        if (gpu)
-            args << QStringLiteral("-preset") << QStringLiteral("p5")
-                 << QStringLiteral("-rc") << QStringLiteral("vbr")
-                 << QStringLiteral("-cq") << QStringLiteral("21");
-        else if (QLatin1String(recipe.video) == QLatin1String("prores_ks"))
+        const bool prores = QLatin1String(recipe.card) == QLatin1String("prores");
+        if (card.isEmpty() || prores)
+            args << QStringLiteral("-c:v") << (card.isEmpty() ? QString::fromLatin1(recipe.video) : card);
+        if (prores)
             args << QStringLiteral("-profile:v") << QStringLiteral("3");
+        else if (!card.isEmpty())
+            args << on_card(card, "p5", "21", "61");
         else
             args << QStringLiteral("-crf") << QStringLiteral("21")
                  << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");
     }
+
+    if (QLatin1String(recipe.card) == QLatin1String("hevc"))
+        args << QStringLiteral("-tag:v") << QStringLiteral("hvc1"); // Or no Mac shows a picture.
 
     if (recipe.audio[0] == '\0')
         args << QStringLiteral("-c:a") << QStringLiteral("copy");
@@ -947,17 +988,28 @@ static QStringList conversion(const Preset& recipe, const QString& source,
 /// Small enough to play without trying, with a frame to start from twice a second so that it can
 /// be scrubbed. Every frame of the original is in it at the time it had, so a cut made on one is
 /// the same cut on the other.
-static QStringList small_copy(const QString& source, const QString& destination) {
-    const bool gpu = nvenc_available();
-    QStringList args{"-hide_banner", "-nostdin", "-y", "-i", source, "-map", "0:v:0", "-map",
-                     "0:a?", "-vf", "scale=-2:'min(540,ih)',format=yuv420p", "-fps_mode",
-                     "passthrough", "-g", "15"};
-    if (gpu)
-        args << QStringList{"-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "27"};
+static QStringList small_copy(const QString& source, const QString& destination, bool prores,
+                              int height) {
+    const QString card = card_encoder(prores ? QStringLiteral("prores") : QStringLiteral("h264"));
+    QStringList args = QStringList{"-hide_banner", "-nostdin", "-y"} +
+                       (prores && card.isEmpty() ? QStringList{} : decoded_on_card(card));
+    args << "-i" << source << "-map" << "0:v:0" << "-map" << "0:a?" << "-vf"
+         << QStringLiteral("scale=-2:'min(%1,ih)',format=%2")
+                .arg(height > 0 ? QString::number(height) : QStringLiteral("trunc(ih/2)*2"),
+                     !prores          ? QStringLiteral("yuv420p")
+                     : card.isEmpty() ? QStringLiteral("yuv422p10le")
+                                      : QStringLiteral("p210le"))
+         << "-fps_mode" << "passthrough";
+    if (prores)
+        // Profile 0 is the one Apple named Proxy.
+        args << "-c:v" << (card.isEmpty() ? QStringLiteral("prores_ks") : card) << "-profile:v" << "0"
+             << "-c:a" << "pcm_s16le" << "-f" << "mov";
     else
-        args << QStringList{"-c:v", "libx264", "-preset", "veryfast", "-crf", "25"};
-    return args << QStringList{"-c:a",      "aac",    "-b:a",     "160k", "-movflags", "+faststart",
-                               "-progress", "pipe:1", "-nostats", "-f",   "mp4",       destination};
+        args << "-g" << "15"
+             << (card.isEmpty() ? QStringList{"-c:v", "libx264", "-preset", "veryfast", "-crf", "25"}
+                                : on_card(card, "p3", "27", "50"))
+             << "-c:a" << "aac" << "-b:a" << "160k" << "-movflags" << "+faststart" << "-f" << "mp4";
+    return args << "-progress" << "pipe:1" << "-nostats" << destination;
 }
 
 /// Print when the picture becomes another picture. Judged small: a cut is a cut at any size.
@@ -1002,7 +1054,9 @@ void Media::startNextJob() {
     next->seconds = running_duration_;
 
     const QStringList args = timeline ? QStringList{QStringLiteral("--deliver"), next->plan}
-                             : proxy  ? small_copy(next->source, running_partial_)
+                             : proxy  ? small_copy(next->source, running_partial_,
+                                                   next->destination.endsWith(QLatin1String(".mov")),
+                                                   next->height)
                              : scenes ? scene_search(next->source)
                                       : conversion(*recipe, next->source, running_partial_);
 
@@ -1112,7 +1166,12 @@ void Media::finishJob(const QString& state, const QString& error) {
         if (job.kind == QLatin1String("proxy") && state == QLatin1String("Done"))
             QMetaObject::invokeMethod(
                 this,
-                [this] {
+                [this, made = QFileInfo(job.destination)] {
+                    // It takes the place of whatever was made for the same clip before.
+                    const QString stem = made.fileName().left(kProxyStem);
+                    for (const QFileInfo& old : made.dir().entryInfoList({stem + "*.mp4", stem + "*.mov"}))
+                        if (old != made)
+                            QFile::remove(old.filePath());
                     refreshProxies();
                     scan(false, false);
                     if (!items_.isEmpty())

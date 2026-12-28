@@ -542,8 +542,13 @@ public:
     Q_INVOKABLE void connectOutputAccount(const QString& id);
     Q_PROPERTY(QVariantList destinationKinds READ destinationKinds CONSTANT)
     [[nodiscard]] QVariantList destinationKinds() const;
-    Q_PROPERTY(QVariantList codecs READ codecs CONSTANT)
+    /// Every encoder a document may name, whichever computer it was made on.
     [[nodiscard]] QVariantList codecs() const;
+    /// The ones that work on this computer, which are the ones to offer.
+    Q_PROPERTY(QVariantList encoders READ encoders NOTIFY encodersChanged)
+    [[nodiscard]] QVariantList encoders() const;
+    Q_INVOKABLE [[nodiscard]] QString encoderTitle(const QString& codec,
+                                                   const QString& implementation) const;
 
     Q_INVOKABLE void setDeckProgram(const QString& deckId, const QString& sceneId);
     Q_INVOKABLE void setDeckPreview(const QString& deckId, const QString& sceneId);
@@ -832,6 +837,7 @@ signals:
   /// A project was created, opened, or its recent list changed.
   void projectChanged();
   void encoderPresetsChanged();
+  void encodersChanged();
   void changed();
   void selectionChanged();
   /// The shell is now working on a different canvas.

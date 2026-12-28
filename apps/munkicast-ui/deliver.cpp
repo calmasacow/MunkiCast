@@ -54,8 +54,13 @@ QStringList encoder_args(const QString& format, const QString& destination) {
     const bool h265 = format == QLatin1String("h265");
     QStringList args;
     if (h264 || h265) {
-        const QString gpu = h264 ? QStringLiteral("h264_nvenc") : QStringLiteral("hevc_nvenc");
-        if (gpu_encodes(gpu))
+        const QString gpu = card_encoder(h264 ? QStringLiteral("h264") : QStringLiteral("hevc"));
+        if (gpu.endsWith(QLatin1String("_videotoolbox")))
+            args << "-c:v" << gpu << "-q:v" << "70";
+        else if (gpu.endsWith(QLatin1String("_qsv")))
+            // Finer than NVIDIA's numbers: here is where it measured as good as x264 at 18.
+            args << "-c:v" << gpu << "-global_quality" << (h264 ? "16" : "18");
+        else if (!gpu.isEmpty())
             args << "-c:v" << gpu << "-preset" << "p6" << "-rc" << "vbr" << "-cq"
                  << (h264 ? "19" : "21") << "-b:v" << "0";
         else
@@ -65,8 +70,11 @@ QStringList encoder_args(const QString& format, const QString& destination) {
             args << "-tag:v" << "hvc1";
         args << "-c:a" << "aac" << "-b:a" << "320k" << "-movflags" << "+faststart" << "-f" << "mp4";
     } else if (format == QLatin1String("prores")) {
-        args << "-c:v" << "prores_ks" << "-profile:v" << "3" << "-vendor" << "apl0" << "-c:a"
-             << "pcm_s24le" << "-f" << "mov";
+        const QString gpu = card_encoder(QStringLiteral("prores"));
+        args << "-c:v" << (gpu.isEmpty() ? QStringLiteral("prores_ks") : gpu) << "-profile:v" << "3";
+        if (gpu.isEmpty())
+            args << "-vendor" << "apl0";
+        args << "-c:a" << "pcm_s24le" << "-f" << "mov";
     } else {
         args << "-vn" << "-c:a" << "pcm_s24le" << "-f" << "wav";
     }
@@ -83,10 +91,33 @@ int fail(const QString& why) {
 bool gpu_encodes(const QString& encoder) {
     QProcess probe;
     probe.start(QStringLiteral("ffmpeg"),
-                {"-v", "quiet", "-f", "lavfi", "-i", "color=s=256x256:d=0.1:r=30", "-c:v", encoder,
-                 "-f", "null", "-"});
+                QStringList{"-v", "quiet", "-f", "lavfi", "-i", "color=s=640x360:d=0.1:r=30", "-c:v",
+                            encoder} +
+                    // Quality by number is how it will be asked, which Intel Macs refuse.
+                    (encoder.endsWith(QLatin1String("_videotoolbox")) &&
+                             !encoder.startsWith(QLatin1String("prores"))
+                         ? QStringList{"-q:v", "60"}
+                         : QStringList{}) +
+                    QStringList{"-f", "null", "-"});
     return probe.waitForFinished(8000) && probe.exitStatus() == QProcess::NormalExit &&
            probe.exitCode() == 0;
+}
+
+QString card_encoder(const QString& codec) {
+    static QHash<QString, QString> known;
+    if (const auto it = known.constFind(codec); it != known.constEnd())
+        return *it;
+#ifdef __APPLE__
+    const QStringList kinds{"_videotoolbox"};
+#else
+    // Neither has ProRes. Intel's comes second, and is what is left when NVIDIA's driver is older
+    // than the FFmpeg asking it.
+    const QStringList kinds{"_nvenc", "_qsv"};
+#endif
+    for (const QString& kind : kinds)
+        if (gpu_encodes(codec + kind))
+            return known[codec] = codec + kind;
+    return known[codec] = QString{};
 }
 
 const std::vector<DeliveryFormat>& delivery_formats() {

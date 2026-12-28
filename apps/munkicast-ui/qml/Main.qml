@@ -128,6 +128,14 @@ Window {
 
     CollectionDialog { id: collectionEditor }
     ProjectDialog { id: projectEditor }
+    NoProjectDialog { id: noProject; projectDialog: projectEditor }
+    Connections {
+        target: Media
+        function onAsked(what) {
+            if (what === "project")
+                noProject.open();
+        }
+    }
 
     // macOS projectors are windows of this process (Linux: the renderer owns them).
     Instantiator {
@@ -309,53 +317,10 @@ Window {
                     }
                 }
 
-                // Three dots, the universal "this is draggable".
-                Row {
-                    visible: dividerVisual.horizontal
+                GripDots {
                     anchors.centerIn: parent
-                    spacing: 0
-
-                    Repeater {
-                        model: 3
-
-                        delegate: Item {
-                            width: 2
-                            height: 10
-
-                            Rectangle {
-                                anchors.centerIn: parent
-                                width: 2
-                                height: 2
-                                radius: 1
-                                color: Theme.c.textMuted
-                                opacity: dividerVisual.hovered ? 0.0 : 0.7
-                            }
-                        }
-                    }
-                }
-
-                Column {
-                    visible: !dividerVisual.horizontal
-                    anchors.centerIn: parent
-                    spacing: 0
-
-                    Repeater {
-                        model: 3
-
-                        delegate: Item {
-                            width: 10
-                            height: 2
-
-                            Rectangle {
-                                anchors.centerIn: parent
-                                width: 2
-                                height: 2
-                                radius: 1
-                                color: Theme.c.textMuted
-                                opacity: dividerVisual.hovered ? 0.0 : 0.7
-                            }
-                        }
-                    }
+                    lying: dividerVisual.width > dividerVisual.height
+                    visible: !dividerVisual.hovered
                 }
             }
         }

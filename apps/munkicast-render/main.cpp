@@ -383,6 +383,8 @@ class Renderer {
         std::uint64_t sequence = 0, drawn = 0;
         bool visible = false;
         std::atomic<bool> active{false};
+        /// Asked for the planes a file was decoded to, which only the card can draw.
+        bool raw = false;
         std::unique_ptr<SourceWorker> worker;
         ~WorkerSession() { worker.reset(); }
     };
@@ -427,11 +429,20 @@ class Renderer {
     WorkerSession& worker_session(const ldoc::Source& source) {
         const auto id = source.id.to_string();
         auto existing = workers_.find(id);
+#ifdef __APPLE__
+        const bool raw = !cpu_ && !gpu_failed_ &&
+                         (source.type == "source.media" || source.type == "source.playlist");
+#else
+        constexpr bool raw = false;
+#endif
+        auto asked = source;
+        if (raw) asked.settings["worker.rawYuv"] = true;
         if (existing != workers_.end() &&
-            existing->second->source != source) {
-            if (lcomp::same_worker(existing->second->source, source)) {
+            (existing->second->source != source || existing->second->raw != raw)) {
+            if (existing->second->raw == raw &&
+                lcomp::same_worker(existing->second->source, source)) {
                 existing->second->source = source;
-                existing->second->worker->set_source(source);
+                existing->second->worker->set_source(asked);
             } else {
                 worker_held_.erase(id);
                 workers_.erase(existing);
@@ -440,8 +451,9 @@ class Renderer {
         if (!workers_.contains(id)) {
             auto session = std::make_unique<WorkerSession>();
             session->source = source;
+            session->raw = raw;
             auto* ptr = session.get();
-            session->worker = std::make_unique<SourceWorker>(source, [ptr](auto frame) {
+            session->worker = std::make_unique<SourceWorker>(asked, [ptr](auto frame) {
                 std::lock_guard lock(ptr->mu);
                 ptr->last = std::move(frame);
                 ++ptr->sequence;
@@ -453,7 +465,7 @@ class Renderer {
         return *workers_.at(id);
     }
 
-    lcomp::CapturedPicture worker_frame(const ldoc::Source& source) {
+    lcomp::CapturedPicture worker_frame(const ldoc::Source& source, bool gpu) {
         const auto id = source.id.to_string();
         auto& current = worker_session(source);
         current.active.store(true);
@@ -465,9 +477,9 @@ class Renderer {
             worker_held_.emplace(id, std::make_pair(session.last, session.sequence));
         }
         const auto& image = worker_held_.at(id).first;
-        if (!image) return {};
+        if (!image || (image->yuv && !gpu)) return {};
         return {image->width, image->height, image->bytes().data(), image->bytes().size(), nullptr,
-                false,        image};
+                false,        image,         image->yuv,            image->yuv_matrix};
     }
 
     struct VideoSession {
@@ -604,7 +616,7 @@ class Renderer {
     lcomp::CapturedPicture source_frame(const ldoc::Source& source, bool gpu) {
         if (source.type == "source.text" || source.type == "source.media" ||
             source.type == "source.slideshow" || source.type == "source.playlist" || source.type == "source.browser" || source.type == "source.graphic" || source.type == "source.blackmagic")
-            return worker_frame(source);
+            return worker_frame(source, gpu);
         if (source.type != "source.v4l2") {
             const bool window = source.type == "source.window" || source.type == "source.game";
             const auto cursor = source.settings.find("showCursor");

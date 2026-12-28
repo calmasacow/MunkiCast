@@ -334,6 +334,64 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
     }
     {
         const auto before = snapshot();
+        hands.drag(hands.on(pictures()[2].id), hands.on(pictures()[2].id) + QPointF(60 * width(), 0));
+        const auto apart = snapshot();
+        const auto gap = [&] { return int(pictures()[2].start - pictures()[1].end()); };
+        const auto carry = [&](double px) {
+            const QPointF at = hands.on(pictures()[2].id);
+            hands.drag(at, at - QPointF(gap() * width() - px, 0));
+        };
+        hands.toFrame(0);
+        for (const double px : {6.0, -6.0}) {
+            carry(px);
+            if (!report(gap() == 0 && sounds()[2].start == pictures()[2].start,
+                        "let go near another clip, a clip snaps to it"))
+                where();
+            back_to(apart);
+        }
+        // A trim finds what is above and below it, and the playhead, the same way.
+        const int mark = int(pictures()[1].end()) - 25;
+        hands.toFrame(mark);
+        const QPointF end = hands.on(pictures()[1].id, 1.0, 0.6) - QPointF(5, 0);
+        hands.drag(end, end - QPointF(25 * width() - 6, 0));
+        if (!report(int(pictures()[1].end()) == mark, "a trimmed end snaps to the playhead"))
+            where();
+        back_to(apart);
+        hands.toFrame(0);
+        // So does a clip on its way in from the pool, by whichever end is near something. Eight
+        // frames past a second: nowhere there is anything else to find.
+        const auto bring = [&](double frame) {
+            for (QQuickItem* row : hands.all(QStringLiteral("poolFileRow")))
+                if (row->property("path").toString() == red) {
+                    hands.drag(Hands::middle(row),
+                               QPointF(hands.on(pictures()[0].id, 0.0, 0.5).x() + frame * width(),
+                                       hands.on(pictures()[0].id).y()));
+                    return true;
+                }
+            return false;
+        };
+        const int whole = int(pictures()[0].duration);
+        const int second = int(pictures()[1].start);
+        const auto starts = [&](int frame) {
+            return std::ranges::any_of(pictures(), [&](const ldoc::Clip& c) {
+                return c.source == red.toStdString() && c.start == frame && c.duration == whole;
+            });
+        };
+        if (!report(bring(second + 5.0 / width()) && starts(second), "a clip from the pool snaps by its start"))
+            where();
+        back_to(apart);
+        const int far = int(pictures()[2].start);
+        if (!report(bring(far - whole - 5.0 / width()) && starts(far - whole), "and by its end"))
+            where();
+        back_to(apart);
+        hands.key(Qt::Key_N);
+        carry(6.0);
+        report(gap() > 0, "and with snapping off it stays where it was put");
+        hands.key(Qt::Key_N);
+        back_to(before);
+    }
+    {
+        const auto before = snapshot();
         hands.click(hands.on(pictures()[2].id));
         hands.key(Qt::Key_Period);
         const auto once = pictures()[2].start;

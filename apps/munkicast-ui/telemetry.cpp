@@ -20,8 +20,11 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 #endif
 #endif
 
@@ -298,16 +301,23 @@ void Telemetry::read_cpu() {
 /// recording is not CPU load, and counting iowait as busy would read 100% while the cores wait.
 void Telemetry::read_system_cpu() {
 #ifdef __APPLE__
-    host_cpu_load_info_data_t load{};
-    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    // One core at a time: the figure for all of them together is an old one if it was asked for
+    // not long before, by anybody.
+    processor_cpu_load_info_t load = nullptr;
+    natural_t cores = 0;
+    mach_msg_type_number_t count = 0;
     const auto host = mach_host_self();
-    const auto status = host_statistics(host, HOST_CPU_LOAD_INFO,
-        reinterpret_cast<host_info_t>(&load), &count);
+    const auto status = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cores,
+        reinterpret_cast<processor_info_array_t*>(&load), &count);
     mach_port_deallocate(mach_task_self(), host);
     if (status != KERN_SUCCESS) return;
     std::uint64_t total = 0;
-    for (const auto ticks : load.cpu_ticks) total += ticks;
-    const std::uint64_t idle = load.cpu_ticks[CPU_STATE_IDLE];
+    std::uint64_t idle = 0;
+    for (natural_t i = 0; i < cores; ++i) {
+        for (const auto ticks : load[i].cpu_ticks) total += ticks;
+        idle += load[i].cpu_ticks[CPU_STATE_IDLE];
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(load), count * sizeof(integer_t));
 #else
     QFile stat{QStringLiteral("/proc/stat")};
     if (!stat.open(QIODevice::ReadOnly))
@@ -392,6 +402,54 @@ void Telemetry::read_disk() {
 
 #endif
 
+#ifdef __APPLE__
+void Telemetry::read_gpu() {
+    // What the graphics driver tells Activity Monitor. There is no figure for the encoder.
+    gpu_ok_ = false;
+    io_iterator_t cards = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &cards) !=
+        KERN_SUCCESS)
+        return;
+    while (const io_registry_entry_t card = IOIteratorNext(cards)) {
+        const auto held = [card](CFStringRef key) {
+            return IORegistryEntryCreateCFProperty(card, key, kCFAllocatorDefault, 0);
+        };
+        if (const CFTypeRef model = held(CFSTR("model"))) {
+            if (CFGetTypeID(model) == CFStringGetTypeID())
+                gpu_name_ = QString::fromCFString(static_cast<CFStringRef>(model));
+            CFRelease(model);
+        }
+        if (const CFTypeRef figures = held(CFSTR("PerformanceStatistics"))) {
+            const auto number = [figures](CFStringRef key) -> std::int64_t {
+                std::int64_t value = -1;
+                if (CFGetTypeID(figures) == CFDictionaryGetTypeID())
+                    if (const auto n = static_cast<CFNumberRef>(
+                            CFDictionaryGetValue(static_cast<CFDictionaryRef>(figures), key)))
+                        CFNumberGetValue(n, kCFNumberSInt64Type, &value);
+                return value;
+            };
+            const auto load = number(CFSTR("Device Utilization %"));
+            if (load >= 0) {
+                // The busiest, on a Mac with two.
+                gpu_percent_ = std::max(gpu_ok_ ? gpu_percent_ : 0.0, std::min(100.0, double(load)));
+                gpu_ok_ = true;
+            }
+            // Shared with the processor, so what there is of it is all the memory there is.
+            std::uint64_t all = 0;
+            std::size_t size = sizeof(all);
+            const auto used = number(CFSTR("In use system memory"));
+            if (used >= 0 && sysctlbyname("hw.memsize", &all, &size, nullptr, 0) == 0) {
+                vram_used_ = static_cast<std::uint64_t>(used);
+                vram_total_ = all;
+            }
+            CFRelease(figures);
+        }
+        IOObjectRelease(card);
+    }
+    IOObjectRelease(cards);
+    gpu_note_ = gpu_ok_ ? QString{} : QStringLiteral("macOS did not say how busy the GPU is.");
+}
+#else
 void Telemetry::read_gpu() {
     gpu_ok_ = encoder_ok_ = false;
     gpu_percent_ = encoder_percent_ = 0;
@@ -422,5 +480,6 @@ void Telemetry::read_gpu() {
         encoder_ok_ = true;
     }
 }
+#endif
 
 } // namespace munkicast::ui

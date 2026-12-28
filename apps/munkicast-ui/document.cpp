@@ -24,6 +24,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QTransform>
 #include <QUrl>
 #include <algorithm>
@@ -37,6 +38,7 @@
 #include <lcomp/countdown.hpp>
 #include <lcomp/filters.hpp>
 #include <lcore/log.hpp>
+#include <lcut/media.hpp>
 #include <set>
 #include <span>
 #include <unordered_set>
@@ -3966,8 +3968,7 @@ QVariantList Document::destinationKinds() const {
 }
 
 QVariantList Document::codecs() const {
-    // Deliberately not a capability list. What a machine can actually encode is `munkicast probe`'s
-    // question and is answered at run time per device; this is only what the document may say.
+    // What a document may say, not what this machine can do: that is `encoders`.
     struct Entry {
         const char* codec;
         const char* impl;
@@ -3998,6 +3999,57 @@ QVariantList Document::codecs() const {
         out.append(m);
     }
     return out;
+}
+
+namespace {
+/// What FFmpeg calls it. The same names `lencode` opens.
+QString ffmpeg_encoder(const QVariantMap& entry) {
+    const QString codec = entry.value("codec").toString();
+    const QString implementation = entry.value("implementation").toString();
+    return implementation == "x264"              ? QStringLiteral("libx264")
+           : implementation == "svt-av1"         ? QStringLiteral("libsvtav1")
+           : implementation == "mediafoundation" ? QStringLiteral("h264_mf")
+                                                 : codec + '_' + implementation;
+}
+} // namespace
+
+QVariantList Document::encoders() const {
+    static QVariantList works;
+    static bool asked = false;
+    if (asked)
+        return works;
+    asked = true;
+    // Opening each takes a moment, and longer the first time a driver is loaded, so the page
+    // starts with the one that needs no hardware and the rest arrive.
+    for (const QVariant& entry : codecs())
+        if (const auto kind = entry.toMap().value("implementation").toString();
+            kind == "x264" || kind == "mediafoundation")
+            works.append(entry);
+#ifndef _WIN32
+    QThreadPool::globalInstance()->start([all = codecs(), self = QPointer(this)] {
+        QVariantList found;
+        for (const QVariant& entry : all)
+            if (lcut::encodes(ffmpeg_encoder(entry.toMap()).toStdString()))
+                found.append(entry);
+        QMetaObject::invokeMethod(
+            qApp,
+            [found, self] {
+                works = found;
+                if (self)
+                    emit const_cast<Document*>(self.data())->encodersChanged();
+            },
+            Qt::QueuedConnection);
+    });
+#endif
+    return works;
+}
+
+QString Document::encoderTitle(const QString& codec, const QString& implementation) const {
+    for (const QVariant& entry : codecs())
+        if (const auto e = entry.toMap();
+            e.value("codec") == codec && e.value("implementation") == implementation)
+            return e.value("title").toString();
+    return codec + '/' + implementation;
 }
 
 QVariantMap Document::stingerSettings(const QString& deckId) const {

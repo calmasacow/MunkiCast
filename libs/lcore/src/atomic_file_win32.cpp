@@ -123,8 +123,17 @@ std::expected<void, std::string> write_atomic(const std::filesystem::path& path,
     // leave the old name delete-pending until readers close, rejecting the next replacement.
     // ponytail: Windows 10 1709+ local filesystem; qualify network filesystems separately.
     if (!::SetFileInformationByHandle(file.get(), FileRenameInfoEx, rename,
-                                      static_cast<DWORD>(storage.size())))
-        return fail(why("replace destination"));
+                                      static_cast<DWORD>(storage.size()))) {
+        const DWORD error = ::GetLastError();
+        if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED &&
+            error != ERROR_INVALID_FUNCTION)
+            return fail(why("replace destination", error));
+        // exFAT has no POSIX rename. Conventional rename may refuse an open destination.
+        rename->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS;
+        if (!::SetFileInformationByHandle(file.get(), FileRenameInfo, rename,
+                                          static_cast<DWORD>(storage.size())))
+            return fail(why("replace destination"));
+    }
     if (!::FlushFileBuffers(file.get()))
         return std::unexpected(why("destination replaced; flush failed"));
     if (!file.close())

@@ -16,10 +16,12 @@
 
 namespace {
 struct Directory {
-    std::filesystem::path path = std::filesystem::temp_directory_path() /
-                                 ("munkicast-atomic-" + lc::Ulid::generate().to_string());
+    std::filesystem::path path;
 
-    Directory() { std::filesystem::create_directory(path); }
+    explicit Directory(const std::filesystem::path& root = std::filesystem::temp_directory_path())
+        : path(root / ("munkicast-atomic-" + lc::Ulid::generate().to_string())) {
+        std::filesystem::create_directory(path);
+    }
 
     ~Directory() {
         std::error_code ec;
@@ -145,6 +147,24 @@ LTEST_CASE(sharing_violation_preserves_the_old_file) {
     ::CloseHandle(reader);
     CHECK(!result.has_value());
     CHECK_EQ(*lc::read_file(target), "original");
+    CHECK_EQ(std::distance(std::filesystem::directory_iterator{dir.path},
+                           std::filesystem::directory_iterator{}),
+             1);
+}
+
+LTEST_CASE(replacement_on_the_build_filesystem_preserves_a_locked_destination) {
+    Directory dir(std::filesystem::current_path());
+    const auto target = dir.path / "project.json";
+    REQUIRE(lc::write_atomic(target, "original").has_value());
+    const HANDLE reader = ::CreateFileW(target.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(reader != INVALID_HANDLE_VALUE);
+    const auto locked = lc::write_atomic(target, "replacement");
+    ::CloseHandle(reader);
+    CHECK(!locked.has_value());
+    CHECK_EQ(*lc::read_file(target), "original");
+    REQUIRE(lc::write_atomic(target, "replacement").has_value());
+    CHECK_EQ(*lc::read_file(target), "replacement");
     CHECK_EQ(std::distance(std::filesystem::directory_iterator{dir.path},
                            std::filesystem::directory_iterator{}),
              1);

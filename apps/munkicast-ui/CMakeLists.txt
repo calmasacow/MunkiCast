@@ -150,6 +150,7 @@ qt_add_qml_module(munkicast-ui
         qml/CacheProgressDialog.qml
         qml/CacheStateDialog.qml
         qml/CanvasPanel.qml
+        qml/CanvasRateField.qml
         qml/ChainIcon.qml
         qml/BroadcastBar.qml
         qml/EncodeView.qml
@@ -188,7 +189,9 @@ qt_add_qml_module(munkicast-ui
         qml/MediaTopBar.qml
         qml/MediaCopyDialog.qml
         qml/SmartBinDialog.qml
+        qml/GripDots.qml
         qml/NamePrompt.qml
+        qml/NoProjectDialog.qml
         qml/Stars.qml
         qml/MediaPlayerPanel.qml
         qml/MediaTablePanel.qml
@@ -291,7 +294,7 @@ if(WIN32)
 elseif(APPLE)
     target_sources(munkicast-ui PRIVATE sharedpicture_metal.mm)
     set_source_files_properties(sharedpicture_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(munkicast-ui PRIVATE "-framework Metal")
+    target_link_libraries(munkicast-ui PRIVATE "-framework Metal" "-framework IOKit" "-framework CoreFoundation")
 else()
     find_package(Vulkan REQUIRED)
     target_sources(munkicast-ui PRIVATE sharedpicture_vulkan.cpp)

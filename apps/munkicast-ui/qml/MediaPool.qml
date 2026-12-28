@@ -201,7 +201,7 @@ Item {
         const kind = !bin ? "" : bin.kind || (bin.system ? "system" : "bin");
         const own = kind === "bin";
         const rows = [
-            {text: own ? qsTr("New Bin Inside…") : qsTr("New Bin…"),
+            {text: own ? qsTr("New Bin Inside…") : qsTr("New Bin…"), enabled: Media.hasProject,
              action: function() { panel.makeBin(own ? bin.id : "", false); }},
             {text: qsTr("New Smart Bin…"), enabled: Media.hasProject,
              action: function() { smart.open(""); }},
@@ -244,6 +244,19 @@ Item {
         rows.push({text: qsTr("Redo in Media Pool"), enabled: Media.canRedo,
                    action: () => Media.redo()});
         poolMenu.popup(at.x, at.y, rows);
+    }
+
+    /// What small copies are made as from now on. Ones there already are used until made again.
+    function proxyRows() {
+        const kind = (text, format) => ({text: text, checked: Media.proxyFormat === format,
+                                         action: () => Media.proxyFormat = format});
+        const size = (text, height) => ({text: text, checked: Media.proxyHeight === height,
+                                         action: () => Media.proxyHeight = height});
+        return [kind(qsTr("H.264 (smallest)"), "h264"),
+                kind(qsTr("ProRes 422 Proxy (smoothest to edit)"), "prores"),
+                {separator: true},
+                size(qsTr("540 lines"), 540), size(qsTr("720 lines"), 720),
+                size(qsTr("1080 lines"), 1080), size(qsTr("Full size"), 0)];
     }
 
     function findMissing() {
@@ -293,6 +306,7 @@ Item {
              enabled: many || !!one.sound,
              action: () => one.sound && !many ? Media.unsyncSound() : Media.syncSound()},
             {text: qsTr("Make Proxies"), action: () => Media.makeProxies()},
+            {text: qsTr("Proxy Settings"), children: panel.proxyRows()},
             {text: qsTr("Export As"), children: Media.presets.map(p => ({
                 text: p, action: () => Media.enqueuePicked(p)}))},
             {separator: true},
@@ -692,6 +706,10 @@ Item {
             anchors { right: parent.right; top: parent.top; bottom: parent.bottom }
             width: 1
             color: Theme.c.border
+        }
+        GripDots {
+            anchors { right: parent.right; rightMargin: 2; verticalCenter: parent.verticalCenter }
+            lying: false
         }
         MouseArea {
             anchors { right: parent.right; top: parent.top; bottom: parent.bottom }
@@ -1427,11 +1445,13 @@ Item {
         horizontalAlignment: Text.AlignHCenter
         visible: panel.inside.length === 0 && Media.count === 0
         wrapMode: Text.WordWrap
-        text: !Media.hasProject ? qsTr("Open a project to see its media.")
+        text: !Media.hasProject ? qsTr("No Project")
             : panel.searching ? qsTr("Nothing here matches that")
             : panel.place.kind === "stock" || panel.place.kind === "smart" ? qsTr("Nothing fits this bin yet")
             : qsTr("No clips in this bin. Drag some in, or right-click to import.")
-        font.pixelSize: 11
+        // With nothing open this is a mark on the page, not a message about a bin.
+        font.pixelSize: Media.hasProject ? 11 : 22
+        opacity: Media.hasProject ? 1 : 0.4
         color: Theme.c.textMuted
     }
 
@@ -1466,6 +1486,16 @@ Item {
                 checked: Media.proxies
                 onToggled: Media.proxies = !Media.proxies
             }
+            EditButton {
+                id: proxySettings
+                objectName: "proxySettings"
+                icon: "more"; iconSize: 12
+                tip: qsTr("Proxy settings: format and size")
+                onClicked: {
+                    const at = proxySettings.mapToItem(poolMenu, 0, 0);
+                    poolMenu.popup(at.x, at.y, panel.proxyRows());
+                }
+            }
             CheckLabel {
                 objectName: "autoAdvance"
                 text: qsTr("Next clip after rating")
@@ -1495,7 +1525,7 @@ Item {
             icon: "plus"; iconSize: 12
             tip: qsTr("New timeline")
             objectName: "newTimelineButton"
-            onClicked: newTimeline.open()
+            onClicked: Media.hasProject ? newTimeline.open() : Media.asked("project")
         }
     }
 

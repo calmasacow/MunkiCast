@@ -190,7 +190,10 @@ int main(int argc, char** argv) {
                          [] { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false); });
         main_loop.start(5);
     }
-    qputenv("PATH", QCoreApplication::applicationDirPath().toUtf8() + ":" + qgetenv("PATH"));
+    // Opened from the Finder there is no more of a PATH than the system's own, and the ffmpeg that
+    // exports are made with is Homebrew's unless one came in the bundle.
+    qputenv("PATH", QCoreApplication::applicationDirPath().toUtf8() + ":" + qgetenv("PATH") +
+                        ":/opt/homebrew/bin:/usr/local/bin");
 #endif
     QGuiApplication::setApplicationName(QStringLiteral("munkicast"));
     QGuiApplication::setOrganizationName(QStringLiteral("MunkiCast"));
@@ -3493,6 +3496,46 @@ int main(int argc, char** argv) {
                                edges->property("height").toReal() > 0,
                            "and has room to draw them in");
 
+                }
+                if (view && props) {
+                    const QString canvas = document.canvasIds().front();
+                    const QSize was = document.canvasSizeOf(canvas);
+                    view->setProperty("selectedKind", QStringLiteral("canvas"));
+                    view->setProperty("selectedId", canvas);
+                    settle();
+                    auto* size = props->findChild<QQuickItem*>(QStringLiteral("canvasResolution"));
+                    auto* rate = props->findChild<QQuickItem*>(QStringLiteral("canvasRate"));
+                    report(size && rate && size->isVisible() && rate->isVisible() &&
+                               size->property("value").toString() ==
+                                   QStringLiteral("%1x%2").arg(was.width()).arg(was.height()),
+                           "a canvas picked on the encoder flow shows its properties");
+                    if (size && rate) {
+                        QMetaObject::invokeMethod(size, "committed", Q_ARG(QString, QStringLiteral("2560x1440")));
+                        QMetaObject::invokeMethod(rate, "committed", Q_ARG(QString, QStringLiteral("30/1")));
+                        settle();
+                        report(document.canvasSizeOf(canvas) == QSize(2560, 1440) &&
+                                   document.canvasFpsOf(canvas) == 30.0 &&
+                                   size->property("value").toString() == QLatin1String("2560x1440"),
+                               "and they can be changed there");
+                        document.undo();
+                        document.undo();
+                        settle();
+                    }
+                    QElapsedTimer waited;
+                    waited.start();
+                    const auto offers = [&](const char* implementation) {
+                        for (const QVariant& e : document.encoders())
+                            if (e.toMap().value("implementation").toString() == QLatin1String(implementation))
+                                return true;
+                        return false;
+                    };
+                    // SVT-AV1 comes last of what is asked about, and is in every FFmpeg we build with.
+                    while (!offers("svt-av1") && waited.elapsed() < 15000)
+                        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    report(offers("x264") && !offers("vaapi") && document.encoders().size() < document.codecs().size(),
+                           "only encoders that open on this computer are offered");
+                    for (const QVariant& e : document.encoders())
+                        std::fprintf(stderr, "       %s\n", qPrintable(e.toMap().value("title").toString()));
                 }
                 if (view && props && !document.projectForBindings().encodes.empty()) {
                     const auto original = document.projectForBindings().encodes.front();

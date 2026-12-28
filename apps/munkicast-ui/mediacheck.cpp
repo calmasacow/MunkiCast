@@ -10,6 +10,7 @@
 #include "editcheck.hpp"
 #include "media.hpp"
 #include "storage.hpp"
+#include <lcut/media.hpp>
 #include "workspace.hpp"
 
 #include <QCryptographicHash>
@@ -179,6 +180,25 @@ int check_media_page(QQmlEngine& engine, QQuickWindow& window, const QString& sh
     const QString card = home.path() + QStringLiteral("/CARD");
     QDir().mkpath(card + QStringLiteral("/DCIM/100 A"));
     QDir().mkpath(card + QStringLiteral("/DCIM/101"));
+    std::fprintf(stderr, "media page: no project\n");
+    workspace->showWorkspace(QStringLiteral("Edit"));
+    hands.wait(300);
+    report(!media->hasProject() && media->tree().isEmpty() && media->bins().isEmpty() &&
+               hands.all(QStringLiteral("poolPlace")).isEmpty() && hands.all(QStringLiteral("binTile")).isEmpty(),
+           "with no project open there are no bins");
+    hands.click(QStringLiteral("newTimelineButton"));
+    report(hands.one(QStringLiteral("noProjectDialog")) && !hands.one(QStringLiteral("timelineDialog")) &&
+               hands.one(QStringLiteral("noProjectOpen")),
+           "and New Timeline says so instead of asking for a timeline");
+    picture("media-no-project");
+    hands.click(QStringLiteral("noProjectNew"));
+    report(!hands.one(QStringLiteral("noProjectDialog")) && hands.one(QStringLiteral("projectDialog")),
+           "New Project there goes on to the project's dialog");
+    hands.key(Qt::Key_Escape);
+    hands.click(QStringLiteral("newTimelineButton"));
+    hands.click(QStringLiteral("noProjectCancel"));
+    report(!hands.one(QStringLiteral("noProjectDialog")) && !hands.one(QStringLiteral("projectDialog")),
+           "and Cancel goes back");
     report(document->createProject(project, QStringLiteral("Media Check")), "a project can be made");
     const QString clips = project + QStringLiteral("/Clips/");
     // Somebody talking, as a camera across the room heard it and as a recorder beside them did:
@@ -512,6 +532,17 @@ int check_media_page(QQmlEngine& engine, QQuickWindow& window, const QString& sh
     report(hands.until([&] { return media->playPath(three) != three; }, 20000) &&
                QFileInfo(media->playPath(three)).size() > 0,
            "a small copy is made and played in its place");
+    const QString first = media->playPath(three);
+    media->setProxyFormat(QStringLiteral("prores"));
+    media->setProxyHeight(720);
+    media->makeProxies();
+    report(hands.until([&] { return media->playPath(three).endsWith(QLatin1String(".mov")); }, 20000) &&
+               lcut::probe(media->playPath(three).toStdString()).codec == "prores" &&
+               !QFileInfo::exists(first),
+           "one made again as ProRes takes its place");
+    const auto queued = media->queue().size();
+    media->makeProxies();
+    report(media->queue().size() == queued, "and is not made twice");
     media->setProxies(false);
     report(media->playPath(three) == three, "until they are switched off");
 

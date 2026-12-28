@@ -8,11 +8,15 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <lcomp/composite.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
 
@@ -26,12 +30,17 @@ class AlphaVideo {
     AVPacket* packet_ = nullptr;
     AVFrame* frame_ = nullptr;
     SwsContext* convert_ = nullptr;
+    int converts_ = -1;
     int stream_ = -1;
     bool draining_ = false, paused_ = false;
     QTimer timer_;
     std::function<qint64()> position_;
     double speed_ = 1;
     QImage pending_;
+    /// Instead of `pending_`: planes as they were decoded, for a renderer that turns them into
+    /// colours on the card.
+    std::optional<lcomp::Picture> pending_planes_;
+    std::function<void(lcomp::Picture)> publish_planes_;
     qint64 due_ = 0;
     qint64 end_ = 0;
     std::function<void(const QImage&)> publish_;
@@ -66,15 +75,84 @@ class AlphaVideo {
         return static_cast<qint64>(static_cast<double>(position_()) / speed_);
     }
 
+    /// The card's decoder where it has one for the file, and NV12 out of it for all but the files
+    /// with a colour to every pixel. What is composited here goes out as NV12 in any case.
+    static AVPixelFormat on_card(AVCodecContext* c, const AVPixelFormat* offered) {
+        const auto* own = av_pix_fmt_desc_get(c->sw_pix_fmt);
+        for (const auto* f = offered; *f != AV_PIX_FMT_NONE; ++f) {
+            if (*f != AV_PIX_FMT_VIDEOTOOLBOX) continue;
+            if (own && own->log2_chroma_w == 1 && !(own->flags & AV_PIX_FMT_FLAG_ALPHA) &&
+                c->colorspace != AVCOL_SPC_BT2020_NCL && c->colorspace != AVCOL_SPC_BT2020_CL) {
+                av_buffer_unref(&c->hw_frames_ctx);
+                if (AVBufferRef* made = av_hwframe_ctx_alloc(c->hw_device_ctx)) {
+                    auto* frames = reinterpret_cast<AVHWFramesContext*>(made->data);
+                    frames->format = *f;
+                    frames->sw_format = AV_PIX_FMT_NV12;
+                    frames->width = c->coded_width;
+                    frames->height = c->coded_height;
+                    if (av_hwframe_ctx_init(made) >= 0) c->hw_frames_ctx = made;
+                    else av_buffer_unref(&made);
+                }
+            }
+            return *f;
+        }
+        return avcodec_default_get_format(c, offered);
+    }
+
+    /// The frame in hand, brought out of the card's memory. As planes when there is somebody to
+    /// take them, and otherwise for swscale.
+    void bring_back() {
+        if (!frame_->hw_frames_ctx) return;
+        AVFrame* here = av_frame_alloc();
+        // Looked at where it is, which with the processor's own memory costs nothing.
+        if (!here || av_hwframe_map(here, frame_, AV_HWFRAME_MAP_READ) < 0 ||
+            av_frame_copy_props(here, frame_) < 0) {
+            av_frame_free(&here);
+            throw std::runtime_error("decoded video could not be read back");
+        }
+        av_frame_unref(frame_);
+        av_frame_move_ref(frame_, here);
+        av_frame_free(&here);
+    }
+
+    /// One that does not say which matrix it was made with is taken to be what its size says.
+    bool hd() const {
+        return frame_->colorspace == AVCOL_SPC_BT709 ||
+               (frame_->colorspace == AVCOL_SPC_UNSPECIFIED && frame_->height >= 720);
+    }
+
+    std::optional<lcomp::Picture> planes() const {
+        const int w = frame_->width, h = frame_->height;
+        if (!publish_planes_ || frame_->format != AV_PIX_FMT_NV12 || w % 2 || h % 2)
+            return std::nullopt;
+        const auto row = static_cast<std::size_t>(w);
+        auto held = std::make_shared<std::vector<std::uint8_t>>(row * static_cast<std::size_t>(h) * 3 / 2);
+        auto* to = held->data();
+        for (int plane = 0; plane < 2; ++plane)
+            for (int y = 0; y < (plane ? h / 2 : h); ++y, to += row)
+                std::memcpy(to, frame_->data[plane] + std::ptrdiff_t(y) * frame_->linesize[plane], row);
+        lcomp::Picture out;
+        out.width = w;
+        out.height = h;
+        out.stride = static_cast<std::uint32_t>(w);
+        out.status = lcomp::PictureStatus::Complete;
+        out.yuv = 3;
+        out.yuv_matrix = static_cast<std::uint8_t>((hd() ? 1 : 0) |
+                                                   (frame_->color_range == AVCOL_RANGE_JPEG ? 2 : 0));
+        out.borrowed = held->data();
+        out.owner = std::move(held);
+        return out;
+    }
+
     void tick() {
         try {
-            if (!pending_.isNull()) {
+            if (!pending_.isNull() || pending_planes_) {
                 if (position() < due_) {
                     timer_.start(static_cast<int>(std::min<qint64>(due_ - position(), 1000)));
                     return;
                 }
-                publish_(pending_);
-                pending_ = {};
+                if (pending_planes_) publish_planes_(*std::exchange(pending_planes_, std::nullopt));
+                else publish_(std::exchange(pending_, {}));
                 if (paused_) return;
             }
             for (int tries = 0; tries < 64; ++tries) {
@@ -84,15 +162,31 @@ class AlphaVideo {
                     if (w < 1 || h < 1 || w > 8192 || h > 8192 ||
                         static_cast<std::int64_t>(w) * h * 4 > 128 * 1024 * 1024)
                         throw std::runtime_error("alpha video dimensions exceed image budget");
+                    bring_back();
+                    pending_planes_ = planes();
+                    if (!pending_planes_) {
                     // swscale SIMD writes whole pixel blocks; keep row ends inside the allocation.
                     QImage converted((w + 15) & ~15, h, QImage::Format_RGBA8888);
                     if (converted.isNull())
                         throw std::runtime_error("alpha video allocation failed");
+                    const auto* before = convert_;
                     convert_ = sws_getCachedContext(
                         convert_, w, h, static_cast<AVPixelFormat>(frame_->format), w, h,
                         AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
                     if (!convert_)
                         throw std::runtime_error("alpha video conversion unavailable");
+                    // Left to itself swscale takes every file for standard definition.
+                    const bool wide = frame_->colorspace == AVCOL_SPC_BT2020_NCL ||
+                                      frame_->colorspace == AVCOL_SPC_BT2020_CL;
+                    const bool full = frame_->color_range == AVCOL_RANGE_JPEG;
+                    if (const int said = (wide ? 4 : hd() ? 2 : 0) | (full ? 1 : 0);
+                        said != converts_ || convert_ != before) {
+                        const int* matrix = sws_getCoefficients(wide   ? SWS_CS_BT2020
+                                                                : hd() ? SWS_CS_ITU709
+                                                                       : SWS_CS_ITU601);
+                        sws_setColorspaceDetails(convert_, matrix, full, matrix, 1, 0, 1 << 16, 1 << 16);
+                        converts_ = said;
+                    }
                     uint8_t* dst[] = {converted.bits()};
                     int stride[] = {static_cast<int>(converted.bytesPerLine())};
                     if (sws_scale(convert_, frame_->data, frame_->linesize, 0, h, dst, stride) != h)
@@ -115,6 +209,7 @@ class AlphaVideo {
                     pending_ = converted.width() == w ? converted : converted.copy(0, 0, w, h);
                     if (pending_.isNull())
                         throw std::runtime_error("alpha video allocation failed");
+                    }
                     const auto* stream = input_->streams[stream_];
                     const auto start =
                         stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
@@ -206,7 +301,7 @@ class AlphaVideo {
         avio_context_free(&io_);
     }
 
-    bool open(const QString& path, bool alpha_only = true) {
+    bool open(const QString& path, bool alpha_only = true, bool card = false) {
         // ponytail: whole-file read up to 64 MB; longer clips still stream from disk.
         if (QFile file(path); file.size() > 0 && file.size() <= 64 * 1024 * 1024 &&
                               file.open(QIODevice::ReadOnly)) {
@@ -250,6 +345,10 @@ class AlphaVideo {
             throw std::runtime_error("alpha video decoder allocation failed");
         decoder_->thread_count = separate_alpha ? 1 : 2;
         decoder_->max_pixels = 128 * 1024 * 1024 / 4;
+        if (card && !has_alpha &&
+            av_hwdevice_ctx_create(&decoder_->hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr,
+                                   nullptr, 0) >= 0)
+            decoder_->get_format = on_card;
         if (avcodec_open2(decoder_, implementation, nullptr) < 0)
             throw std::runtime_error("alpha video decoder could not open");
         if (separate_alpha) {
@@ -284,6 +383,7 @@ class AlphaVideo {
             av_frame_unref(alpha_frame_);
         }
         pending_ = {};
+        pending_planes_.reset();
         draining_ = false;
         due_ = end_ = 0;
         timer_.start(0);
@@ -294,7 +394,9 @@ class AlphaVideo {
     }
 
     void start(double speed, std::function<qint64()> position,
-               std::function<void(const QImage&)> publish, std::function<void()> finished) {
+               std::function<void(const QImage&)> publish, std::function<void()> finished,
+               std::function<void(lcomp::Picture)> publish_planes = {}) {
+        publish_planes_ = std::move(publish_planes);
         speed_ = speed;
         publish_ = std::move(publish);
         finished_ = std::move(finished);

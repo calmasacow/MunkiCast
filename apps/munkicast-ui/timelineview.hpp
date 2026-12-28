@@ -159,6 +159,8 @@ private:
     [[nodiscard]] static double heightOf(const ldoc::Track& track);
     /// The nearest thing worth lining up with, or the frame itself. `moving` are the clips
     /// that are on the move, which nothing lines up with.
+    /// Where a thing `length` long goes when it is let go at `x`.
+    [[nodiscard]] ldoc::Frame dropFrame(double x, ldoc::Frame length);
     [[nodiscard]] ldoc::Frame snapped(double frame, const std::vector<ldoc::Id>& moving,
                                       bool playhead = true);
     void setCursorFor(const Hit& hit, Qt::KeyboardModifiers modifiers);
