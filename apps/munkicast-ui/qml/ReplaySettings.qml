@@ -7,6 +7,8 @@ import MunkiCast
 Column {
     id: settings
     required property string outputId
+    /// The panel's own, so these fields line up with the ones around them.
+    required property int labelWidth
     property var destination: ({})
     spacing: 6
     function refresh() { destination = Document.outputEncoderSettings(outputId); }
@@ -16,7 +18,8 @@ Column {
 
     CheckLabel {
         objectName: "enableReplayBuffer"
-        width: parent.width
+        x: settings.labelWidth + 4
+        width: parent.width - x
         text: qsTr("Enable Replay Buffer")
         checked: !!settings.destination.enabled
         enabled: !Preview.outputPending && !Preview.replaySaving
@@ -26,7 +29,7 @@ Column {
         objectName: "replaySeconds"
         width: parent.width
         label: qsTr("Maximum Replay Time")
-        labelWidth: 145
+        labelWidth: settings.labelWidth
         value: settings.destination.replaySeconds || 20
         decimals: 0
         minimum: 1
@@ -41,7 +44,7 @@ Column {
         objectName: "replayMemoryMB"
         width: parent.width
         label: qsTr("Maximum Memory")
-        labelWidth: 145
+        labelWidth: settings.labelWidth
         value: settings.destination.replayMemoryMB || 512
         decimals: 0
         minimum: 1
@@ -53,7 +56,8 @@ Column {
             settings.destination.replaySeconds || 20, value)
     }
     Text {
-        width: parent.width
+        x: settings.labelWidth + 4
+        width: parent.width - x
         text: Preview.replayActive
             ? qsTr("Buffered %1s · %2MB").arg(Math.floor(Preview.replayDurationMs / 1000))
                 .arg((Preview.replayBytes / 1048576).toFixed(1))

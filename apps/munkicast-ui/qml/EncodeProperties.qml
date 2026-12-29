@@ -19,6 +19,11 @@ Item {
     required property string selectedKind
     required property string selectedId
 
+    /// Where the fields start: past their labels. Buttons, checkboxes and notes start there too,
+    /// so the panel is one column of names and one of things to change.
+    readonly property int labelWidth: 150
+    readonly property int fieldX: labelWidth + 4
+
     property var encode: ({})
     property var audio: ({})
     property string destinationName: ""
@@ -239,29 +244,30 @@ Item {
                     objectName: "savedEncoderPreset"
                     width: parent.width
                     label: qsTr("Saved preset")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: [""].concat(Document.encoderPresetNames)
                     choiceLabels: ({"": qsTr("Choose a preset")})
                     value: panel.chosenPreset
                     onCommitted: value => panel.chosenPreset = value
                 }
                 Row {
+                    x: panel.fieldX
                     spacing: 6
                     DialogButton {
                         objectName: "applyEncoderPreset"
-                        text: qsTr("Apply preset")
+                        text: qsTr("Apply")
                         enabled: panel.chosenPreset !== ""
                         onClicked: Document.applyEncoderPreset(panel.selectedId, panel.chosenPreset)
                     }
                     DialogButton {
                         objectName: "replaceEncoderPreset"
-                        text: qsTr("Replace selected")
+                        text: qsTr("Replace")
                         enabled: panel.chosenPreset !== "" && panel.chosenPreset !== "Default 16:9" && panel.chosenPreset !== "Default 9:16"
                         onClicked: Document.saveEncoderPreset(panel.selectedId, panel.chosenPreset, true)
                     }
                     DialogButton {
                         objectName: "removeEncoderPreset"
-                        text: qsTr("Delete preset")
+                        text: qsTr("Delete")
                         enabled: panel.chosenPreset !== "" && panel.chosenPreset !== "Default 16:9" && panel.chosenPreset !== "Default 9:16"
                         onClicked: {
                             if (Document.removeEncoderPreset(panel.chosenPreset)) panel.chosenPreset = "";
@@ -273,12 +279,13 @@ Item {
                     objectName: "newEncoderPresetName"
                     width: parent.width
                     label: qsTr("New preset name")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     value: panel.newPresetName
                     commitOnEdit: true
                     onCommitted: value => panel.newPresetName = value
                 }
                 DialogButton {
+                    x: panel.fieldX
                     objectName: "saveEncoderPreset"
                     text: qsTr("Save as new preset")
                     enabled: panel.newPresetName.trim().length > 0
@@ -294,7 +301,7 @@ Item {
                     objectName: "encodeCanvasInput"
                     width: parent.width
                     label: qsTr("Canvas")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: panel.canvasIds
                     choiceLabels: panel.canvasLabels
                     value: panel.videoCanvasId
@@ -305,7 +312,7 @@ Item {
                     objectName: "encodeVideoEncoder"
                     width: parent.width
                     label: qsTr("Video Encoder")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     readonly property string title: Document.encoderTitle(panel.encode.codec || "",
                                                                           panel.implementation)
                     readonly property bool here: Document.encoders.some(c => c.title === title)
@@ -321,7 +328,7 @@ Item {
                     objectName: "encodeRescale"
                     width: parent.width
                     label: qsTr("Rescale Output")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: ["disabled", "bilinear", "bicubic", "lanczos"]
                     choiceLabels: ({"disabled": qsTr("Disabled"), "bilinear": qsTr("Bilinear"),
                                     "bicubic": qsTr("Bicubic"), "lanczos": qsTr("Lanczos")})
@@ -336,7 +343,7 @@ Item {
                     objectName: "encodeResolution"
                     width: parent.width
                     label: qsTr("Resolution")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     enabled: panel.rescaled
                     choices: {
                         const sizes = ["3840x2160", "2560x1440", "1920x1080", "1600x900", "1280x720",
@@ -359,30 +366,29 @@ Item {
                     }
                 }
 
-                Row {
+                NumberField {
                     width: parent.width
-                    spacing: 8
                     visible: panel.rescaled && panel.customResolution
-                    NumberField {
-                        width: (parent.width - 8) / 2
-                        label: qsTr("Width")
-                        decimals: 0
-                        minimum: 2
-                        maximum: 16384
-                        value: panel.encode.width || 0
-                        onCommitted: value => Document.setEncodeRescale(panel.selectedId,
-                            Math.round(value), panel.encode.height)
-                    }
-                    NumberField {
-                        width: (parent.width - 8) / 2
-                        label: qsTr("Height")
-                        decimals: 0
-                        minimum: 2
-                        maximum: 16384
-                        value: panel.encode.height || 0
-                        onCommitted: value => Document.setEncodeRescale(panel.selectedId,
-                            panel.encode.width, Math.round(value))
-                    }
+                    label: qsTr("Width")
+                    labelWidth: panel.labelWidth
+                    decimals: 0
+                    minimum: 2
+                    maximum: 16384
+                    value: panel.encode.width || 0
+                    onCommitted: value => Document.setEncodeRescale(panel.selectedId,
+                        Math.round(value), panel.encode.height)
+                }
+                NumberField {
+                    width: parent.width
+                    visible: panel.rescaled && panel.customResolution
+                    label: qsTr("Height")
+                    labelWidth: panel.labelWidth
+                    decimals: 0
+                    minimum: 2
+                    maximum: 16384
+                    value: panel.encode.height || 0
+                    onCommitted: value => Document.setEncodeRescale(panel.selectedId,
+                        panel.encode.width, Math.round(value))
                 }
 
                 Rectangle { width: parent.width; height: 1; color: Theme.c.border }
@@ -391,7 +397,7 @@ Item {
                     width: parent.width
                     objectName: "encodeName"
                     label: qsTr("Encoder Name")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     value: panel.encode.name || ""
                     onCommitted: value => Document.renameEncode(panel.selectedId, value)
                 }
@@ -400,7 +406,7 @@ Item {
                     width: parent.width
                     objectName: "encodeRateControl"
                     label: qsTr("Rate Control")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: panel.implementation === "x264" ? ["cbr", "vbr", "crf"]
                            : panel.implementation === "nvenc" ? ["cbr", "vbr", "cqp"]
                            : ["cbr", "vbr"]
@@ -418,7 +424,7 @@ Item {
                     width: parent.width
                     objectName: "encodeBitrate"
                     label: qsTr("Bitrate")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     minimum: 1
                     maximum: 1000000
                     decimals: 0
@@ -435,7 +441,7 @@ Item {
                     objectName: "encodeQuality"
                     width: parent.width
                     label: panel.encode.rateControl === "cqp" ? qsTr("Constant QP") : qsTr("Quality (CRF)")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     visible: ["cqp", "crf"].includes(panel.encode.rateControl)
                     decimals: 0
                     steppers: true
@@ -449,7 +455,7 @@ Item {
                     width: parent.width
                     objectName: "encodeKeyframe"
                     label: qsTr("Keyframe Interval")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     minimum: 0
                     maximum: 600
                     decimals: 0
@@ -467,7 +473,7 @@ Item {
                     visible: panel.implementation !== "videotoolbox"
                     label: panel.implementation === "x264" ? qsTr("CPU Usage Preset")
                                                            : qsTr("Preset")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: panel.implementation === "nvenc"
                              ? ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]
                            : panel.implementation === "x264"
@@ -491,7 +497,7 @@ Item {
                     visible: panel.implementation === "nvenc"
                     objectName: "encodeTuning"
                     label: qsTr("Tuning")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: ["hq", "ll", "ull", "lossless"]
                     choiceLabels: ({"hq": qsTr("High Quality"), "ll": qsTr("Low Latency"),
                                     "ull": qsTr("Ultra Low Latency"),
@@ -505,7 +511,7 @@ Item {
                     visible: panel.implementation === "nvenc"
                     objectName: "encodeMultipass"
                     label: qsTr("Multipass Mode")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: ["disabled", "quarter", "full"]
                     choiceLabels: ({"disabled": qsTr("Single Pass"),
                                     "quarter": qsTr("Two Passes (Quarter Resolution)"),
@@ -519,7 +525,7 @@ Item {
                     visible: ["nvenc", "x264"].includes(panel.implementation)
                     objectName: "encodeProfile"
                     label: qsTr("Profile")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: panel.implementation === "x264" ? ["", "baseline", "main", "high"]
                            : (panel.encode.codec === "h264") ? ["baseline", "main", "high"]
                            : (panel.encode.codec === "hevc") ? ["main", "main10"] : ["main"]
@@ -536,8 +542,9 @@ Item {
                 // stream, and believing the picture improved. Removed when the output path
                 // carries 10-bit end to end.
                 Text {
+                    x: panel.fieldX
                     objectName: "profileMain10Note"
-                    width: parent.width
+                    width: parent.width - x
                     visible: String(panel.extra[panel.implementation + ".profile"] ?? "") === "main10"
                     wrapMode: Text.WordWrap
                     font.pixelSize: 10
@@ -548,6 +555,8 @@ Item {
                 Item { width: 1; height: 4 }
 
                 CheckLabel {
+                    x: panel.fieldX
+                    width: parent.width - x
                     visible: panel.implementation === "nvenc"
                     objectName: "encodeLookahead"
                     text: qsTr("Look Ahead")
@@ -557,6 +566,8 @@ Item {
                 }
 
                 CheckLabel {
+                    x: panel.fieldX
+                    width: parent.width - x
                     visible: panel.implementation === "nvenc"
                     objectName: "encodeQuantization"
                     text: qsTr("Adaptive Quantization")
@@ -573,7 +584,7 @@ Item {
                     visible: panel.implementation === "nvenc"
                     objectName: "encodeBframes"
                     label: qsTr("B-Frames")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     decimals: 0
                     steppers: true
                     minimum: 0
@@ -587,7 +598,7 @@ Item {
                     width: parent.width
                     visible: panel.implementation === "nvenc"
                     label: qsTr("GPU Selection")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: ["-1"].concat(Telemetry.encodingGpus.map(g => String(g.index)))
                     choiceLabels: {
                         const labels = {"-1": qsTr("Automatic")};
@@ -603,7 +614,7 @@ Item {
                     width: parent.width
                     visible: panel.implementation === "x264"
                     label: qsTr("Tuning")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: ["", "film", "animation", "grain", "stillimage", "psnr", "ssim",
                               "fastdecode", "zerolatency"]
                     choiceLabels: ({"": qsTr("Encoder default")})
@@ -612,6 +623,8 @@ Item {
                 }
 
                 CheckLabel {
+                    x: panel.fieldX
+                    width: parent.width - x
                     visible: panel.implementation === "x264"
                     text: qsTr("Use Custom Buffer Size")
                     checked: panel.extra["x264.custom_buffer"] === true
@@ -622,7 +635,7 @@ Item {
                     width: parent.width
                     visible: panel.implementation === "x264" && panel.extra["x264.custom_buffer"] === true
                     label: qsTr("Buffer Size")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     decimals: 0
                     minimum: 0
                     maximum: 1000000
@@ -636,7 +649,7 @@ Item {
                     objectName: "encodeOptions"
                     visible: ["nvenc", "x264"].includes(panel.implementation)
                     label: qsTr("Encoder Options")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     value: String(panel.extra[panel.implementation === "x264"
                                               ? "x264.options" : "nvenc.options"] ?? "")
                     onCommitted: value => panel.setExtra(
@@ -654,7 +667,7 @@ Item {
                 TextLine {
                     width: parent.width
                     label: qsTr("Encoder Name")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     value: panel.audio.name || ""
                     onCommitted: value => Document.renameAudioEncode(panel.selectedId, value)
                 }
@@ -662,7 +675,7 @@ Item {
                 ChoiceField {
                     width: parent.width
                     label: qsTr("Audio Track")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: {
                         if (panel.revision < 0) return [];
                         return Document.audioBusChoices().map(b => b.id);
@@ -681,7 +694,7 @@ Item {
                 ChoiceField {
                     width: parent.width
                     label: qsTr("Codec")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: ["aac", "opus"]
                     choiceLabels: ({"aac": "AAC", "opus": "Opus"})
                     value: panel.audio.codec || "aac"
@@ -691,7 +704,7 @@ Item {
                 NumberField {
                     width: parent.width
                     label: qsTr("Bitrate")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     decimals: 0
                     suffix: qsTr("Kbps")
                     steppers: true
@@ -713,7 +726,7 @@ Item {
                     objectName: "encodeOutputName"
                     width: parent.width
                     label: qsTr("Name")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     value: nodeName.value
                     onCommitted: value => Document.renameOutput(panel.selectedId, value)
                 }
@@ -722,6 +735,7 @@ Item {
                     width: parent.width
                     visible: panel.destination.destinationKind === "replay"
                     outputId: panel.selectedId
+                    labelWidth: panel.labelWidth
                 }
 
                 TextLine {
@@ -729,7 +743,7 @@ Item {
                     width: parent.width
                     visible: panel.destination.destinationKind === "file"
                     label: qsTr("Output folder")
-                    labelWidth: 100
+                    labelWidth: panel.labelWidth
                     value: panel.destination.url || ""
                     placeholder: { if (panel.revision < 0) return ""; return Document.recordingDirectory(); }
                     browsable: true
@@ -746,7 +760,8 @@ Item {
                 }
 
                 Text {
-                    width: parent.width
+                    x: panel.fieldX
+                    width: parent.width - x
                     visible: panel.destination.destinationKind === "file"
                     text: qsTr("Recordings use MKV with a unique filename for every take.")
                     font.pixelSize: 10
@@ -759,7 +774,7 @@ Item {
                     width: parent.width
                     visible: panel.streamDestination
                     label: qsTr("Destination type")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     // Shut-down services stay selectable only on an output already using one.
                 choices: Document.destinationKinds.filter(k => !k.discontinued
                     || k.id === panel.destination.service).map(k => k.id)
@@ -783,7 +798,7 @@ Item {
                     width: parent.width
                     visible: panel.streamDestination && panel.servers.length > 0
                     label: qsTr("Server")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: panel.servers.map(server => server.id)
                     choiceLabels: {
                         const labels = {};
@@ -800,7 +815,7 @@ Item {
                     width: parent.width
                     visible: panel.streamDestination && !!panel.connector.oauth
                     label: qsTr("OAuth client ID")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     value: {
                         if (panel.revision < 0) return "";
                         return Document.connectors.clientId(panel.destination.service || "");
@@ -813,13 +828,14 @@ Item {
                     width: parent.width
                     visible: panel.streamDestination && panel.destination.service === "youtube"
                     label: qsTr("OAuth client secret")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     echoMode: TextInput.Password
                     placeholder: qsTr("Desktop client secret; kept in memory")
                     onCommitted: value => Document.connectors.setGoogleSecret(value)
                 }
 
                 DialogButton {
+                    x: panel.fieldX
                     objectName: "connectDestinationAccount"
                     visible: panel.streamDestination && !!panel.connector.oauth
                     text: panel.accountBusy ? qsTr("Cancel connection") : qsTr("Connect account…")
@@ -831,7 +847,8 @@ Item {
                 }
 
                 Text {
-                    width: parent.width
+                    x: panel.fieldX
+                    width: parent.width - x
                     visible: panel.streamDestination && !!panel.connector.oauth &&
                              Document.connectors.target === panel.selectedId
                     text: Document.connectors.status
@@ -845,7 +862,7 @@ Item {
                     width: parent.width
                     visible: panel.accountBusy && Document.connectors.streams.length > 0
                     label: qsTr("YouTube stream")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: Document.connectors.streams.map(stream => stream.id)
                     choiceLabels: {
                         const labels = {};
@@ -860,6 +877,7 @@ Item {
                 }
 
                 DialogButton {
+                    x: panel.fieldX
                     visible: panel.streamDestination && !!panel.connector.keyLink
                     text: qsTr("Get stream key…")
                     onClicked: Qt.openUrlExternally(panel.connector.keyLink)
@@ -870,7 +888,7 @@ Item {
                     width: parent.width
                     visible: panel.streamDestination && panel.servers.length === 0
                     label: panel.destination.destinationKind === "whip" ? qsTr("WHIP endpoint") : qsTr("Server URL")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     value: panel.destination.url || ""
                     onCommitted: value => Document.setOutputDestination(
                         panel.selectedId, panel.destination.service === "rtmp"
@@ -884,7 +902,7 @@ Item {
                     width: parent.width
                     visible: panel.usesKey
                     label: panel.destination.destinationKind === "whip" ? qsTr("Bearer token") : qsTr("Stream key")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     echoMode: TextInput.Password
                     placeholder: panel.destination.credentialRef
                         ? qsTr("Saved in keyring - enter replacement key") : qsTr("Stream key")
@@ -896,6 +914,7 @@ Item {
                 }
 
                 DialogButton {
+                    x: panel.fieldX
                     objectName: "encodeSaveDestinationKey"
                     visible: panel.usesKey
                     text: qsTr("Save key to keyring")
@@ -907,7 +926,7 @@ Item {
                 ChoiceField {
                     width: parent.width
                     label: qsTr("Video Encoder")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: {
                         if (panel.revision < 0) return [];
                         return Document.encodeChoices().map(e => e.id);
@@ -926,7 +945,7 @@ Item {
                 ChoiceField {
                     width: parent.width
                     label: qsTr("Audio Encoder")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     choices: {
                         if (panel.revision < 0) return [];
                         return [""].concat(Document.audioEncodeChoices().map(e => e.id));
@@ -943,7 +962,8 @@ Item {
                 }
 
                 Text {
-                    width: parent.width
+                    x: panel.fieldX
+                    width: parent.width - x
                     wrapMode: Text.WordWrap
                     visible: panel.outputAudioId === ""
                     text: qsTr("Audio 0 is not connected. Choose an audio encoder.")
@@ -952,7 +972,8 @@ Item {
                 }
 
                 Text {
-                    width: parent.width
+                    x: panel.fieldX
+                    width: parent.width - x
                     wrapMode: Text.WordWrap
                     visible: panel.usesKey
                     text: panel.destination.credentialRef
@@ -962,8 +983,9 @@ Item {
                     topPadding: 8
                 }
                 Text {
+                    x: panel.fieldX
                     objectName: "streamReadiness"
-                    width: parent.width
+                    width: parent.width - x
                     wrapMode: Text.WordWrap
                     visible: panel.streamDestination
                     text: {
@@ -986,7 +1008,7 @@ Item {
                     objectName: "canvasName"
                     width: parent.width
                     label: qsTr("Name")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     // The first canvas is the one a project always has, under the name it has.
                     enabled: panel.canvasIds[0] !== panel.selectedId
                     value: panel.canvas.name
@@ -996,7 +1018,7 @@ Item {
                     objectName: "canvasResolution"
                     width: parent.width
                     label: qsTr("Resolution")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     readonly property string current: panel.canvas.width + "x" + panel.canvas.height
                     readonly property var sizes: ["3840x2160", "2560x1440", "1920x1080", "1280x720",
                                                   "1080x1920", "1440x2560", "720x1280"]
@@ -1007,37 +1029,35 @@ Item {
                         Document.setCanvasSize(panel.selectedId, size[0], size[1]);
                     }
                 }
-                Row {
+                NumberField {
+                    objectName: "canvasWidth"
                     width: parent.width
-                    spacing: 8
-                    NumberField {
-                        objectName: "canvasWidth"
-                        width: (parent.width - 8) / 2
-                        label: qsTr("Width")
-                        decimals: 0
-                        minimum: 2
-                        maximum: 16384
-                        value: panel.canvas.width
-                        onCommitted: value => Document.setCanvasSize(panel.selectedId, Math.round(value),
-                                                                     panel.canvas.height)
-                    }
-                    NumberField {
-                        objectName: "canvasHeight"
-                        width: (parent.width - 8) / 2
-                        label: qsTr("Height")
-                        decimals: 0
-                        minimum: 2
-                        maximum: 16384
-                        value: panel.canvas.height
-                        onCommitted: value => Document.setCanvasSize(panel.selectedId, panel.canvas.width,
-                                                                     Math.round(value))
-                    }
+                    label: qsTr("Width")
+                    labelWidth: panel.labelWidth
+                    decimals: 0
+                    minimum: 2
+                    maximum: 16384
+                    value: panel.canvas.width
+                    onCommitted: value => Document.setCanvasSize(panel.selectedId, Math.round(value),
+                                                                 panel.canvas.height)
+                }
+                NumberField {
+                    objectName: "canvasHeight"
+                    width: parent.width
+                    label: qsTr("Height")
+                    labelWidth: panel.labelWidth
+                    decimals: 0
+                    minimum: 2
+                    maximum: 16384
+                    value: panel.canvas.height
+                    onCommitted: value => Document.setCanvasSize(panel.selectedId, panel.canvas.width,
+                                                                 Math.round(value))
                 }
                 CanvasRateField {
                     objectName: "canvasRate"
                     width: parent.width
                     label: qsTr("Frame rate")
-                    labelWidth: 150
+                    labelWidth: panel.labelWidth
                     canvasId: panel.selectedId
                     fps: panel.canvas.fps
                 }

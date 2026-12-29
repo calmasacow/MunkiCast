@@ -3519,6 +3519,56 @@ int main(int argc, char** argv) {
                                    QStringLiteral("%1x%2").arg(was.width()).arg(was.height()),
                            "a canvas picked on the encoder flow shows its properties");
                     if (size && rate) {
+                        // Every kind of node: the fields share one left edge, and so does what has
+                        // no label.
+                        const auto lined_up = [&](const QString& kind, const QString& id) {
+                            view->setProperty("selectedKind", kind);
+                            view->setProperty("selectedId", id);
+                            settle();
+                            int seen = 0;
+                            bool same = true;
+                            for (auto* item : props->findChildren<QQuickItem*>()) {
+                                if (!item->isVisible() || item->width() <= 0)
+                                    continue;
+                                const QVariant label = item->property("labelWidth");
+                                const bool field =
+                                    label.isValid() && item->property("label").isValid();
+                                const bool check = QByteArray(item->metaObject()->className())
+                                                       .startsWith("CheckLabel");
+                                if (!field && !check)
+                                    continue;
+                                ++seen;
+                                const double x = item->mapToScene(QPointF{}).x() +
+                                                 (field ? label.toDouble() + 4 : 0);
+                                const double from = props->property("fieldX").toDouble();
+                                const double margin = size->mapToScene(QPointF{}).x();
+                                if (std::abs(x - margin - from) > 0.5) {
+                                    same = false;
+                                    std::fprintf(stderr, "  .. %s starts at %.0f, not %.0f\n",
+                                                 qPrintable(item->objectName()), x, margin + from);
+                                }
+                            }
+                            if (parser.isSet(shot_opt))
+                                window->grabWindow().save(parser.value(shot_opt) +
+                                                          "/encode-fields-" + kind +
+                                                          QString::number(seen) + ".png");
+                            return seen > 0 && same;
+                        };
+                        const auto ids_of = [](const QAbstractItemModel* model) {
+                            QStringList ids;
+                            for (int row = 0; row < model->rowCount(); ++row)
+                                ids << model->index(row, 0).data(Qt::UserRole + 1).toString();
+                            return ids;
+                        };
+                        bool aligned = lined_up(QStringLiteral("canvas"), canvas);
+                        for (const auto& id : ids_of(document.encodesModel()))
+                            aligned &= lined_up(QStringLiteral("encode"), id);
+                        for (const auto& id : ids_of(document.outputsModel()))
+                            aligned &= lined_up(QStringLiteral("output"), id);
+                        report(aligned, "and the fields of every node line up in one column");
+                        view->setProperty("selectedKind", QStringLiteral("canvas"));
+                        view->setProperty("selectedId", canvas);
+                        settle();
                         QMetaObject::invokeMethod(size, "committed", Q_ARG(QString, QStringLiteral("2560x1440")));
                         QMetaObject::invokeMethod(rate, "committed", Q_ARG(QString, QStringLiteral("30/1")));
                         settle();
