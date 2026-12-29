@@ -1543,6 +1543,59 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
                "relinked, picture and sound have the new one");
     }
 
+    // ---- deleting timelines -----------------------------------------------------------------
+    std::fprintf(stderr, "edit page: deleting timelines\n");
+    {
+        const auto rowOf = [&](const QString& name) -> QQuickItem* {
+            for (QQuickItem* row : hands.all(QStringLiteral("timelineRow")))
+                if (row->property("modelData").toMap().value(QStringLiteral("name")).toString() == name)
+                    return row;
+            return nullptr;
+        };
+        const auto asked = [&] { return hands.one(QStringLiteral("timelineDelete")) != nullptr; };
+        edit->createTimeline(QStringLiteral("Inner"));
+        const QString inner = edit->tabs().back().toMap().value(QStringLiteral("path")).toString();
+        edit->createTimeline(QStringLiteral("Outer"));
+        const QString outer = edit->tabs().back().toMap().value(QStringLiteral("path")).toString();
+        hands.wait(100);
+        const auto before = edit->timelines().size();
+
+        report(hands.click(rowOf(QStringLiteral("Inner"))) && !asked(), "a timeline is clicked in the pool");
+        hands.key(Qt::Key_Delete);
+        report(asked(), "Delete asks first");
+        shot("edit-delete-timeline");
+        hands.key(Qt::Key_Escape);
+        report(!asked() && edit->timelines().size() == before && QFileInfo::exists(inner),
+               "Escape keeps it");
+        edit->renameTimeline(QStringLiteral("Unsaved Name"));
+        hands.key(Qt::Key_Delete);
+        hands.key(Qt::Key_Return);
+        report(!asked() && !QFileInfo::exists(inner) && edit->timelines().size() == before - 1 &&
+                   !rowOf(QStringLiteral("Inner")),
+               "Return deletes it");
+        report(edit->hasTimeline() && edit->tabs().back().toMap().value(QStringLiteral("path")) == outer,
+               "and the timeline next to it is open");
+        edit->saveAll();
+        report(!QFileInfo::exists(inner), "saving does not bring it back");
+
+        hands.click(rowOf(QStringLiteral("Outer")), kNone, Qt::RightButton);
+        QVariantList menu;
+        if (QQuickItem* open = hands.one(QStringLiteral("poolMenu")))
+            menu = open->property("items").toList();
+        report(!menu.isEmpty() && menu.back().toMap().value(QStringLiteral("text")).toString().startsWith(
+                                      QStringLiteral("Delete Timeline")),
+               "right-clicking one offers to delete it");
+        hands.key(Qt::Key_Escape);
+        hands.key(Qt::Key_Delete);
+        report(asked() && hands.click(QStringLiteral("timelineDeleteAccept")) && !QFileInfo::exists(outer),
+               "and the button in the question does");
+        // A Delete that is for a clip must never reach a timeline.
+        const auto left = edit->timelines().size();
+        hands.click(hands.one(QStringLiteral("timelineLanes")));
+        hands.key(Qt::Key_Delete);
+        report(!asked() && edit->timelines().size() == left, "a Delete on the timeline is not for the pool");
+    }
+
     std::fprintf(stderr, "edit page: %d checks, %d failed\n", checks, failures);
     std::fprintf(stderr, "%s\n", failures == 0 ? "edit page check passed" : "EDIT PAGE CHECK FAILED");
     return failures;

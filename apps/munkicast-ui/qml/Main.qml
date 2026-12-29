@@ -135,6 +135,8 @@ Window {
         }
     }
 
+    TimelineDelete { parent: root.contentItem; z: 10001 }
+
     QuitConfirm {
         id: quitConfirm
         parent: root.contentItem

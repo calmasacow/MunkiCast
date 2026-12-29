@@ -302,7 +302,9 @@ FocusScope {
                                      action: () => Edit.duplicateTimeline(tab.modelData.path)},
                                     {separator: true},
                                     {text: qsTr("Close"),
-                                     action: () => Edit.closeTab(tab.modelData.path)}]);
+                                     action: () => Edit.closeTab(tab.modelData.path)},
+                                    {text: qsTr("Delete Timeline…"), action: () =>
+                                        Edit.dialogRequested("delete-timeline", tab.modelData.path)}]);
                             else if (event.button === Qt.MiddleButton || event.x < 18)
                                 Edit.closeTab(tab.modelData.path);
                             else if (!tab.modelData.current)

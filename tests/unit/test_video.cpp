@@ -419,14 +419,15 @@ LTEST_CASE(buffered_video_rejects_invalid_driver_timestamps_without_flushing_goo
 // Transfer Function Rec.709 even on a PQ signal, so `signal_colour` sees plain SDR and every
 // colorimetry-keyed branch is dead. The numbers below are from that card's own frames.
 
-LTEST_CASE(ten_bit_is_a_setting_rather_than_something_asked_of_the_card) {
+LTEST_CASE(hdr_is_a_setting_rather_than_something_asked_of_the_card) {
     // Default off: an ordinary camera pays nothing for a feature it does not need, and the
     // measured 8-bit preference (YUV420 1.19 ms against NV12's 7.80 ms at 1440p) is untouched.
-    CHECK(!munkicast::capture::VideoOptions{}.ten_bit);
+    using Signal = munkicast::capture::VideoOptions::Signal;
+    CHECK(munkicast::capture::VideoOptions{}.signal == Signal::Standard);
     // Part of what makes a capture mode, so toggling it reopens the device rather than leaving
     // the old format running -- `same_video_mode` in the renderer compares whole options.
     munkicast::capture::VideoOptions ten;
-    ten.ten_bit = true;
+    ten.signal = Signal::TenBit;
     CHECK(!(ten == munkicast::capture::VideoOptions{}));
 }
 
@@ -482,36 +483,6 @@ LTEST_CASE(tone_mapping_output_is_a_display_signal_not_linear_light) {
     CHECK_NEAR(linear_to_display(0.0), 0.0, 1e-9);
     CHECK_NEAR(linear_to_display(1.0), 1.0, 1e-6);
     CHECK(linear_to_display(0.5) > 0.70 && linear_to_display(0.5) < 0.76);
-}
-
-LTEST_CASE(a_ten_bit_plane_is_told_from_eight_bit_values_padded_into_one) {
-    using munkicast::capture::detail::plane_is_truly_ten_bit;
-    // Why this exists: the signal's bit depth cannot be asked for. The 4K X answers
-    // VIDIOC_QUERY_DV_TIMINGS with ENOTTY and enumerates P010 from a static USB descriptor at
-    // every size whatever is plugged in, so only the data itself says what arrived.
-    std::vector<std::uint16_t> padded(4096);
-    for (std::size_t i = 0; i < padded.size(); ++i)
-        // An 8-bit value widened into P010's layout: ten significant bits at the top, and the
-        // low two of those ten always zero because the source had no such detail.
-        padded[i] = static_cast<std::uint16_t>((i % 256) << 8);
-    CHECK_EQ(plane_is_truly_ten_bit(padded.data(), padded.size()), std::optional<bool>(false));
-
-    std::vector<std::uint16_t> real(4096);
-    for (std::size_t i = 0; i < real.size(); ++i)
-        real[i] = static_cast<std::uint16_t>((((i * 7) % 1024) & 0x3ffu) << 6);
-    CHECK_EQ(plane_is_truly_ten_bit(real.data(), real.size()), std::optional<bool>(true));
-
-    // Nothing to look at is no answer at all, rather than an answer of "8-bit".
-    CHECK(!plane_is_truly_ten_bit(nullptr, 0).has_value());
-    CHECK(!plane_is_truly_ten_bit(real.data(), 0).has_value());
-
-    // The bug the live feed caught: this card sends two blank frames before the first real one,
-    // and a black frame's low bits are zero at either depth. Deciding on it answered "8-bit" for
-    // every signal, PQ included, so a flat frame must abstain and let the next one answer.
-    const std::vector<std::uint16_t> black(4096, 0);
-    CHECK(!plane_is_truly_ten_bit(black.data(), black.size()).has_value());
-    const std::vector<std::uint16_t> flat_grey(4096, static_cast<std::uint16_t>(512u << 6));
-    CHECK(!plane_is_truly_ten_bit(flat_grey.data(), flat_grey.size()).has_value());
 }
 
 LTEST_CASE(buffered_video_120hz_to_60hz_holds_exact_every_other_frame_under_heavy_jitter) {

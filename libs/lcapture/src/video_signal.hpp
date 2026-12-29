@@ -8,7 +8,6 @@
 #include <expected>
 #include <linux/videodev2.h>
 #include <numeric>
-#include <optional>
 #include <string>
 
 namespace munkicast::capture::detail {
@@ -125,50 +124,6 @@ inline SignalColour signal_colour(std::uint32_t colorspace, std::uint32_t xfer_f
     // still linear light, so it goes through the OETF before it can be a display signal.
     const double mapped = scaled * (1.0 + scaled / (white * white)) / (1.0 + scaled);
     return linear_to_display(mapped);
-}
-
-/// Whether a 10-bit plane carries real 10-bit data rather than 8-bit values padded into it.
-///
-/// Needed because the bit depth of the incoming signal cannot be asked for. On the Elgato 4K X
-/// (the only HDR-capable card tested) `VIDIOC_QUERY_DV_TIMINGS` returns ENOTTY, and P010 is
-/// enumerated from a static USB descriptor at every size whatever is plugged in -- so the
-/// capability says nothing about the signal. What does say something is the data: a genuinely
-/// 10-bit frame scatters its low two bits, while 8-bit values widened into a 10-bit word leave
-/// them all zero.
-///
-/// `words` is the 16-bit luma plane, P010-style: the ten significant bits sit at the top, so the
-/// low six are the padding and the low two of the *value* are `(word >> 6) & 3`. Sampled rather
-/// than scanned -- 8.3 million pixels of 4K is more than the answer needs. A real HDR frame
-/// measured 76% of pixels with those bits set.
-///
-/// Returns nothing for a frame with no picture in it. This is not a nicety: a 4K X delivers two
-/// blank frames before the first real one, and a black frame's low bits are all zero in either
-/// depth, so deciding on it answers "8-bit" for every signal. Measured -- the first version of
-/// this did exactly that on a live PQ feed. The caller keeps asking until a frame has content.
-[[nodiscard]] inline std::optional<bool> plane_is_truly_ten_bit(const std::uint16_t* words,
-                                                                std::size_t count) {
-    if (words == nullptr || count == 0)
-        return std::nullopt;
-    const std::size_t step = count > 4096 ? count / 4096 : 1;
-    std::size_t looked = 0, scattered = 0;
-    std::uint16_t lowest = 0xffffu, highest = 0;
-    for (std::size_t i = 0; i < count; i += step, ++looked) {
-        const auto value = static_cast<std::uint16_t>(words[i] >> 6);
-        if ((value & 3u) != 0)
-            ++scattered;
-        lowest = std::min(lowest, value);
-        highest = std::max(highest, value);
-    }
-    if (looked == 0)
-        return std::nullopt;
-    // A flat frame says nothing about depth whatever its level: black, or a test card's grey.
-    // Four code values of spread is well inside any real picture and well outside a blank one.
-    if (highest - lowest < 4)
-        return std::nullopt;
-    // A twentieth is far below the 76% a real frame showed and far above the zero that padding
-    // gives. Dithered 8-bit content is the case this is deliberately generous about: better to
-    // treat a doubtful frame as 8-bit than to tone-map an SDR signal that never asked for it.
-    return scattered * 20 >= looked;
 }
 
 inline bool matches_signal_rate(const SignalMode& signal, std::uint32_t numerator,

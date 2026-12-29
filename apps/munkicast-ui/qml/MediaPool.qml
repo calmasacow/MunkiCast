@@ -48,6 +48,7 @@ Item {
     function take() {
         Workspace.focusPanel(panel.panelId);
         panel.forceActiveFocus();
+        Edit.poolTimeline = "";
     }
 
     function keep(what, value) { Preferences.setEditPage(what + ":" + panel.panelId, value); }
@@ -1604,7 +1605,24 @@ Item {
                 id: mouse
                 anchors.fill: parent
                 hoverEnabled: true
-                onClicked: Edit.openTimeline(row.modelData.id)
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                onClicked: ev => {
+                    const path = row.modelData.id;
+                    panel.take();
+                    Edit.poolTimeline = path;
+                    if (ev.button === Qt.LeftButton) {
+                        Edit.openTimeline(path);
+                        return;
+                    }
+                    const at = mouse.mapToItem(poolMenu, ev.x, ev.y);
+                    poolMenu.popup(at.x, at.y, [
+                        {text: qsTr("Open"), action: () => Edit.openTimeline(path)},
+                        {text: qsTr("Duplicate Timeline"), action: () => Edit.duplicateTimeline(path)},
+                        {separator: true},
+                        {text: qsTr("Delete Timeline…"),
+                         shortcut: Shortcuts.keyFor("timeline.ripple-delete"),
+                         action: () => Edit.dialogRequested("delete-timeline", path)}]);
+                }
             }
         }
     }

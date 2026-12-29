@@ -518,11 +518,18 @@ class Renderer {
         munkicast::capture::VideoOptions options;
         options.format = setting(source, "videoFormat");
         for (auto [key, value] : {std::pair{"buffering", &options.buffering},
-                                 std::pair{"autoReset", &options.auto_reset},
-                                 std::pair{"tenBit", &options.ten_bit}}) {
+                                 std::pair{"autoReset", &options.auto_reset}}) {
             const auto it = source.settings.find(key);
             if (it != source.settings.end())
                 if (const auto* flag = std::get_if<bool>(&it->second)) *value = *flag;
+        }
+        // A switch until 2026-12-29, and on meant HDR.
+        if (const auto it = source.settings.find("tenBit"); it != source.settings.end()) {
+            using Signal = munkicast::capture::VideoOptions::Signal;
+            const auto* was = std::get_if<bool>(&it->second);
+            const auto text = setting(source, "tenBit");
+            options.signal = (was && *was) || text == "HDR" ? Signal::Hdr
+                           : text == "10-bit" ? Signal::TenBit : Signal::Standard;
         }
         if (const auto it = source.settings.find("timeoutFrames"); it != source.settings.end()) {
             const auto* frames = std::get_if<std::int64_t>(&it->second);

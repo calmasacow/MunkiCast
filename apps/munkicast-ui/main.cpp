@@ -5201,6 +5201,21 @@ int main(int argc, char** argv) {
             report(defaults.value("videoFormat") == "Auto" && defaults.value("buffering").toBool() &&
                        !defaults.value("autoReset").toBool() && defaults.value("timeoutFrames").toInt() == 5,
                    "capture defaults expose Auto, buffering, autoreset and five-frame timeout");
+#ifndef _WIN32
+            {
+                // The switch this was until 2026-12-29: on meant HDR, off meant an ordinary signal.
+                const auto read = [&](const ldoc::ParamValue& stored) {
+                    const auto project = document.projectForBindings();
+                    ldoc::Source old = *project.source(*ldoc::Id::parse(camera.toStdString()));
+                    old.settings.insert_or_assign("tenBit", stored);
+                    document.runCommand(ldoc::SetSource{old});
+                    return document.sourceDetails(camera).value("settings").toMap().value("tenBit").toString();
+                };
+                report(defaults.value("tenBit") == "Standard" && read(true) == "HDR" &&
+                           read(false) == "Standard" && read(std::string{"10-bit"}) == "10-bit",
+                       "the old 10-bit switch reads as HDR, and a new source is Standard");
+            }
+#endif
             auto dialogs = collect(window->contentItem(), QStringLiteral("sourceSettingsDialog"));
             if (!dialogs.isEmpty()) {
                 auto* dialog = dialogs.front();

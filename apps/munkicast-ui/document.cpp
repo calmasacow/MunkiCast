@@ -2547,12 +2547,11 @@ constexpr FieldSpec kCamera[] = {
          "be within 0.5% of the input rate. If the device cannot report its input timing, select "
          "an explicit mode. Use current device mode keeps its existing USB capture settings.", "note"},
     {"colourRange", "Colour range", "choice", "Default", false, 0, "Default|Partial|Full"},
-    {"tenBit", "Capture 10-bit (HDR)", "bool", "", false},
-    {"",
-     "Ask the card for 10-bit instead of 8-bit, and tone-map an HDR signal down to SDR. For a "
-     "console or PC sending HDR. Off is right for an ordinary camera, and a card that cannot do "
-     "10-bit ignores it. Costs about 11 ms a frame at 4K, so leave it off unless the source is "
-     "really HDR.",
+    {"tenBit", "Signal", "choice", "Standard", false, 0, "Standard|10-bit|HDR"},
+    {"", "What the device is being sent; most cards cannot say. HDR is for a console or PC with "
+         "HDR switched on, and turns it into a normal picture: on an ordinary signal it comes "
+         "out too dark. 10-bit and HDR cost far more processor time, and a card that cannot do "
+         "10-bit ignores them.",
      "note"},
     {"buffering", "Use buffering", "bool", "", true},
     {"",
@@ -3382,6 +3381,11 @@ QVariantMap Document::sourceDetails(const QString& id) const {
         QVariant v;
         if (const auto it = src->settings.find(f.key); it != src->settings.end())
             v = stored_as(it->second, f.kind);
+        // A switch until 2026-12-29, and on meant HDR.
+        if (!v.isValid() && std::string_view{f.key} == "tenBit")
+            if (const auto it = src->settings.find(f.key); it != src->settings.end())
+                if (const auto* on = std::get_if<bool>(&it->second); on && *on)
+                    v = QStringLiteral("HDR");
         // Absent, or stored as something this field cannot be: either way the default shows,
         // so every field is always editable rather than blank and unexplained.
         settings[QString::fromLatin1(f.key)] =

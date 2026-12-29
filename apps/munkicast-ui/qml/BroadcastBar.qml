@@ -50,14 +50,19 @@ Item {
             id: gauge
             required property string label
             required property string value
-            implicitWidth: gaugeText.implicitWidth
+            /// The longest it gets. Its room is kept, so a figure changing moves nothing else.
+            required property string widest
+            implicitWidth: Math.max(gaugeText.implicitWidth, Math.ceil(room.advanceWidth))
             implicitHeight: gaugeText.implicitHeight
+            TextMetrics { id: room; font: reading.font; text: gauge.widest }
             Column {
                 id: gaugeText
                 spacing: 1
                 Text {
+                    id: reading
                     text: gauge.value
                     font.pixelSize: 12
+                    font.features: ({"tnum": 1})
                     color: "#7AA2F7"
                 }
                 Text {
@@ -72,6 +77,7 @@ Item {
         // question is whether the box is keeping up, and only then whose fault it is.
         Gauge {
             label: qsTr("CPU")
+            widest: "100%"
             value: Telemetry.systemCpuAvailable
                    ? Math.round(Telemetry.systemCpuPercent) + "%"
                    : "—"
@@ -91,6 +97,7 @@ Item {
 
         Gauge {
             label: qsTr("GPU")
+            widest: "100%"
             value: Telemetry.gpuAvailable ? Math.round(Telemetry.gpuPercent) + "%" : "—"
             ToolTipText {
                 text: Telemetry.encoderAvailable
@@ -108,16 +115,19 @@ Item {
 
         Gauge {
             label: qsTr("Memory")
+            widest: "1023.9 MB"
             value: Telemetry.memoryAvailable ? bar.bytesLabel(Telemetry.memoryBytes) : "—"
         }
 
         Gauge {
             label: qsTr("Disk space")
+            widest: "1023.9 GB"
             value: Telemetry.diskAvailable ? bar.bytesLabel(Telemetry.diskFreeBytes) : "—"
         }
 
         Gauge {
             label: qsTr("FPS")
+            widest: "120.0"
             // Target rate of the first canvas, rather than a measured encoding rate.
             value: canvasFps.value > 0 ? canvasFps.value.toFixed(1) : "—"
         }

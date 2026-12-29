@@ -1730,6 +1730,52 @@ void Edit::duplicateTimeline(const QString& path) {
         emit listChanged();
 }
 
+QVariantMap Edit::timelineFacts(const QString& path) const {
+    const std::filesystem::path file{path.toStdString()};
+    const QString stem = QString::fromStdString(file.stem().string());
+    const auto self = nested(file.string());
+    QStringList users;
+    for (const QVariant& row : timelines()) {
+        const QVariantMap other = row.toMap();
+        const std::filesystem::path at{other.value(QStringLiteral("id")).toString().toStdString()};
+        const auto timeline = at == file ? nullptr : nested(at.string());
+        if (timeline && std::ranges::any_of(timeline->tracks, [&](const ldoc::Track& t) {
+                return std::ranges::any_of(t.clips, [&](const ldoc::Clip& c) {
+                    return std::filesystem::path{c.source} == file;
+                });
+            }))
+            users << other.value(QStringLiteral("name")).toString();
+    }
+    return {{QStringLiteral("name"), self ? QString::fromStdString(self->name) : stem},
+            {QStringLiteral("file"), stem},
+            {QStringLiteral("usedIn"), users}};
+}
+
+bool Edit::deleteTimeline(const QString& path) {
+    const std::filesystem::path file{path.toStdString()};
+    const auto known = std::ranges::find_if(files_, [&](const auto& f) { return f.second == file; });
+    const Id id = known == files_.end() ? Id{} : known->first;
+    const QString name = timelineFacts(path).value(QStringLiteral("name")).toString();
+    // Written first, so that the one in the Trash is the one that was on screen.
+    if (ldoc::TimelineHistory* h = bench_.timeline(id); h && h->dirty() && write(h->document()))
+        h->note_saved();
+    if (!QFile::moveToTrash(path)) {
+        emit notice(tr("“%1” could not be moved to the Trash, so it was kept.").arg(name));
+        return false;
+    }
+    if (!id.is_nil()) {
+        closeTab(path);
+        bench_.close_timeline(id);
+        files_.erase(id);
+    }
+    nested_.erase(file.string());
+    pool_timeline_.clear();
+    touched(); // Another timeline may have had it inside.
+    emit listChanged();
+    emit notice(tr("“%1” is in the Trash.").arg(name));
+    return true;
+}
+
 // ---- the keys --------------------------------------------------------------------------------
 
 bool Edit::canPerform(const QString& action) const {

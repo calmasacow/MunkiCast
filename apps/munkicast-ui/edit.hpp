@@ -115,6 +115,9 @@ class Edit : public QObject {
     Q_PROPERTY(bool hasEdges READ hasEdges NOTIFY selectionChanged)
     /// Timelines with a tab: opened this session and not closed since.
     Q_PROPERTY(QVariantList tabs READ tabs NOTIFY listChanged)
+    /// The timeline last clicked in the Media Pool, empty once something else there is: what a
+    /// Delete aimed at the pool is for.
+    Q_PROPERTY(QString poolTimeline READ poolTimeline WRITE setPoolTimeline)
     Q_PROPERTY(QString clipboard READ clipboardSummary NOTIFY clipboardChanged)
 
 public:
@@ -207,6 +210,13 @@ public:
     Q_INVOKABLE void closeTab(const QString& path);
     Q_INVOKABLE void renameTimeline(const QString& name);
     Q_INVOKABLE void duplicateTimeline(const QString& path);
+    /// What to say before deleting one: its `name`, the `file` the pool lists it by, and the
+    /// timelines it is `usedIn` as a compound clip.
+    Q_INVOKABLE [[nodiscard]] QVariantMap timelineFacts(const QString& path) const;
+    /// Close it and move its file to the Trash, unsaved edits and all.
+    Q_INVOKABLE bool deleteTimeline(const QString& path);
+    [[nodiscard]] QString poolTimeline() const { return pool_timeline_; }
+    void setPoolTimeline(const QString& path) { pool_timeline_ = path; }
 
     /// Do what a key, a menu row or a toolbar button on the Edit page asks for. One way in, so
     /// that none of the three can come to mean something different. See `edit_actions.cpp`.
@@ -723,6 +733,7 @@ private:
     std::string preview_label_;
     std::shared_ptr<const ldoc::Timeline> engine_timeline_;
     std::vector<ldoc::Id> tabs_;
+    QString pool_timeline_;
     /// A stretch being played once: play around, play in to out.
     std::optional<std::pair<ldoc::Frame, ldoc::Frame>> play_range_;
     /// Where a dynamic trim began.

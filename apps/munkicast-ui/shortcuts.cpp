@@ -297,6 +297,9 @@ void Shortcuts::perform(const QString& ref) {
         if (panel == QLatin1String("edit-bins") && pool.contains(verb)) {
             if (media_ && verb == QLatin1String("select-all"))
                 media_->pickAll();
+            else if ((verb == QLatin1String("lift") || verb == QLatin1String("ripple-delete")) &&
+                     !edit_->poolTimeline().isEmpty())
+                emit edit_->dialogRequested(QStringLiteral("delete-timeline"), edit_->poolTimeline());
             else if (media_ && verb == QLatin1String("lift"))
                 media_->removeFromBin();
             return;

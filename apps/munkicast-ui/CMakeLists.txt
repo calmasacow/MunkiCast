@@ -168,6 +168,7 @@ qt_add_qml_module(munkicast-ui
         qml/NoDragScroll.qml
         qml/PasteWarning.qml
         qml/Shuttle.qml
+        qml/TimelineDelete.qml
         qml/TimelineDialog.qml
         qml/StripMenu.qml
         qml/CheckLabel.qml

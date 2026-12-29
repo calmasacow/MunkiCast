@@ -161,18 +161,12 @@ struct VideoCapture::State {
     std::string colour_range;
     VideoLayout raw = VideoLayout::Bgra;
     bool bt709 = false, full_range = false;
-    /// Set once the first P010 frame has been looked at: whether its pixels really carry ten
-    /// bits, and so whether the PQ roll off below applies. Undecided until then, because the
-    /// signal's depth cannot be asked for -- see `plane_is_truly_ten_bit`.
-    std::optional<bool> ten_bit;
-    /// PQ code value (ten bits) to an SDR component. Built once; the alternative is a `pow` per
-    /// component, and a 4K frame has 25 million of them.
+    /// PQ code value (ten bits) to an SDR component, empty unless the signal is HDR. Built once;
+    /// the alternative is a `pow` per component, and a 4K frame has 25 million of them.
     std::vector<std::uint8_t> pq_lut;
     /// 16-bit RGBA scratch for the tone-mapped path, and the converter that fills it.
     std::vector<std::uint16_t> deep;
     SwsContext* deep_converter = nullptr;
-    /// The device path, for the one line said when the PQ decision is made.
-    std::string path_for_log;
     std::chrono::nanoseconds timeout{};
     std::atomic<bool> stopping{false};
     std::thread thread;
@@ -382,30 +376,7 @@ struct VideoCapture::State {
                     if (call(fd, VIDIOC_QBUF, &buffer) < 0) break;
                     continue;
                 }
-                // A PQ signal is decided once, from the first frame's own low bits, because the
-                // card will not say: the 4K X reports Rec.709 on a PQ feed and answers
-                // VIDIOC_QUERY_DV_TIMINGS with ENOTTY (issue #20). Only P010 is asked, since an
-                // 8-bit format cannot be carrying ten bits to begin with.
-                // Asked of every frame until one has a picture in it: this card sends two blank
-                // frames first, and a blank frame's low bits are zero whatever the depth.
-                if (f.pixelformat == V4L2_PIX_FMT_P010 && options.ten_bit && !ten_bit) {
-                    ten_bit = detail::plane_is_truly_ten_bit(
-                        reinterpret_cast<const std::uint16_t*>(src[0]),
-                        static_cast<std::size_t>(f.width) * f.height);
-                    if (ten_bit && *ten_bit) {
-                        pq_lut.resize(1024);
-                        for (int code = 0; code < 1024; ++code)
-                            pq_lut[static_cast<std::size_t>(code)] = static_cast<std::uint8_t>(
-                                detail::pq_to_sdr(code / 1023.0) * 255.0 + 0.5);
-                        lc::info("video capture: 10-bit PQ content on {}; tone-mapping to SDR",
-                                 path_for_log);
-                    } else if (ten_bit) {
-                        lc::info("video capture: P010 on {} carries 8-bit values; no tone-mapping",
-                                 path_for_log);
-                    }
-                }
-                const bool tone_map = ten_bit.value_or(false) && !pq_lut.empty();
-                if (tone_map) {
+                if (!pq_lut.empty()) {
                     // Through 16-bit RGBA first. swscale does the matrix and the range, never a
                     // transfer curve, so what lands here is still PQ-coded -- which is exactly
                     // what the LUT wants. Measured 11.3 ms for a 4K frame.
@@ -522,15 +493,17 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& path,
     }
     // Planar 4:2:0 keeps NV12's USB bandwidth but uses swscale's fast unscaled RGB converter:
     // measured at 1440p, YUV420 1.19 ms against NV12's 7.80 ms, and NV12 is retained for devices
-    // without YU12. So 8-bit comes first. `ten_bit` puts P010 at the front instead, for a source the operator has said is HDR -- the card cannot be asked
+    // without YU12. So 8-bit comes first. `signal` can put P010 at the front
+    // instead, for a source the operator has said is 10-bit or HDR -- the card cannot be asked
     // what depth is arriving (issue #20), so this is the answer rather than a probe. A card with
     // no P010 falls through to the same 8-bit order it would have used anyway.
+    const bool ten_bit = options.signal != VideoOptions::Signal::Standard;
     const std::uint32_t preference[] = {
-        options.ten_bit ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_YUV420,
-        options.ten_bit ? V4L2_PIX_FMT_YUV420 : V4L2_PIX_FMT_NV12,
-        options.ten_bit ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_BGR24,
+        ten_bit ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_YUV420,
+        ten_bit ? V4L2_PIX_FMT_YUV420 : V4L2_PIX_FMT_NV12,
+        ten_bit ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_BGR24,
         V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_RGB24, V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_YVU420,
-        options.ten_bit ? V4L2_PIX_FMT_BGR24 : V4L2_PIX_FMT_P010};
+        ten_bit ? V4L2_PIX_FMT_BGR24 : V4L2_PIX_FMT_P010};
     // Check whether a format advertises the explicitly requested frame interval (when
     // VIDIOC_ENUM_FRAMEINTERVALS is supported), so Auto mode never picks a 60 fps format when
     // 120 fps was asked for (e.g. P010 vs YU12 on Elgato 4K X).
@@ -634,8 +607,8 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& path,
     // loop: the card reports Colorspace sRGB and Transfer Function Rec.709 regardless, so none
     // of the colorimetry below fires, and decoding PQ code values as Rec.709 gamma returned a
     // frame spanning 27-154 of 255 where the card's own 8-bit conversion of the same signal gave
-    // 0-230 -- flat and dark. The roll off is applied per frame at the converter, keyed on the
-    // frame's own low bits rather than on anything the card claims.
+    // 0-230 -- flat and dark. The roll off is applied per frame at the converter, when the
+    // operator has set the source to HDR: nothing the card claims or delivers says so.
     //
     // Rec.2100 HLG carries no V4L2 transfer code of its own -- it is BT.2020 primaries with the
     // HLG curve -- so the two HDR curves are told apart by `xfer_func`, and BT.2020 primaries
@@ -669,11 +642,17 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& path,
         else if (range == "Partial") full = 0;
         state->bt709 = matrix == SWS_CS_ITU709;
         state->full_range = full;
-        state->path_for_log = path;
-        // A second converter to 16-bit RGBA, used only if the first P010 frame proves to carry
-        // ten bits. Built here rather than on that frame so the decision costs no allocation on
-        // the capture thread; a P010 feed that turns out to be 8-bit simply never uses it.
-        if (f.pixelformat == V4L2_PIX_FMT_P010) {
+        // HDR as the operator said, through 16-bit RGBA so the PQ curve keeps its ten bits.
+        const bool hdr = options.signal == VideoOptions::Signal::Hdr;
+        if (hdr && f.pixelformat != V4L2_PIX_FMT_P010)
+            lc::warn("video capture on {}: set to HDR, but {} at this size and rate is not 10-bit, "
+                     "so it is not converted", path, fourcc(f.pixelformat));
+        if (hdr && f.pixelformat == V4L2_PIX_FMT_P010) {
+            state->pq_lut.resize(1024);
+            for (int code = 0; code < 1024; ++code)
+                state->pq_lut[static_cast<std::size_t>(code)] = static_cast<std::uint8_t>(
+                    detail::pq_to_sdr(code / 1023.0) * 255.0 + 0.5);
+            lc::info("video capture: tone-mapping HDR to SDR on {}", path);
             state->deep_converter =
                 sws_getContext(width, height, pixel_format(f.pixelformat), width, height,
                                AV_PIX_FMT_RGBA64LE, SWS_BILINEAR, nullptr, nullptr, nullptr);

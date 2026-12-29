@@ -444,6 +444,7 @@ void Edit::setProject(const std::filesystem::path& dir) {
     files_.clear();
     open_ = {};
     tabs_.clear();
+    pool_timeline_.clear();
     nested_.clear();
     copied_.clear();
     preview_.reset();
