@@ -154,6 +154,15 @@ int main(int argc, char** argv) {
     // Cache workers and probes must use the same FFmpeg as the linked recorder.
     qputenv("PATH", QByteArray(MUNKICAST_FFMPEG_BIN_DIR) + ':' + qgetenv("PATH"));
 #endif
+#ifdef __linux__
+    // Qt's first media player otherwise opens every kind of video hardware there is, encoders
+    // included, on the thread that asked: 1.3 to 3 seconds with the window frozen. These are the
+    // two a player decodes with, and nothing here encodes through Qt. Helper processes inherit it.
+    if (!qEnvironmentVariableIsSet("QT_FFMPEG_DECODING_HW_DEVICE_TYPES"))
+        qputenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "cuda,vaapi");
+    if (!qEnvironmentVariableIsSet("QT_FFMPEG_ENCODING_HW_DEVICE_TYPES"))
+        qputenv("QT_FFMPEG_ENCODING_HW_DEVICE_TYPES", ",");
+#endif
     // An export is this program too, in a process of its own and with nothing on screen.
     if (munkicast::ui::is_delivery(argc, argv))
         return munkicast::ui::run_delivery(argc, argv);
