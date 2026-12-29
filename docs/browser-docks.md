@@ -1,14 +1,14 @@
-# Custom browser docks
+# Custom browser panels
 
-Open **Docks > Custom Browser Docks…**, enter a dock name and a complete HTTP or HTTPS
-URL, then select **Add dock**. For example:
+Open **Panels > Custom Browser Panels…**, enter a panel name and a complete HTTP or HTTPS
+URL, then select **Add panel**. For example:
 
 ```text
 https://example.com/chat
 ```
 
 Close the editor to interact with the page. Drag its tab to arrange it alongside the other
-panels. **Docks > Browser Docks** toggles saved browser panels. Closing a panel keeps its
+panels. **Panels > Browser Panels** toggles saved browser panels. Closing a panel keeps its
 name and URL; **Remove** in the editor deletes it from every workspace. **Edit** changes its
 name or URL. Back, Reload/Stop and Home act on the embedded page; Home returns to the saved URL.
 

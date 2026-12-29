@@ -65,6 +65,8 @@ qt_add_executable(munkicast-ui
     editengine.cpp
     deliver.hpp
     editcheck.hpp
+    pagecheck.cpp
+    pagecheck.hpp
     editengine.hpp
     sharedpicture.cpp
     sharedpicture.hpp
@@ -233,10 +235,11 @@ qt_add_qml_module(munkicast-ui
         qml/GraphicsTimelinePanel.qml
         qml/Main.qml
         qml/MainMenu.qml
-        qml/McpSettingsDialog.qml
+        qml/McpSettings.qml
         qml/NoticeLog.qml
+        qml/QuitConfirm.qml
         qml/ReplaySettings.qml
-        qml/WebsocketSettingsDialog.qml
+        qml/WebsocketSettings.qml
         qml/NumberField.qml
         qml/OutputsPanel.qml
         qml/PanelBody.qml

@@ -10,7 +10,7 @@ import MunkiCast
 Controls.Dialog {
     id: dialog
     objectName: "browserDocksDialog"
-    title: qsTr("Custom Browser Docks")
+    title: qsTr("Custom Browser Panels")
     x: (parent.width - width) / 2
     y: (parent.height - height) / 2
     width: Math.min(700, parent.width - 40)
@@ -37,7 +37,7 @@ Controls.Dialog {
     contentItem: ColumnLayout {
         spacing: 10
         Controls.Label {
-            text: qsTr("Add a named web page, then arrange its tab like any other dock.")
+            text: qsTr("Add a named web page, then arrange its tab like any other panel.")
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
         }
@@ -87,13 +87,13 @@ Controls.Dialog {
         }
         Controls.Label {
             visible: Workspace.browserDocks.length === 0
-            text: qsTr("No browser docks yet.")
+            text: qsTr("No browser panels yet.")
         }
         Controls.TextField {
             id: nameField
             objectName: "browserDockName"
-            placeholderText: qsTr("Dock name")
-            Accessible.name: qsTr("Dock name")
+            placeholderText: qsTr("Panel name")
+            Accessible.name: qsTr("Panel name")
             Layout.fillWidth: true
             onAccepted: urlField.forceActiveFocus()
         }
@@ -101,7 +101,7 @@ Controls.Dialog {
             id: urlField
             objectName: "browserDockUrl"
             placeholderText: "https://…"
-            Accessible.name: qsTr("Dock URL")
+            Accessible.name: qsTr("Panel URL")
             Layout.fillWidth: true
             selectByMouse: true
             onAccepted: saveButton.clicked()
@@ -117,7 +117,7 @@ Controls.Dialog {
             Controls.Button {
                 id: saveButton
                 objectName: "saveBrowserDock"
-                text: dialog.editingId === "" ? qsTr("Add dock") : qsTr("Save changes")
+                text: dialog.editingId === "" ? qsTr("Add panel") : qsTr("Save changes")
                 onClicked: {
                     if (Workspace.saveBrowserDock(dialog.editingId, nameField.text, urlField.text))
                         dialog.clearEditor();

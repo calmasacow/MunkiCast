@@ -4,6 +4,7 @@
 #include "theme.hpp"
 
 #include "iconprovider.hpp"
+#include "preferences.hpp"
 #include "ltheme/omarchy.hpp"
 
 #include <QColor>
@@ -46,7 +47,16 @@ QColor to_qcolor(ltheme::Color c) {
 Theme* Theme::create(QQmlEngine* engine, QJSEngine*) {
     if (engine)
         engine->addImageProvider(QLatin1String("editicon"), new EditIconProvider);
-    return new Theme;
+    auto* theme = new Theme;
+    if (auto* preferences =
+            engine ? engine->singletonInstance<Preferences*>("MunkiCast", "Preferences") : nullptr)
+        connect(preferences, &Preferences::changed, theme,
+                [theme, followed = preference("systemTheme").toBool()]() mutable {
+                    if (std::exchange(followed, preference("systemTheme").toBool()) !=
+                        preference("systemTheme").toBool())
+                        theme->reload();
+                });
+    return theme;
 }
 
 Theme::Theme(QObject* parent) : QObject(parent) {
@@ -87,11 +97,13 @@ void Theme::apply(const ltheme::Palette& p, QString theme_name) {
     emit changed();
 }
 
+bool Theme::systemPresent() const { return ltheme::omarchy_present(); }
+
 void Theme::reload() {
     debounce_.stop();
     rewatch();
 
-    if (!ltheme::omarchy_present()) {
+    if (!systemPresent() || !preference("systemTheme").toBool()) {
         // Not an Omarchy machine, or Omarchy has not written a theme yet. The built-in palette is
         // the correct answer, not an error.
         if (palette_.source() != "built-in")

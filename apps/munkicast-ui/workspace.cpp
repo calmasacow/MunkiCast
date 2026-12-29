@@ -39,6 +39,16 @@ struct KnownPanel {
     const char* workspace = "";
 };
 
+/// `kAnyPage` marks the ones about the application itself. Every page can open them; only the
+/// show's pages list them.
+constexpr const char* kAnyPage = "*";
+
+/// The pages that run the show: Build, Live, and any arrangement the operator added.
+bool is_show_page(const QString& workspace) {
+    return workspace != QLatin1String("Encode") && workspace != QLatin1String("Media") &&
+           workspace != QLatin1String("Edit") && workspace != QLatin1String("Graphics");
+}
+
 /// Whether a panel belongs on the workspace named `workspace`.
 ///
 /// The Encode tab draws a fixed view and has no dock tree at all, so nothing is ever reopenable
@@ -47,11 +57,9 @@ struct KnownPanel {
 bool panel_belongs_to(const KnownPanel& panel, const QString& workspace) {
     if (workspace == QLatin1String("Encode"))
         return false;
-    if (workspace == QLatin1String("Media") || workspace == QLatin1String("Edit") ||
-        workspace == QLatin1String("Graphics"))
+    if (!is_show_page(workspace))
         return workspace == QLatin1String(panel.workspace);
-    // Build, Live, and any arrangement the operator added: the show's panels.
-    return panel.workspace[0] == '\0';
+    return panel.workspace[0] == '\0' || QLatin1String(panel.workspace) == QLatin1String(kAnyPage);
 }
 
 constexpr std::array kKnownPanels = {
@@ -66,10 +74,10 @@ constexpr std::array kKnownPanels = {
     KnownPanel{"graphics-live", "Graphics Live"},
     KnownPanel{"outputs", "Outputs"},
     KnownPanel{"canvas", "Canvas"},
-    KnownPanel{"info", "Info"},
+    KnownPanel{"info", "Info", kAnyPage},
     KnownPanel{"broadcast-stats", "Broadcast Stats"},
-    KnownPanel{"log", "Log"},
-    KnownPanel{"shortcuts", "Shortcuts"},
+    KnownPanel{"log", "Log", kAnyPage},
+    KnownPanel{"shortcuts", "Shortcuts", kAnyPage},
 
     // Media.
     KnownPanel{"media-tree", "Media Storage", "Media"},
@@ -96,6 +104,38 @@ constexpr std::array kKnownPanels = {
     KnownPanel{"graphics-library", "Library", "Graphics"},
     KnownPanel{"graphics-timeline", "Timeline", "Graphics"},
 };
+
+/// Whether a page may hold a panel at all: its own, or one that is about the application.
+bool page_takes(const QString& workspace, const QString& panel) {
+    const QString kind = panel.section(QLatin1Char(':'), 0, 0);
+    if (kind != panel) // a canvas's own, or a browser: the show's
+        return is_show_page(workspace);
+    for (const KnownPanel& p : kKnownPanels)
+        if (kind == QLatin1String(p.id))
+            return panel_belongs_to(p, workspace) ||
+                   QLatin1String(p.workspace) == QLatin1String(kAnyPage);
+    return true; // not one this shell knows, so not one it can place either
+}
+
+/// Take out what an earlier version let onto a page it is no use on: a streaming panel on Edit.
+void send_home(llayout::Workspaces& all) {
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        const QString page = QString::fromStdString(all.items()[i].name);
+        if (page == QLatin1String("Encode"))
+            continue;
+        llayout::Layout next = all.items()[i].layout;
+        bool changed = false;
+        for (const std::string& panel : next.panels())
+            if (!page_takes(page, QString::fromStdString(panel)))
+                changed = next.close_panel(panel) || changed;
+        if (!changed)
+            continue;
+        if (next.panels().empty())
+            static_cast<void>(all.reset(i));
+        else
+            static_cast<void>(all.set_layout(i, std::move(next)));
+    }
+}
 
 QRectF to_qrect(const llayout::Rect& r) {
     return QRectF{r.x, r.y, r.w, r.h};
@@ -125,6 +165,7 @@ Workspace::Workspace(std::filesystem::path config_path, QObject* parent)
       config_path_(std::move(config_path)) {
     llayout::WorkspacesLoadOutcome outcome = llayout::load_workspaces_or_default(config_path_);
     workspaces_ = std::move(outcome.workspaces);
+    send_home(workspaces_);
     history_.reset(workspaces_.active_layout());
     if (!outcome.complaint.empty()) {
         // ADR-0015 rule 5: fall back to the default *and say so*. A silent fallback is
@@ -600,9 +641,7 @@ QStringList Workspace::closedPanels() const {
     const QString active = activeWorkspaceName();
     // Build, Live, and any arrangement the operator added: the workspaces that run the show.
     // Encode draws a fixed view with no dock tree, so nothing is reopenable there at all.
-    const bool shows_show_panels =
-        active != QLatin1String("Encode") && active != QLatin1String("Media") &&
-        active != QLatin1String("Edit") && active != QLatin1String("Graphics");
+    const bool shows_show_panels = is_show_page(active);
 
     QStringList out;
     for (const KnownPanel& p : kKnownPanels) {
@@ -633,6 +672,19 @@ QStringList Workspace::closedPanels() const {
     }
     return out;
 }
+
+QStringList Workspace::pagePanels() const {
+    const QString page = activeWorkspaceName();
+    QStringList out;
+    for (const KnownPanel& p : kKnownPanels)
+        if (panel_belongs_to(p, page) ||
+            (page != QLatin1String("Encode") && QLatin1String(p.workspace) == QLatin1String(kAnyPage) &&
+             layout().has_panel(p.id)))
+            out << QString::fromLatin1(p.id);
+    return out;
+}
+
+bool Workspace::showPage() const { return is_show_page(activeWorkspaceName()); }
 
 QString Workspace::title(const QString& panel) const {
     for (const auto& dock : browser_docks_) {
@@ -1098,8 +1150,17 @@ bool Workspace::open_at_home(const QString& panel) {
 
 void Workspace::openPanel(const QString& panel) {
     if ((panel.startsWith(QLatin1String("browser:")) && browserDockUrl(panel).isEmpty()) ||
-        panel.isEmpty() || layout().has_panel(to_std(panel)))
+        panel.isEmpty())
         return;
+    // Encoder Flow draws one fixed view, so whatever is asked for there is shown on Build.
+    if (activeWorkspaceName() == QLatin1String("Encode"))
+        showWorkspace(QStringLiteral("Build"));
+    if (layout().has_panel(to_std(panel)))
+        return;
+    if (!page_takes(activeWorkspaceName(), panel)) {
+        emit notice(QStringLiteral("%1 is not a panel of this page.").arg(title(panel)));
+        return;
+    }
 
     if (open_at_home(panel))
         return;
@@ -1277,6 +1338,7 @@ void Workspace::recallLayout() {
     }
     working_.reset();
     workspaces_ = std::move(outcome.workspaces);
+    send_home(workspaces_);
     // Through the history, so a recall that turns out to be the wrong call is one Ctrl+Z away.
     history_.commit(workspaces_.active_layout());
     layout_source_ = QString::fromStdString(config_path_.string());

@@ -184,6 +184,12 @@ Item {
 
         videoOutput: output
         audioOutput: AudioOutput {
+            id: speaker
+            readonly property string wanted: Preferences.values.editSpeaker
+            Binding on device {
+                when: speaker.wanted !== ""
+                value: Edit.speaker(speaker.wanted)
+            }
             volume: Edit.monitorVolume
             muted: Edit.monitorMuted
         }

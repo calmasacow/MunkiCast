@@ -21,6 +21,9 @@ namespace munkicast::ui {
 [[nodiscard]] QString cache_dir();
 [[nodiscard]] bool caching_enabled();
 
+/// One of the settings in `Preferences::values`, for code with no QML engine to ask.
+[[nodiscard]] QVariant preference(const char* key);
+
 /// The project problems the operator chose never to see again, by `Document`'s key for them.
 [[nodiscard]] bool problem_hidden(const QString& key);
 /// False when the preferences file cannot be written, and then nothing changed.
@@ -51,6 +54,9 @@ class Preferences : public QObject {
     /// A map rather than a property each, because they are the page's to add to. A key that is
     /// not there is at its default, which the page knows and this does not.
     Q_PROPERTY(QVariantMap editPage READ editPage NOTIFY changed)
+    /// The plain settings of the Preferences window, every one of them present: what was chosen,
+    /// or its default. The table in preferences.cpp says which there are and what each may be.
+    Q_PROPERTY(QVariantMap values READ values NOTIFY changed)
 
   public:
     /// Where preferences live. Call before the QML engine instantiates the singleton; this
@@ -79,6 +85,10 @@ class Preferences : public QObject {
     Q_INVOKABLE bool setGraphicsToolsSplit(double share);
     [[nodiscard]] QVariantMap editPage() const;
     Q_INVOKABLE void setEditPage(const QString& key, const QVariant& value);
+    [[nodiscard]] QVariantMap values() const;
+    /// Saves. False when there is no such setting, the value is not one it may have, or the
+    /// preferences file cannot be written; nothing changed then.
+    Q_INVOKABLE bool set(const QString& key, const QVariant& value);
 
   signals:
     void changed();

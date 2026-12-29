@@ -186,7 +186,7 @@ requirements and features that remain unavailable.
 ./build/linux/apps/munkicast/munkicast probe
 ```
 
-[Custom browser docks](docs/browser-docks.md) are available under **Docks > Custom Browser Docks…**.
+[Custom browser panels](docs/browser-docks.md) are available under **Panels > Custom Browser Panels…**.
 
 When using the older `build-make` launch path, rebuild that same directory before restarting:
 

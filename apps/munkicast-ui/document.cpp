@@ -78,10 +78,20 @@ QString node_display_name(const ldoc::Project& project, const ldoc::Node& node) 
     return qstr(node.name);
 }
 
+/// "60000/1001", as the Preferences window keeps a frame rate.
+ldoc::Fps preferred_rate(const char* key) {
+    const QString rate = preference(key).toString();
+    return {rate.section('/', 0, 0).toInt(), rate.section('/', 1).toInt()};
+}
+
 } // namespace
 
 ldoc::Project Document::studioProject(std::string name) {
     auto p = ldoc::make_default_project(std::move(name));
+    auto& canvas = p.canvases.front();
+    canvas.width = preference("canvasWidth").toInt();
+    canvas.height = preference("canvasHeight").toInt();
+    canvas.fps = preferred_rate("canvasRate");
     auto encode = Document::defaultEncode(p.canvases.front());
     encode.name = "Main Output";
     ldoc::Output destination;
@@ -95,6 +105,7 @@ ldoc::Project Document::studioProject(std::string name) {
     audio.id = ldoc::Id::generate();
     audio.name = "AAC Program";
     audio.bus = p.buses.front().id;
+    audio.bitrate_kbps = preference("audioKbps").toInt();
     destination.audio_encode = audio.id;
     p.audio_encodes.push_back(audio);
 #endif
@@ -162,7 +173,6 @@ Document::Document(QObject* parent) : QObject(parent) {
     // Saving is debounced rather than on every command: a rename is one keystroke at a time, and
     // an fsync per keystroke is both slow and pointless when the journal already has it durably.
     autosave_.setSingleShot(true);
-    autosave_.setInterval(2000);
     connect(&autosave_, &QTimer::timeout, this, [this] {
         if (session_->dirty() && !session_->path().empty() && !live_)
             saveInBackground();
@@ -1580,7 +1590,7 @@ void Document::rebuild() {
     // Only real edits make the document dirty -- takes do not -- so a scene change never arms a
     // save. Nothing is saved while recording or streaming; setLive(false) catches up.
     if (!session_->path().empty() && session_->dirty() && !live_)
-        autosave_.start();
+        autosave_.start(preference("autosaveSeconds").toInt() * 1000);
 }
 
 void Document::run(const ldoc::Command& command) {
@@ -1702,14 +1712,26 @@ ldoc::Encode Document::defaultEncode(const ldoc::Canvas& canvas) {
     e.id = ldoc::Id::generate();
     e.canvas = canvas.id;
     e.name = canvas.name + " Output";
+    const std::int64_t kbps = preference("videoKbps").toInt();
+    e.encoder.bitrate_kbps = static_cast<std::int32_t>(kbps);
+    e.encoder.keyframe_interval_ms =
+        static_cast<std::int32_t>(std::lround(preference("keyframeSeconds").toDouble() * 1000));
 #ifdef _WIN32
     e.encoder.implementation = "mediafoundation";
 #else
-    e.encoder.preset = "medium";
-    e.encoder.extra = {{"x264.custom_buffer", false}, {"x264.buffer_kbps", std::int64_t{6000}},
+    // "hevc/nvenc", or nothing for x264, which every machine has.
+    if (const QString chosen = preference("encoder").toString(); chosen.contains('/')) {
+        e.encoder.codec = to_std(chosen.section('/', 0, 0));
+        e.encoder.implementation = to_std(chosen.section('/', 1));
+    }
+    const bool nvenc = e.encoder.implementation == "nvenc";
+    e.encoder.preset = e.encoder.implementation == "x264" ? "medium" : nvenc ? "p5" : "";
+    e.encoder.extra = {{"x264.custom_buffer", false}, {"x264.buffer_kbps", kbps},
         {"x264.profile", std::string{"main"}}, {"x264.tune", std::string{"film"}},
-        {"audio.codec", std::string{"aac"}}, {"audio.bitrate_kbps", std::int64_t{160}},
+        {"audio.codec", std::string{"aac"}}, {"audio.bitrate_kbps", std::int64_t{preference("audioKbps").toInt()}},
         {"audio.track", std::int64_t{1}}, {"audio.vod_track", std::int64_t{0}}};
+    if (nvenc)
+        e.encoder.extra["nvenc.profile"] = std::string{e.encoder.codec == "h264" ? "high" : "main"};
     const bool vertical = canvas.height > canvas.width;
     const double scale = std::min({1.0, (vertical ? 1080.0 : 1920.0) / canvas.width,
                                   (vertical ? 1920.0 : 1080.0) / canvas.height});
@@ -1724,9 +1746,11 @@ void Document::addCanvas(const QString& name, bool vertical) {
     ldoc::Canvas c;
     c.id = ldoc::Id::generate();
     c.name = name.isEmpty() ? std::string{"Canvas"} : to_std(name);
-    c.width = vertical ? 1080 : 1920;
-    c.height = vertical ? 1920 : 1080;
-    c.fps = {60, 1};
+    const int across = preference("canvasWidth").toInt();
+    const int down = preference("canvasHeight").toInt();
+    c.width = vertical ? std::min(across, down) : std::max(across, down);
+    c.height = vertical ? std::max(across, down) : std::min(across, down);
+    c.fps = preferred_rate("canvasRate");
     auto e = defaultEncode(c);
     ldoc::Output o;
     o.id = ldoc::Id::generate();
@@ -4444,6 +4468,7 @@ void Document::initializeEncodeGraph() {
             ldoc::AudioEncode a;
             a.id = ldoc::Id::generate();
             a.name = "Program AAC";
+            a.bitrate_kbps = preference("audioKbps").toInt();
             a.bus = bus->id;
             a.position = {400.0, 60.0 + 170.0 * static_cast<double>(encodes.size())};
             audio.push_back(a);
@@ -4473,8 +4498,13 @@ void Document::initializeEncodeGraph() {
         // A recording goes into the project's own Recordings folder unless the operator says
         // otherwise, which is what puts it in front of them on the Media tab afterwards. Only
         // for an output being created here: an existing one keeps wherever it was pointed.
-        if (kind == ldoc::DestinationKind::File && !session_->path().empty())
+        const auto folder = preference("recordingFolder").toString();
+        if (kind == ldoc::DestinationKind::File && !folder.isEmpty())
+            o.destination.url = to_std(folder);
+        else if (kind == ldoc::DestinationKind::File && !session_->path().empty())
             o.destination.url = (session_->path() / "Recordings").string();
+        o.destination.replay_seconds = preference("replaySeconds").toUInt();
+        o.destination.replay_memory_mb = preference("replayMegabytes").toUInt();
         o.position = {origin.x + 360.0, next_y};
         next_y += 170.0;
         steps.push_back(ldoc::AddOutput{o, outputs.size()});
@@ -4882,7 +4912,7 @@ void Document::addAudioEncode() {
     e.id = ldoc::Id::generate();
     e.bus = bus->id;
     e.codec = "aac";
-    e.bitrate_kbps = 160;
+    e.bitrate_kbps = preference("audioKbps").toInt();
     // Named for what it is, never for a destination -- the same rule as an encode.
     e.name = std::format("AAC {}", e.bitrate_kbps);
     run(ldoc::AddAudioEncode{std::move(e), p.audio_encodes.size()});
@@ -5025,6 +5055,8 @@ QString Document::recordingDirectory() const {
         if (output.destination.kind == ldoc::DestinationKind::File &&
             !output.destination.url.empty())
             return qstr(output.destination.url);
+    if (const auto folder = preference("recordingFolder").toString(); !folder.isEmpty())
+        return folder;
     return session_->path().empty() ? QDir::homePath()
                                    : qstr(session_->path().parent_path().string());
 }
@@ -5066,18 +5098,50 @@ QString Document::recordingPathFor(const QString& encodeId) const {
     if (!e)
         return {};
     const auto base = std::filesystem::path{recordingDirectory().toStdString()};
-    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-hhmmss-zzz"));
+    const QDateTime now = QDateTime::currentDateTime();
     QString name = qstr(e->name).simplified();
     name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("-"));
     if (name.isEmpty())
         name = QStringLiteral("recording");
 #ifdef _WIN32
-    const auto filename = QStringLiteral("%1-%2-%3.mp4");
+    const auto suffix = QStringLiteral(".mp4");
 #else
-    const auto filename = QStringLiteral("%1-%2-%3.mkv");
+    const auto suffix = QStringLiteral(".mkv");
 #endif
-    return qstr(
-        (base / filename.arg(name, stamp, id_str(ldoc::Id::generate())).toStdString()).string());
+    const auto at = [&](const QString& stem) {
+        return qstr((base / to_std(stem + suffix)).string());
+    };
+    const QString pattern = preference("recordingName").toString();
+    if (pattern.isEmpty())
+        return at(QStringLiteral("%1-%2-%3")
+                      .arg(name, now.toString(QStringLiteral("yyyyMMdd-hhmmss-zzz")),
+                           id_str(ldoc::Id::generate())));
+    // A name of the operator's own can come round again, and a recording never starts over an
+    // existing file: count up past what is there and past what this run has already given out,
+    // which may not have been written yet.
+    const QString stem = recordingName(pattern, name, now);
+    static QSet<QString> given;
+    QString path = at(stem);
+    for (int n = 2; given.contains(path) || QFileInfo::exists(path); ++n)
+        path = at(QStringLiteral("%1-%2").arg(stem).arg(n));
+    given.insert(path);
+    return path;
+}
+
+QString Document::recordingName(const QString& pattern, const QString& output,
+                                const QDateTime& when) {
+    QString name = pattern;
+    name.replace(QStringLiteral("{output}"), output);
+    name.replace(QStringLiteral("{date}"), when.toString(QStringLiteral("yyyy-MM-dd")));
+    name.replace(QStringLiteral("{time}"), when.toString(QStringLiteral("hh-mm-ss")));
+    // Whatever a file name may not have on any of the three systems.
+    static const QRegularExpression refused(QStringLiteral("[\\x00-\\x1f<>:\"/\\\\|?*]+"));
+    name = name.replace(refused, QStringLiteral("-")).simplified().left(120);
+    while (name.startsWith(QLatin1Char('.')))
+        name.remove(0, 1);
+    while (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' ')))
+        name.chop(1);
+    return name.isEmpty() ? QStringLiteral("recording") : name;
 }
 
 QString Document::encodeCanvasOf(const QString& encodeId) const {

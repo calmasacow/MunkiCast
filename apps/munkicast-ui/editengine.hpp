@@ -4,6 +4,7 @@
 
 #include "editpaint.hpp"
 
+#include <QAudioDevice>
 #include <QImage>
 #include <QObject>
 #include <QPointer>
@@ -25,6 +26,9 @@
 class QThread;
 
 namespace munkicast::ui {
+
+/// The device with this id, or the system's own choice when it is not there.
+[[nodiscard]] QAudioDevice speaker_by_id(const QString& id);
 
 /// The picture and the sound under the Edit page's playhead.
 ///
@@ -50,6 +54,8 @@ class EditEngine : public QObject {
     /// Sound from a place on the timeline, `rate` times its speed, as of now. Zero stops it.
     void run(ldoc::Frame from, double rate);
     void setVolume(double volume);
+    /// The device to play on, by its id. Empty for the system's own choice.
+    void setSpeaker(const QString& id);
 
     /// How large a viewer wants its pictures. The largest asked for is what is made.
     void want(const QObject* viewer, const QSize& size);

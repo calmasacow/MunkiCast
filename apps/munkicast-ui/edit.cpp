@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "edit.hpp"
+#include "preferences.hpp"
 
 #include "deliver.hpp"
 #include "media.hpp"
@@ -12,6 +13,7 @@
 
 #include <QCursor>
 #include <QGuiApplication>
+#include <QMediaDevices>
 
 #include "assetcache.hpp"
 #include "clipart.hpp"
@@ -116,6 +118,17 @@ Edit* Edit::create(QQmlEngine* engine, QJSEngine*) {
         // singletons are first touched in does not matter.
         e->document_ = engine->singletonInstance<Document*>("MunkiCast", "Document");
         e->art_ = engine->singletonInstance<ClipArt*>("MunkiCast", "ClipArt");
+        e->preferences_ = engine->singletonInstance<Preferences*>("MunkiCast", "Preferences");
+        if (e->preferences_) {
+            const auto follow = [e] {
+                e->setSnapping(preference("snapping").toBool());
+                e->setLinkedSelection(preference("linkedSelection").toBool());
+                if (e->engine_)
+                    e->engine_->setSpeaker(preference("editSpeaker").toString());
+            };
+            follow();
+            connect(e->preferences_, &Preferences::changed, e, follow);
+        }
         if (e->document_) {
             // The project folder, not the show collection: timelines live in the project's
             // Timelines/ folder, and switching collections inside one project keeps them.
@@ -816,12 +829,12 @@ void Edit::appendMedia(const QString& path, const QString& trackId) {
     }
 
     // The length is the file's own, in this timeline's frames. A file that cannot be probed
-    // gets five seconds rather than nothing: a clip of unknown length is still an edit the
+    // gets the usual length of a still rather than nothing: a clip of unknown length is still an edit the
     // operator can trim, and a refusal here would stop them working over a probe failure.
     const double seconds = probed(path).duration;
     const double fps = h->document().fps.hz();
     const auto frames = static_cast<ldoc::Frame>(
-        seconds > 0.0 ? seconds * fps : 5.0 * fps);
+        seconds > 0.0 ? seconds * fps : preference("stillSeconds").toDouble() * fps);
 
     ldoc::Clip clip;
     clip.id = ldoc::Id::generate();
@@ -1523,6 +1536,7 @@ void Edit::stepEdit(bool forward) {
 EditEngine* Edit::engine() {
     if (!engine_) {
         engine_ = new EditEngine(this);
+        engine_->setSpeaker(preference("editSpeaker").toString());
         engine_->setVolume(monitor_muted_ ? 0.0 : monitor_volume_);
         feedEngine();
         engine_->show(playhead());
@@ -1544,6 +1558,16 @@ NestedTimelines Edit::inside(const ldoc::Timeline& timeline) const {
     gather(timeline);
     return found;
 }
+
+QVariantList Edit::speakers() const {
+    QVariantList out;
+    for (const QAudioDevice& there : QMediaDevices::audioOutputs())
+        out.append(QVariantMap{{QStringLiteral("id"), QString::fromUtf8(there.id())},
+                               {QStringLiteral("name"), there.description()}});
+    return out;
+}
+
+QAudioDevice Edit::speaker(const QString& id) const { return speaker_by_id(id); }
 
 QVariantList Edit::deliveryFormats() const {
     QVariantList out;

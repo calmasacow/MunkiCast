@@ -34,6 +34,9 @@ Item {
         collectionName = action === "duplicate" ? Document.projectName + qsTr(" Copy")
             : action === "new" || action === "import" ? "" : Document.projectName;
         path = "";
+        canvasWidth = Preferences.values.canvasWidth;
+        canvasHeight = Preferences.values.canvasHeight;
+        [fpsNum, fpsDen] = Preferences.values.canvasRate.split("/").map(Number);
         errorText = "";
         reportText = "";
         format = action === "export" ? "MunkiCast native" : "OBS JSON";

@@ -230,7 +230,8 @@ int main(int argc, char** argv) {
     QObject::connect(&preview, &munkicast::ui::Preview::notice, &app, say);
 
     // Reopen the project that was open at close, as the Linux shell does.
-    if (!check && !parser.isSet(project_opt)) {
+    if (!check && !parser.isSet(project_opt) &&
+        munkicast::ui::preference("reopenProject").toBool()) {
         const QVariantList recent = document.recentProjects();
         const QString last =
             recent.isEmpty() ? QString{}

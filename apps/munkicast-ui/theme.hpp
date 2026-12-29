@@ -44,6 +44,8 @@ public:
 
     /// Re-read the theme now. Safe to call when there is no Omarchy on the machine.
     Q_INVOKABLE void reload();
+    /// Whether this desktop has colours of its own to follow.
+    Q_INVOKABLE [[nodiscard]] bool systemPresent() const;
 
 signals:
     void changed();

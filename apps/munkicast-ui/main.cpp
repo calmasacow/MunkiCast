@@ -18,6 +18,7 @@
 #include "ldoc/json.hpp"
 #include "ldoc/project_io.hpp"
 #include "llayout/serialize.hpp"
+#include "pagecheck.hpp"
 #include "preferences.hpp"
 #include "preview.hpp"
 #include "shortcuts.hpp"
@@ -373,9 +374,9 @@ int main(int argc, char** argv) {
 
     // Reopen the project that was open at close. Only the collection used to come back,
     // so the shell started on a show with no project around it: no pool, no folders,
-    // nothing to save into. A preference for "last project or project manager" goes
-    // here once the manager exists.
-    if (!check && !parser.isSet(project_opt)) {
+    // nothing to save into.
+    if (!check && !parser.isSet(project_opt) &&
+        munkicast::ui::preference("reopenProject").toBool()) {
         const QVariantList recent = document.recentProjects();
         const QString last = recent.isEmpty()
             ? QString{} : recent.front().toMap().value(QStringLiteral("path")).toString();
@@ -766,6 +767,13 @@ int main(int argc, char** argv) {
                                   "graphics-tools",
                                   "graphics-stage", "graphics-properties", "graphics-data",
                                   "graphics-library", "graphics-timeline"}) {
+                const QByteArray panel{id};
+                workspace.showWorkspace(panel == "export-queue" || panel.startsWith("media-")
+                                            ? QStringLiteral("Media")
+                                        : panel.startsWith("edit-") ? QStringLiteral("Edit")
+                                        : panel.startsWith("graphics-") && panel != "graphics-live"
+                                            ? QStringLiteral("Graphics")
+                                            : QStringLiteral("Build"));
                 workspace.closePanel(QLatin1String(id));
                 workspace.openPanel(QLatin1String(id));
                 workspace.activate(QLatin1String(id));
@@ -782,6 +790,7 @@ int main(int argc, char** argv) {
                     return false;
                 }), qPrintable(QStringLiteral("dock loads on first reopen: %1").arg(QLatin1String(id))));
             }
+            workspace.showWorkspace(QStringLiteral("Build"));
             report(workspace.saveBrowserDock({}, QStringLiteral("Panel QA browser"),
                                             QStringLiteral("http://127.0.0.1:1/")),
                    "create an isolated browser dock");
@@ -820,13 +829,15 @@ int main(int argc, char** argv) {
             pump(300);
             report(!websocket->running() && !mcp->running(), "MCP and WebSocket default to stopped");
             auto* menu = window->findChild<QObject*>(QStringLiteral("menuMcpSettings"));
-            report(menu && QMetaObject::invokeMethod(menu, "triggered"), "Tools > MCP Server Settings opens its own panel");
+            report(menu && QMetaObject::invokeMethod(menu, "triggered"), "Tools > MCP Server Settings opens Preferences at Connections");
             pump(100);
-            auto* dialog = window->findChild<QObject*>(QStringLiteral("mcpSettingsDialog"));
-            auto* enabled = window->findChild<QObject*>(QStringLiteral("mcpEnabled"));
-            auto* apply = window->findChild<QObject*>(QStringLiteral("applyMcpSettings"));
+            auto* preferencesWindow = window->findChild<QQuickWindow*>(QStringLiteral("preferencesDialog"));
+            const auto setting = [&](const char* name) { return munkicast::ui::preference_item(preferencesWindow, name); };
+            auto* dialog = setting("mcpSettingsDialog");
+            auto* enabled = setting("mcpEnabled");
+            auto* apply = setting("applyMcpSettings");
             report(dialog && dialog->property("visible").toBool() && enabled && apply &&
-                       window->findChild<QObject*>(QStringLiteral("mcpToken")), "MCP settings expose their own port, token and enable control");
+                       setting("mcpToken"), "MCP settings expose their own port, token and enable control");
             report(!mcp->apply(true, 4466, QStringLiteral("short")) && !mcp->running(), "MCP rejects weak tokens");
             QTcpServer reservation;
             report(reservation.listen(QHostAddress::LocalHost, 0), "MCP check reserves an independent port");
@@ -840,10 +851,9 @@ int main(int argc, char** argv) {
                 pump(100);
                 if (parser.isSet(shot_opt)) {
                     QDir().mkpath(parser.value(shot_opt));
-                    if (auto* settingsWindow = qobject_cast<QQuickWindow*>(dialog))
-                        settingsWindow->grabWindow().save(parser.value(shot_opt) + "/mcp-settings.png");
+                    preferencesWindow->grabWindow().save(parser.value(shot_opt) + "/mcp-settings.png");
                 }
-                QMetaObject::invokeMethod(dialog, "close");
+                preferencesWindow->close();
             }
             report(mcp->running() && !websocket->running(), "Native MCP listens with WebSocket completely disabled");
             QFile settings(checkPreferences.filePath(QStringLiteral("mcp.json")));
@@ -2513,11 +2523,12 @@ int main(int argc, char** argv) {
                        QMetaObject::invokeMethod(websocketMenu, "triggered"),
                    "Tools > WebSocket Server Settings is enabled and opens");
             pump(100);
-            auto* websocketDialog = window->findChild<QObject*>(QStringLiteral("websocketSettingsDialog"));
-            auto* websocketEnabled = window->findChild<QObject*>(QStringLiteral("websocketEnabled"));
-            auto* websocketPassword = window->findChild<QObject*>(QStringLiteral("websocketPassword"));
-            auto* websocketApply = window->findChild<QObject*>(QStringLiteral("applyWebsocketSettings"));
-            auto* websocketMode = window->findChild<QObject*>(QStringLiteral("websocketMode"));
+            auto* preferencesWindow = window->findChild<QQuickWindow*>(QStringLiteral("preferencesDialog"));
+            auto* websocketDialog = munkicast::ui::preference_item(preferencesWindow, "websocketSettingsDialog");
+            auto* websocketEnabled = munkicast::ui::preference_item(preferencesWindow, "websocketEnabled");
+            auto* websocketPassword = munkicast::ui::preference_item(preferencesWindow, "websocketPassword");
+            auto* websocketApply = munkicast::ui::preference_item(preferencesWindow, "applyWebsocketSettings");
+            auto* websocketMode = munkicast::ui::preference_item(preferencesWindow, "websocketMode");
             report(websocketDialog && websocketDialog->property("visible").toBool() &&
                        websocketEnabled && websocketPassword && websocketApply && websocketMode &&
                        websocketMode->property("y").toDouble() > websocketPassword->property("y").toDouble(),
@@ -2531,11 +2542,9 @@ int main(int argc, char** argv) {
                 QMetaObject::invokeMethod(websocketApply, "clicked");
                 pump(100);
                 if (parser.isSet(shot_opt)) {
-                    auto* settingsWindow = qobject_cast<QQuickWindow*>(websocketDialog);
-                    if (settingsWindow)
-                        settingsWindow->grabWindow().save(parser.value(shot_opt) + QStringLiteral("/websocket-settings.png"));
+                    preferencesWindow->grabWindow().save(parser.value(shot_opt) + QStringLiteral("/websocket-settings.png"));
                 }
-                QMetaObject::invokeMethod(websocketDialog, "close");
+                preferencesWindow->close();
             }
             report(websocket->running() && websocket->port() == port && websocket->error().isEmpty(),
                    "Apply starts the local WebSocket server immediately");
@@ -2645,14 +2654,14 @@ int main(int argc, char** argv) {
                                            : QStringLiteral("http://127.0.0.1:1/");
             auto* action = window->findChild<QObject*>(QStringLiteral("menuBrowserDocks"));
             report(action && QMetaObject::invokeMethod(action, "triggered"),
-                   "Docks > Custom Browser Docks opens the editor");
+                   "Panels > Custom Browser Panels opens the editor");
             QCoreApplication::processEvents();
             auto* dialog = window->findChild<QObject*>(QStringLiteral("browserDocksDialog"));
             auto* name = window->findChild<QObject*>(QStringLiteral("browserDockName"));
             auto* url = window->findChild<QObject*>(QStringLiteral("browserDockUrl"));
             auto* save = window->findChild<QObject*>(QStringLiteral("saveBrowserDock"));
             report(dialog && dialog->property("visible").toBool() && name && url && save,
-                   "browser dock editor exposes name, URL and Add dock controls");
+                   "browser dock editor exposes name, URL and Add panel controls");
             report(!workspace.saveBrowserDock({}, {}, test_url) &&
                        !workspace.saveBrowserDock({}, QStringLiteral("Check"), QStringLiteral("file:///etc/passwd")),
                    "browser docks reject empty names and non-web URLs");
@@ -3007,13 +3016,17 @@ int main(int argc, char** argv) {
                     settle();
                     report(!menus.front()->property("statusBarVisible").toBool(),
                            "the Status Bar menu action changes the visible chrome");
-                    menus.front()->setProperty("statusBarVisible", true);
+                    preferences->set(QStringLiteral("statusBar"), true);
                 }
                 QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
                 QCoreApplication::sendEvent(window, &escape);
                 break;
             }
         }
+
+        munkicast::ui::check_pages(window, workspace, document, *preferences,
+                                   parser.isSet(shot_opt) ? parser.value(shot_opt) : QString{},
+                                   settle, report);
 
         const QImage resting = grab();
         report(!resting.isNull() && resting.width() > 0, "the window renders a frame at rest");
@@ -8697,6 +8710,18 @@ int main(int argc, char** argv) {
                             click(record_button);
                             for (int i = 0; i < 20 && preview.recordingPending(); ++i) pump(100);
                             report(preview.recording(), "the persistent Record button starts recording");
+                            window->close();
+                            pump(50);
+                            const auto asked =
+                                collect(window->contentItem(), QStringLiteral("quitConfirm"));
+                            report(window->isVisible() && preview.recording() && asked.size() == 1 &&
+                                       asked.front()->isVisible(),
+                                   "closing the window while recording asks first");
+                            for (auto* keep : collect(window->contentItem(), QStringLiteral("quitCancel")))
+                                QMetaObject::invokeMethod(keep, "clicked");
+                            report(asked.size() == 1 && !asked.front()->isVisible() &&
+                                       preview.recording(),
+                                   "and Keep Running goes on recording");
                             const auto written = preview.recordingPath();
                             const auto canvas_id = QString::fromStdString(canvas->id.to_string());
                             const auto initial_frames = preview.renderStats(canvas_id).value("frames").toULongLong();

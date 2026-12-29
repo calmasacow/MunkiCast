@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <QAudioDevice>
 #include <QElapsedTimer>
 #include <QObject>
 #include <QQmlEngine>
@@ -349,6 +350,10 @@ public:
                                     const QString& trackId = {}, int frame = -1);
     /// The effects library: headings and rows.
     Q_INVOKABLE [[nodiscard]] QVariantList library() const;
+    /// [{id, name}]: what this page can play its sound on.
+    Q_INVOKABLE [[nodiscard]] QVariantList speakers() const;
+    /// The one with this id, or the system's own choice when it is not there.
+    Q_INVOKABLE [[nodiscard]] QAudioDevice speaker(const QString& id) const;
 
     /// Whether a clip's file is not there to be read.
     Q_INVOKABLE [[nodiscard]] bool offline(const QString& path) const;
@@ -746,6 +751,7 @@ private:
         nested_;
 
     class ClipArt* art_ = nullptr;
+    class Preferences* preferences_ = nullptr;
     ldoc::Workbench bench_;
     QTimer* transport_ = nullptr;
     double rate_ = 0.0;

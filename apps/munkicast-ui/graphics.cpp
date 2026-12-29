@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "graphics.hpp"
+#include "preferences.hpp"
 
 #include "document.hpp"
 
@@ -497,6 +498,12 @@ QString Graphics::adopt(GraphicBundle bundle) {
 QString Graphics::createGraphic(const QString& name) {
     ldoc::Graphic g;
     g.name = name.isEmpty() ? tr("Graphic").toStdString() : name.toStdString();
+    g.width = preference("graphicWidth").toInt();
+    g.height = preference("graphicHeight").toInt();
+    const QString rate = preference("graphicRate").toString();
+    g.fps = {rate.section(QLatin1Char('/'), 0, 0).toInt(), rate.section(QLatin1Char('/'), 1).toInt()};
+    g.duration = std::max<ldoc::Frame>(
+        1, std::llround(preference("graphicSeconds").toDouble() * g.fps.hz()));
     return adopt({std::move(g), {}});
 }
 

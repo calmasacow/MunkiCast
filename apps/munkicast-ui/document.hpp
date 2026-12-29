@@ -8,6 +8,7 @@
 #include "lsession/local_session.hpp"
 
 #include <QAbstractItemModel>
+#include <QDateTime>
 #include <QDeadlineTimer>
 #include <QObject>
 #include <QSize>
@@ -559,6 +560,10 @@ public:
     [[nodiscard]] QVariantList codecs() const;
     /// The ones that work on this computer, which are the ones to offer.
     Q_PROPERTY(QVariantList encoders READ encoders NOTIFY encodersChanged)
+    /// A recording's file name from the pattern in Preferences: {output}, {date} and {time}.
+    Q_INVOKABLE [[nodiscard]] static QString recordingName(const QString& pattern,
+                                                           const QString& output,
+                                                           const QDateTime& when);
     [[nodiscard]] QVariantList encoders() const;
     Q_INVOKABLE [[nodiscard]] QString encoderTitle(const QString& codec,
                                                    const QString& implementation) const;
@@ -637,6 +642,8 @@ public:
     Q_INVOKABLE bool applyEncoderPreset(const QString& encodeId, const QString& name);
     Q_INVOKABLE bool removeEncoderPreset(const QString& name);
     static ldoc::Encode defaultEncode(const ldoc::Canvas& canvas);
+    /// A scene collection as a new one starts out.
+    static ldoc::Project studioProject(std::string name);
 
     /// Point an encode at a different canvas. Without this a second canvas can never be
     /// streamed: `addEncode` uses whichever canvas is current and nothing could change it
@@ -890,7 +897,6 @@ private:
     std::set<QString> hidden_for_now_;
 
     void rebuild();
-    static ldoc::Project studioProject(std::string name);
     void initCollections();
 
     /// The open project's directory and name. Empty when the shell was started on a

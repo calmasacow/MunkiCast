@@ -62,6 +62,14 @@ Item {
                 panel.makeBin(panel.place && panel.place.kind === "bin" ? Media.openBin : "", false);
             else if (what === "import")
                 panel.bringMedia(Media.openBin);
+            else if (what === "new-smart-bin")
+                smart.open("");
+            else if (what === "new-shared-bin")
+                panel.makeBin("", true);
+            else if (what === "add-folder")
+                panel.bringFolder("");
+            else if (what === "find-missing")
+                panel.findMissing();
             else if (what === "rename" && Media.selectedItem.key)
                 panel.renameClip(Media.selectedItem.key, Media.selectedItem.name);
         }

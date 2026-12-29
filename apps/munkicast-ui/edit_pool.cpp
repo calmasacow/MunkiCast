@@ -5,6 +5,7 @@
 // and what the timelines have to say about the pool's files.
 
 #include "edit.hpp"
+#include "preferences.hpp"
 
 #include "assetcache.hpp"
 #include "clipart.hpp"
@@ -127,10 +128,10 @@ std::optional<Edit::Incoming> Edit::fromPool(const QString& key) const {
     if (!in.video && !in.audio)
         return std::nullopt;
     const int frames = sourceFrames(in.path);
-    // A still has no length to take, so it gets the usual five seconds.
+    // A still has no length to take, so it gets the one in Preferences.
     Frame out = frames > 0 && Media::kindOf(in.path) != QLatin1String("still")
                     ? frames
-                    : Frame(std::lround(5.0 * fps()));
+                    : Frame(std::lround(preference("stillSeconds").toDouble() * fps()));
     if (const ldoc::PoolClip* said = pool ? pool->said(key) : nullptr) {
         in.in = static_cast<Frame>(std::lround(said->in.value_or(0.0) * fps()));
         if (said->out)
@@ -214,19 +215,20 @@ bool Edit::placeClips(const QStringList& keys, const QString& how) {
 }
 
 QString Edit::timelineFromClips(const QStringList& keys, const QString& name) {
-    // The shape of the first picture among them. Sound alone gets the usual one.
-    int num = 30;
-    int den = 1;
-    int width = 1920;
-    int height = 1080;
+    // The shape of the first picture among them. Sound alone gets the one in Preferences.
+    const QString rate = preference("timelineRate").toString();
+    int num = rate.section(QLatin1Char('/'), 0, 0).toInt();
+    int den = rate.section(QLatin1Char('/'), 1).toInt();
+    int width = preference("timelineWidth").toInt();
+    int height = preference("timelineHeight").toInt();
     const Media* pool = media();
     for (const MediaItem& item : pool ? pool->items() : QVector<MediaItem>{}) {
         if (!keys.contains(item.key) || item.kind != QLatin1String("video") ||
             item.probe.fps <= 0.0)
             continue;
-        const double rate = item.probe.fps;
-        const int whole = static_cast<int>(std::lround(rate));
-        const bool ntsc = std::abs(rate - whole * 1000.0 / 1001.0) < std::abs(rate - whole);
+        const double hz = item.probe.fps;
+        const int whole = static_cast<int>(std::lround(hz));
+        const bool ntsc = std::abs(hz - whole * 1000.0 / 1001.0) < std::abs(hz - whole);
         num = std::clamp(whole, 1, 240) * (ntsc ? 1000 : 1);
         den = ntsc ? 1001 : 1;
         // Even, which every encoder it will be exported by insists on.

@@ -57,6 +57,11 @@ class Workspace : public QObject {
     Q_PROPERTY(int panelCount READ panelCount NOTIFY layoutChanged)
     Q_PROPERTY(int dividerCount READ dividerCount NOTIFY layoutChanged)
     Q_PROPERTY(QStringList closedPanels READ closedPanels NOTIFY layoutChanged)
+    /// Every panel of the page on screen, open or closed, for its Panels menu. The per-canvas
+    /// and browser panels are not among them: they have menus of their own.
+    Q_PROPERTY(QStringList pagePanels READ pagePanels NOTIFY layoutChanged)
+    /// Whether that page runs the show: Build, Live, or one the operator added.
+    Q_PROPERTY(bool showPage READ showPage NOTIFY workspacesChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY layoutChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY layoutChanged)
     Q_PROPERTY(QString layoutSource READ layoutSource NOTIFY layoutChanged)
@@ -106,6 +111,8 @@ public:
     [[nodiscard]] int panelCount() const;
     [[nodiscard]] int dividerCount() const;
     [[nodiscard]] QStringList closedPanels() const;
+    [[nodiscard]] QStringList pagePanels() const;
+    [[nodiscard]] bool showPage() const;
     [[nodiscard]] bool canUndo() const { return history_.can_undo(); }
     [[nodiscard]] bool canRedo() const { return history_.can_redo(); }
     [[nodiscard]] QString layoutSource() const { return layout_source_; }
@@ -228,7 +235,7 @@ public:
     /// of Save Layout: without it, saving is a promise the operator cannot cash.
     Q_INVOKABLE void recallLayout();
     Q_INVOKABLE void saveNow();
-    /// Same save, but it says so when it worked: Docks > Save Layout is an explicit action, and
+    /// Same save, but it says so when it worked: Panels > Save Layout is an explicit action, and
     /// silence there cannot be told from a save that failed.
     Q_INVOKABLE void saveLayoutNow();
 

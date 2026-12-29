@@ -5,6 +5,7 @@
 // generators, and the effects library they come out of.
 
 #include "edit.hpp"
+#include "preferences.hpp"
 
 #include "assetcache.hpp"
 #include "editconvert.hpp"
@@ -691,7 +692,7 @@ bool Edit::addFromLibrary(const QString& kind, const QString& type, const QStrin
         clip.generator = from->generator;
         clip.settings = from->settings;
         clip.name = from->title;
-        clip.duration = std::max<Frame>(1, std::llround(5.0 * fps()));
+        clip.duration = std::max<Frame>(1, std::llround(preference("stillSeconds").toDouble() * fps()));
     }
     const Id id = clip.id;
     const bool made = apply("Add " + clip.name, [&](ldoc::Timeline& n) -> ldoc::Edited {

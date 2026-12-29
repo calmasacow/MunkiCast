@@ -5,6 +5,7 @@
 // and the older commands; this is the editor's hands.
 
 #include "edit.hpp"
+#include "preferences.hpp"
 
 #include "assetcache.hpp"
 #include "document.hpp"
@@ -49,6 +50,14 @@ bool contains(const std::vector<Id>& ids, const Id& id) {
 /// The colours flags and markers come in, first the one a key gives.
 constexpr std::uint32_t kFlagBlue = 0x3B7DD8;
 constexpr std::uint32_t kMarkerBlue = 0x3B7DD8;
+
+/// What the transition keys add, from Preferences.
+QString usual_transition() { return preference("transitionKind").toString(); }
+
+/// How far the jump keys go, in frames.
+int usual_jump(double fps) {
+    return std::max(1, int(std::lround(preference("jumpSeconds").toDouble() * fps)));
+}
 
 } // namespace
 
@@ -237,6 +246,8 @@ void Edit::setSnapping(bool on) {
         return;
     snapping_ = on;
     emit modeChanged();
+    if (preferences_)
+        preferences_->set(QStringLiteral("snapping"), on);
 }
 
 void Edit::setLinkedSelection(bool on) {
@@ -244,6 +255,8 @@ void Edit::setLinkedSelection(bool on) {
         return;
     linked_selection_ = on;
     emit modeChanged();
+    if (preferences_)
+        preferences_->set(QStringLiteral("linkedSelection"), on);
 }
 
 void Edit::setLooping(bool on) {
@@ -499,8 +512,9 @@ std::optional<Edit::Incoming> Edit::incoming() {
     const int frames = sourceFrames(source_path_);
     const Frame marked = source_out_ > source_in_ ? source_out_ : 0;
     in.in = source_in_;
-    // A still or a title has no length to take, so it gets the usual five seconds.
-    in.length = (marked ? marked : frames > 0 ? frames : Frame(5.0 * fps())) - source_in_;
+    // A still or a title has no length to take, so it gets the one in Preferences.
+    const auto still = static_cast<Frame>(preference("stillSeconds").toDouble() * fps());
+    in.length = (marked ? marked : frames > 0 ? frames : still) - source_in_;
     const Probe& probe = probed(source_path_);
     const bool nested_timeline = source_path_.endsWith(QLatin1String(".mtime"));
     in.video = nested_timeline || !probe.size.isEmpty();
@@ -930,7 +944,8 @@ void Edit::addTransition(const QString& kind, const QString& only) {
     }
     if (!transition_.is_nil())
         ends.push_back({transition_, Edge::Head});
-    const Frame length = std::max<Frame>(2, std::llround(fps()));
+    const Frame length = std::max<Frame>(
+        2, std::llround(preference("transitionSeconds").toDouble() * fps()));
     apply("Add transition", [&](Timeline& n) -> ldoc::Edited {
         bool any = false;
         for (const ClipEdge& e : ends) {
@@ -1921,11 +1936,11 @@ bool Edit::perform(const QString& action) {
         {"volume-up", [](Edit& e) { e.stepVolume(1.0); }},
         {"volume-down", [](Edit& e) { e.stepVolume(-1.0); }},
         // --- transitions
-        {"transition", [](Edit& e) { e.addTransition(QStringLiteral("cross-dissolve")); }},
+        {"transition", [](Edit& e) { e.addTransition(usual_transition()); }},
         {"transition-video",
-         [](Edit& e) { e.addTransition(QStringLiteral("cross-dissolve"), QStringLiteral("video")); }},
+         [](Edit& e) { e.addTransition(usual_transition(), QStringLiteral("video")); }},
         {"transition-audio",
-         [](Edit& e) { e.addTransition(QStringLiteral("cross-dissolve"), QStringLiteral("audio")); }},
+         [](Edit& e) { e.addTransition(usual_transition(), QStringLiteral("audio")); }},
         // --- trimming
         {"nudge-left", [](Edit& e) { e.nudge(-1); }},
         {"nudge-right", [](Edit& e) { e.nudge(1); }},
@@ -2033,9 +2048,10 @@ bool Edit::perform(const QString& action) {
          }},
         {"play-around",
          [](Edit& e) {
-             const auto two = static_cast<Frame>(2.0 * e.fps());
+             const auto side =
+                 static_cast<Frame>(preference("playAroundSeconds").toDouble() * e.fps());
              const Frame at = e.playhead();
-             e.playRange(at - two, at + two);
+             e.playRange(at - side, at + side);
          }},
         {"play-in-out",
          [](Edit& e) {
@@ -2045,8 +2061,8 @@ bool Edit::perform(const QString& action) {
         {"loop", [](Edit& e) { e.setLooping(!e.looping_); }},
         {"step-left", [](Edit& e) { e.stepOrAsk(-1); }},
         {"step-right", [](Edit& e) { e.stepOrAsk(1); }},
-        {"second-left", [](Edit& e) { e.stepOrAsk(-int(std::lround(e.fps()))); }},
-        {"second-right", [](Edit& e) { e.stepOrAsk(int(std::lround(e.fps()))); }},
+        {"second-left", [](Edit& e) { e.stepOrAsk(-usual_jump(e.fps())); }},
+        {"second-right", [](Edit& e) { e.stepOrAsk(usual_jump(e.fps())); }},
         {"previous-edit",
          [](Edit& e) {
              e.stepEdit(false);

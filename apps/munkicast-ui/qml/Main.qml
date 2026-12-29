@@ -34,6 +34,15 @@ Window {
 
     readonly property bool editActive: Workspace.activeWorkspaceName === "Edit"
 
+    /// Closing the window ends whatever is running, so it asks first while something is.
+    property bool leaving: false
+    onClosing: close => {
+        if (root.leaving || !Preferences.values.confirmQuit || !(Preview.recording || Preview.streaming))
+            return;
+        close.accepted = false;
+        quitConfirm.open();
+    }
+
     function report(text) {
         root.notice = text;
         noticeTimer.restart();
@@ -42,7 +51,7 @@ Window {
 
     Timer {
         id: noticeTimer
-        interval: 7000
+        interval: Preferences.values.noticeSeconds * 1000
         onTriggered: root.notice = ""
     }
 
@@ -126,6 +135,15 @@ Window {
         }
     }
 
+    QuitConfirm {
+        id: quitConfirm
+        parent: root.contentItem
+        z: 10002
+        onConfirmed: {
+            root.leaving = true;
+            root.close();
+        }
+    }
     CollectionDialog { id: collectionEditor }
     ProjectDialog { id: projectEditor }
     NoProjectDialog { id: noProject; projectDialog: projectEditor }
@@ -169,7 +187,6 @@ Window {
         anchors.left: parent.left
         anchors.top: parent.top
         mainWindow: root
-        editActive: root.editActive
         collectionDialog: collectionEditor
         projectDialog: projectEditor
     }

@@ -67,4 +67,12 @@ Rectangle {
         Panel { panel: "media-details"; icon: "inspector"; label: qsTr("Metadata") }
     }
     MediaCopyDialog { id: copy; parent: bar.Window.contentItem }
+    Connections {
+        target: Media
+        enabled: bar.visible
+        function onAsked(what) {
+            if (what === "copy-card")
+                copy.open("");
+        }
+    }
 }

@@ -64,12 +64,18 @@ Item {
 
     function open() {
         dialog.timelineName = qsTr("Timeline %1").arg(Edit.timelines.length + 1);
-        dialog.preset = "1920 x 1080 HD";
-        dialog.vertical = false;
-        dialog.rate = "30";
-        dialog.videoTracks = 1;
-        dialog.audioTracks = 1;
-        dialog.applyPreset();
+        const usual = Preferences.values;
+        dialog.frameWidth = usual.timelineWidth;
+        dialog.frameHeight = usual.timelineHeight;
+        dialog.vertical = dialog.frameHeight > dialog.frameWidth;
+        const long = Math.max(dialog.frameWidth, dialog.frameHeight);
+        const short = Math.min(dialog.frameWidth, dialog.frameHeight);
+        dialog.preset = Object.keys(dialog.sizes).find(
+            name => dialog.sizes[name][0] === long && dialog.sizes[name][1] === short) || "Custom";
+        dialog.rate = dialog.rateNames.find(
+            name => dialog.rates[name].join("/") === usual.timelineRate) || "30";
+        dialog.videoTracks = usual.timelineVideoTracks;
+        dialog.audioTracks = usual.timelineAudioTracks;
         dialog.visible = true;
         dialog.forceActiveFocus();
     }

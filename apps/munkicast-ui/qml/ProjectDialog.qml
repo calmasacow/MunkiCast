@@ -35,8 +35,9 @@ Item {
 
     function open() {
         projectName = "";
-        // Beside the last project, which is where the next one usually goes.
-        location = Document.openProjectPath
+        // Where Preferences says, or beside the last project, where the next one usually goes.
+        location = Preferences.values.projectFolder ? Preferences.values.projectFolder
+                   : Document.openProjectPath
                    ? Document.openProjectPath.replace(/\/[^/]*$/, "")
                    : "";
         errorText = "";

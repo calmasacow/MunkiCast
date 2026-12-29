@@ -96,6 +96,15 @@ lcut::ImagePtr offline_picture(int width, int height, int box_w, int box_h) {
 
 } // namespace
 
+QAudioDevice speaker_by_id(const QString& id) {
+    if (!id.isEmpty())
+        for (const QAudioDevice& there : QMediaDevices::audioOutputs())
+            if (QString::fromUtf8(there.id()) == id)
+                return there;
+    // One that has been unplugged is not a reason for silence.
+    return QMediaDevices::defaultAudioOutput();
+}
+
 /// Hands the blocks mixed to the sound card, on a thread nothing else waits on.
 class EditEngine::Speaker : public QIODevice {
   public:
@@ -104,7 +113,7 @@ class EditEngine::Speaker : public QIODevice {
     void begin() {
         if (sink_ || volume_ <= 0.0)
             return;
-        const QAudioDevice device = QMediaDevices::defaultAudioOutput();
+        const QAudioDevice device = speaker_by_id(wanted_);
         if (device.isNull())
             return;
         QAudioFormat format;
@@ -125,6 +134,15 @@ class EditEngine::Speaker : public QIODevice {
             sink_->stop();
         sink_.reset();
         close();
+    }
+
+    void setDevice(const QString& id, bool running) {
+        if (id == wanted_)
+            return;
+        wanted_ = id;
+        end();
+        if (running)
+            begin();
     }
 
     void setVolume(double volume) {
@@ -172,6 +190,7 @@ class EditEngine::Speaker : public QIODevice {
   private:
     EditEngine& engine_;
     std::unique_ptr<QAudioSink> sink_;
+    QString wanted_;
     double volume_ = 1.0;
     std::uint64_t run_ = 0;
     std::int64_t next_ = 0;
@@ -294,6 +313,15 @@ void EditEngine::setVolume(double volume) {
         if (running)
             s->begin();
     });
+}
+
+void EditEngine::setSpeaker(const QString& id) {
+    const bool running = [&] {
+        const std::scoped_lock lock(mutex_);
+        return rate_ != 0.0;
+    }();
+    QMetaObject::invokeMethod(speaker_,
+                              [s = speaker_, id, running] { s->setDevice(id, running); });
 }
 
 std::int64_t EditEngine::heard() const {

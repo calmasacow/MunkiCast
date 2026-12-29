@@ -13,13 +13,19 @@ Controls.MenuBar {
     required property var mainWindow
     required property var collectionDialog
     required property var projectDialog
-    property bool statusBarVisible: true
-    /// The Edit page is in front: Undo, Copy and Paste mean its timeline, and it has menus of
-    /// its own.
-    property bool editActive: false
+    readonly property bool statusBarVisible: Preferences.values.statusBar
+
+    /// The page in front. File, Edit, View and Panels come first and Tools and Help last on every
+    /// one; what is between them, and what those hold, is what that page has a use for.
+    readonly property string page: Workspace.activeWorkspaceName
+    readonly property bool showPage: Workspace.showPage
+    readonly property bool editActive: bar.page === "Edit"
+    /// Whose history Undo means here.
+    readonly property var subject: bar.editActive ? Edit : bar.page === "Media" ? Media
+                                 : bar.page === "Graphics" ? Graphics : Document
     readonly property bool editable: Document.selectedNode !== "" && !Document.nodeProperties.locked
     // Invokables do not notify bindings. Use revision in control flow here and in checked
-    // states below; a discarded read otherwise leaves dock menus stale after layout edits.
+    // states below; a discarded read otherwise leaves panel menus stale after layout edits.
     readonly property var extraPanels: {
         if (Workspace.revision < 0) return [];
         const ids = Workspace.closedPanels.slice();
@@ -35,10 +41,15 @@ Controls.MenuBar {
         Workspace.activate(id);
     }
 
+    /// Ask the Media Pool for something, opening it if it was closed.
+    function askPool(what) {
+        if (!Workspace.layoutHasPanel("media-table"))
+            Workspace.openPanel("media-table");
+        Qt.callLater(() => Media.asked(what));
+    }
+
     PreferencesDialog { id: preferences }
     BrowserDocksDialog { id: browserDocks; parent: bar.mainWindow.contentItem }
-    WebsocketSettingsDialog { id: websocketSettings }
-    McpSettingsDialog { id: mcpSettings }
 
     // Parented to the window's content item, as FiltersDialog is: an overlay inside the menu
     // bar would be clipped to 28 pixels of height.
@@ -75,7 +86,10 @@ Controls.MenuBar {
         id: entry
         /// The key that does the same, written at the right.
         property string keys: ""
-        implicitHeight: 28
+        /// False on a page with no use for it, which takes it off the menu altogether.
+        property bool shown: !entry.subMenu || entry.subMenu.shown !== false
+        visible: entry.shown
+        implicitHeight: entry.shown ? 28 : 0
         font.pixelSize: 12
         contentItem: Text {
             leftPadding: 24
@@ -103,6 +117,7 @@ Controls.MenuBar {
         }
     }
     component Menu: Controls.Menu {
+        property bool shown: true
         implicitWidth: 264
         padding: 4
         delegate: Entry {}
@@ -112,22 +127,32 @@ Controls.MenuBar {
             radius: 3
         }
     }
-    /// One of the Edit page's actions. `act` is its name, and its title, its key and whether
-    /// it can be done now all come from there.
+    /// A row of a page's own menu: [text, action, may it be done, key, is it on]. On the Edit page
+    /// the action is a name, and whether it can be done now and its key all come from that.
     component PageEntry: Entry {
         id: act
-        required property string verb
+        property var row: []
+        readonly property bool named: typeof act.row[1] === "string"
         // Asked again when any of these changes: what can be done depends on what is picked.
         // Uses `Edit.revision` and `Edit.sourceKey` instead of `Edit.timeline` / `Edit.source` so
-        // fifty menu entries never convert maps or hundreds of clips to JavaScript on every edit.
-        readonly property bool can: Edit.hasTimeline && (Edit.selection, Edit.revision, Edit.sourceKey,
-                                                         Edit.canPerform(act.verb))
+        // fifty menu entries never convert maps of hundreds of clips to JavaScript on every edit.
+        readonly property bool can: act.named
+            ? Edit.hasTimeline && (Edit.selection, Edit.revision, Edit.sourceKey,
+                                   Edit.canPerform(act.row[1]))
+            : !!act.row[1] && (!act.row[2] || !!act.row[2]())
+        text: act.row[0] || ""
         enabled: act.can
-        keys: Shortcuts.keyFor("timeline." + act.verb)
-        onTriggered: Edit.perform(act.verb)
+        keys: act.named ? Shortcuts.keyFor("timeline." + act.row[1])
+            : act.row[3] ? Shortcuts.keyFor(act.row[3]) : ""
+        checkable: !!act.row[4]
+        checked: act.row[4] ? !!act.row[4]() : false
+        onTriggered: act.named ? Edit.perform(act.row[1]) : act.row[1]()
     }
     component Pending: Entry { enabled: false }
     component Divider: Controls.MenuSeparator {
+        property bool shown: true
+        visible: shown
+        height: shown ? implicitHeight : 0
         contentItem: Rectangle { implicitHeight: 1; color: Theme.c.border }
     }
 
@@ -164,9 +189,8 @@ Controls.MenuBar {
                     text: modelData.name
                     // The open one is already named in the status bar; a row that reopens
                     // what is open does nothing an operator wanted.
-                    visible: modelData.path !== Document.openProjectPath
-                    height: visible ? implicitHeight : 0
-                    enabled: visible
+                    shown: modelData.path !== Document.openProjectPath
+                    enabled: shown
                     onTriggered: Document.openProject(modelData.path)
                 }
                 onObjectAdded: (index, object) => recentMenu.insertItem(recentMenu.count, object)
@@ -213,33 +237,58 @@ Controls.MenuBar {
         Entry {
             objectName: "menuUndo"
             text: qsTr("Undo")
-            enabled: bar.editActive ? Edit.canUndo : Document.canUndo
-            onTriggered: bar.editActive ? Edit.undo() : Document.undo()
+            enabled: bar.subject.canUndo
+            keys: Shortcuts.keyFor("edit.undo")
+            onTriggered: bar.subject.undo()
         }
         Entry {
             text: qsTr("Redo")
-            enabled: bar.editActive ? Edit.canRedo : Document.canRedo
-            onTriggered: bar.editActive ? Edit.redo() : Document.redo()
+            enabled: bar.subject.canRedo
+            keys: Shortcuts.keyFor("edit.redo")
+            onTriggered: bar.subject.redo()
         }
-        Divider {}
+        Divider { shown: bar.page !== "Encode" }
         Entry {
+            shown: bar.showPage || bar.editActive
             text: qsTr("Copy")
             enabled: bar.editActive ? Edit.selection.length > 0 : Document.selectedNode !== ""
             onTriggered: bar.editActive ? Edit.perform("copy") : Document.copySelectedNode()
         }
         Entry {
+            shown: bar.showPage || bar.editActive
             text: qsTr("Paste")
             onTriggered: bar.editActive ? Edit.perform("paste") : Document.paste()
         }
-        Pending { text: qsTr("Paste (Duplicate)") }
-        Divider {}
-        Pending { text: qsTr("Copy Filters") }
-        Pending { text: qsTr("Paste Filters") }
+        Pending { shown: bar.showPage; text: qsTr("Paste (Duplicate)") }
+        PageEntry {
+            shown: bar.page === "Media"
+            row: [qsTr("Select All"), () => Media.perform("select-all"), () => Media.hasProject, "media.select-all"]
+        }
+        PageEntry {
+            shown: bar.page === "Media"
+            row: [qsTr("Deselect All"), () => Media.perform("deselect"), () => Media.pickedCount > 0, "media.deselect"]
+        }
+        PageEntry {
+            shown: bar.page === "Media"
+            row: [qsTr("Remove From Bin"), () => Media.perform("remove"), () => Media.pickedCount > 0, "media.remove"]
+        }
+        PageEntry {
+            shown: bar.page === "Graphics"
+            row: [qsTr("Duplicate Layer"), () => Graphics.duplicateSelectedLayer(), () => Graphics.selectedLayer !== "" && !Graphics.rehearsing]
+        }
+        PageEntry {
+            shown: bar.page === "Graphics"
+            row: [qsTr("Delete Layer"), () => Graphics.removeSelectedLayer(), () => Graphics.selectedLayer !== "" && !Graphics.rehearsing]
+        }
+        Divider { shown: bar.showPage }
+        Pending { shown: bar.showPage; text: qsTr("Copy Filters") }
+        Pending { shown: bar.showPage; text: qsTr("Paste Filters") }
         Divider {}
         Entry { objectName: "menuPreferences"; text: qsTr("Preferences…"); onTriggered: preferences.open() }
-        Divider {}
+        Divider { shown: bar.showPage }
         Menu {
             title: qsTr("Transform")
+            shown: bar.showPage
             enabled: bar.editable
             Entry { text: qsTr("Reset Transform"); onTriggered: Document.resetTransform() }
             Entry { text: qsTr("Rotate 90 degrees clockwise"); onTriggered: Document.rotateBy(90) }
@@ -253,21 +302,22 @@ Controls.MenuBar {
         }
         Menu {
             title: qsTr("Order")
+            shown: bar.showPage
             enabled: bar.editable
             Entry { text: qsTr("Move Up"); onTriggered: Document.moveNode(Document.selectedNode, -1) }
             Entry { text: qsTr("Move Down"); onTriggered: Document.moveNode(Document.selectedNode, 1) }
             Entry { text: qsTr("Move to Top"); onTriggered: Document.moveSelectedToEnd(true) }
             Entry { text: qsTr("Move to Bottom"); onTriggered: Document.moveSelectedToEnd(false) }
         }
-        Pending { text: qsTr("Preview Scaling") }
-        Pending { text: qsTr("Lock Preview") }
-        Divider {}
-        Entry { text: qsTr("Advanced Audio Properties"); onTriggered: bar.showPanel("audio-mixer") }
+        Pending { shown: bar.showPage; text: qsTr("Preview Scaling") }
+        Pending { shown: bar.showPage; text: qsTr("Lock Preview") }
+        Divider { shown: bar.showPage }
+        Entry { shown: bar.showPage; text: qsTr("Advanced Audio Properties"); onTriggered: bar.showPanel("audio-mixer") }
     }
     Menu {
         // Alt+V is Paste Attributes on the Edit page, and a menu's letter takes the key first.
         title: bar.editActive ? qsTr("View") : qsTr("&View")
-        Entry { text: qsTr("Reset UI"); onTriggered: Workspace.resetLayout() }
+        Entry { shown: bar.page !== "Encode"; text: qsTr("Reset UI"); onTriggered: Workspace.resetLayout() }
         Entry {
             text: qsTr("Fullscreen Interface")
             checkable: true
@@ -275,67 +325,49 @@ Controls.MenuBar {
             onTriggered: checked ? bar.mainWindow.showFullScreen() : bar.mainWindow.showNormal()
         }
         Divider {}
-        Pending { text: qsTr("Dock Toolbars") }
-        Pending { text: qsTr("Source Icons") }
+        Pending { shown: bar.showPage; text: qsTr("Source Icons") }
         Entry {
             objectName: "menuStatusBar"
             text: qsTr("Status Bar")
             checkable: true
             checked: bar.statusBarVisible
-            onTriggered: bar.statusBarVisible = checked
+            onTriggered: Preferences.set("statusBar", checked)
         }
         Divider {}
-        Entry { text: qsTr("Stats"); onTriggered: bar.showPanel("broadcast-stats") }
-        Pending { text: qsTr("Open Multiview") }
+        Entry { shown: bar.showPage; text: qsTr("Stats"); onTriggered: bar.showPanel("broadcast-stats") }
+        Pending { shown: bar.showPage; text: qsTr("Open Multiview") }
         Pending { text: qsTr("Always On Top") }
     }
     Menu {
-        id: docks
-        title: qsTr("&Docks")
-        Pending { text: qsTr("Lock Docks") }
-        Entry { objectName: "menuSaveLayout"; text: qsTr("Save Layout"); onTriggered: Workspace.saveLayoutNow() }
-        Entry { objectName: "menuRecallLayout"; text: qsTr("Recall Saved Layout"); onTriggered: Workspace.recallLayout() }
-        Entry { text: qsTr("Reset Docks"); onTriggered: Workspace.resetLayout() }
-        Divider {}
-        Entry {
-            objectName: "menuBrowserDocks"
-            text: qsTr("Custom Browser Docks…")
-            onTriggered: browserDocks.open()
-        }
-        Menu {
-            id: browserMenu
-            title: qsTr("Browser Docks")
-            enabled: Workspace.browserDocks.length > 0
-            Instantiator {
-                model: Workspace.browserDocks
-                delegate: Entry {
-                    required property var modelData
-                    text: modelData.name
-                    checkable: true
-                    checked: Workspace.revision >= 0 && Workspace.layoutHasPanel(modelData.id)
-                    onTriggered: checked ? bar.showPanel(modelData.id) : Workspace.closePanel(modelData.id)
-                }
-                onObjectAdded: (index, object) => browserMenu.insertItem(index, object)
-                onObjectRemoved: (index, object) => browserMenu.removeItem(object)
-            }
-        }
+        id: panels
+        objectName: "menuPanels"
+        title: qsTr("&Panels")
         Instantiator {
-            model: ["audio-mixer", "broadcast-stats", "program", "outputs", "properties",
-                    "canvas", "favourites", "scenes", "sources", "controls", "info", "log", "shortcuts"]
+            model: Workspace.pagePanels
             delegate: Entry {
                 required property string modelData
+                objectName: "menuPanel"
                 text: Workspace.title(modelData)
                 checkable: true
                 checked: Workspace.revision >= 0 && Workspace.layoutHasPanel(modelData)
-                onTriggered: checked ? bar.showPanel(modelData) : Workspace.closePanel(modelData)
+                // Later, because closing one that is only a guest here takes this row away.
+                onTriggered: {
+                    const id = modelData;
+                    if (checked)
+                        bar.showPanel(id);
+                    else
+                        Qt.callLater(() => Workspace.closePanel(id));
+                }
             }
-            onObjectAdded: (index, object) => docks.insertItem(index + 7, object)
-            onObjectRemoved: (index, object) => docks.removeItem(object)
+            onObjectAdded: (index, object) => panels.insertItem(index, object)
+            onObjectRemoved: (index, object) => panels.removeItem(object)
         }
-        Divider {}
+        Pending { shown: bar.page === "Encode"; text: qsTr("This page has no panels to arrange") }
+        Divider { shown: bar.showPage }
         Menu {
             id: extraCanvases
             title: qsTr("Extra Canvases")
+            shown: bar.showPage
             enabled: bar.extraPanels.length > 0
             Instantiator {
                 model: bar.extraPanels
@@ -350,68 +382,148 @@ Controls.MenuBar {
                 onObjectRemoved: (index, object) => extraCanvases.removeItem(object)
             }
         }
-        Entry {
-            text: qsTr("Countdown Timers")
-            checkable: true
-            checked: Workspace.revision >= 0 && Workspace.layoutHasPanel("countdowns")
-            onTriggered: checked ? bar.showPanel("countdowns") : Workspace.closePanel("countdowns")
+        Menu {
+            id: browserMenu
+            title: qsTr("Browser Panels")
+            shown: bar.showPage
+            enabled: Workspace.browserDocks.length > 0
+            Instantiator {
+                model: Workspace.browserDocks
+                delegate: Entry {
+                    required property var modelData
+                    text: modelData.name
+                    checkable: true
+                    checked: Workspace.revision >= 0 && Workspace.layoutHasPanel(modelData.id)
+                    onTriggered: checked ? bar.showPanel(modelData.id) : Workspace.closePanel(modelData.id)
+                }
+                onObjectAdded: (index, object) => browserMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => browserMenu.removeItem(object)
+            }
         }
         Entry {
-            text: qsTr("Graphics Live")
-            checkable: true
-            checked: Workspace.revision >= 0 && Workspace.layoutHasPanel("graphics-live")
-            onTriggered: checked ? bar.showPanel("graphics-live") : Workspace.closePanel("graphics-live")
+            objectName: "menuBrowserDocks"
+            shown: bar.showPage
+            text: qsTr("Custom Browser Panels…")
+            onTriggered: browserDocks.open()
         }
-        Pending { text: qsTr("Chat") }
-        Pending { text: qsTr("Activity") }
-        Pending { text: qsTr("Stream Info") }
-        Pending { text: qsTr("Overlays") }
+        Pending { shown: bar.showPage; text: qsTr("Chat") }
+        Pending { shown: bar.showPage; text: qsTr("Activity") }
+        Pending { shown: bar.showPage; text: qsTr("Stream Info") }
+        Pending { shown: bar.showPage; text: qsTr("Overlays") }
+        Divider { shown: bar.page !== "Encode" }
+        Entry { objectName: "menuSaveLayout"; shown: bar.page !== "Encode"; text: qsTr("Save Layout"); onTriggered: Workspace.saveLayoutNow() }
+        Entry { objectName: "menuRecallLayout"; shown: bar.page !== "Encode"; text: qsTr("Recall Saved Layout"); onTriggered: Workspace.recallLayout() }
+        Entry { shown: bar.page !== "Encode"; text: qsTr("Reset Panels"); onTriggered: Workspace.resetLayout() }
+        Pending { shown: bar.page !== "Encode"; text: qsTr("Lock Panels") }
     }
-    // The Edit page's own menus, there while it is in front and gone when it is not.
-    Instantiator {
-        active: bar.editActive
-        model: [
-            {title: qsTr("Trim"), rows: [
-                [qsTr("Selection Mode"), "select-mode"], [qsTr("Trim Edit Mode"), "trim-mode"],
-                [qsTr("Blade Edit Mode"), "blade-mode"], [qsTr("Dynamic Trim Mode"), "dynamic-trim"], [],
-                [qsTr("Razor"), "razor"], [qsTr("Join Clips"), "join"], [],
-                [qsTr("Select Nearest Edit Point"), "select-edit"], [qsTr("Edit Point Type"), "edit-type"],
-                [qsTr("Toggle Video, Audio or Both"), "edit-side"], [],
-                [qsTr("Trim Start to Playhead"), "trim-start"], [qsTr("Trim End to Playhead"), "trim-end"],
-                [qsTr("Extend Edit"), "extend-edit"], [],
-                [qsTr("Nudge One Frame Left"), "nudge-left"], [qsTr("Nudge One Frame Right"), "nudge-right"]]},
-            {title: qsTr("Timeline"), rows: [
-                [qsTr("Insert"), "insert"], [qsTr("Overwrite"), "overwrite"], [qsTr("Replace"), "replace"],
-                [qsTr("Place on Top"), "place-on-top"], [qsTr("Append at End"), "append"],
-                [qsTr("Ripple Overwrite"), "ripple-overwrite"], [qsTr("Fit to Fill"), "fit-to-fill"], [],
-                [qsTr("Add Transition"), "transition"], [],
-                [qsTr("Snapping"), "snapping"], [qsTr("Linked Selection"), "linked-selection"], [],
-                [qsTr("Add Video Track"), "add-video-track"], [qsTr("Add Audio Track"), "add-audio-track"],
-                [qsTr("Delete Empty Tracks"), "delete-empty-tracks"], [qsTr("Delete Gaps"), "close-gaps"], [],
-                [qsTr("Zoom to Fit"), "zoom-fit"], [qsTr("Export Timeline…"), "deliver"]]},
+    /// The menus of the pages that are not the show's, between Panels and Tools.
+    readonly property var pageMenus: bar.editActive ? bar.editMenus
+                                   : bar.page === "Media" ? bar.mediaMenus
+                                   : bar.page === "Graphics" ? bar.graphicsMenus : []
+    readonly property var editMenus: [
+        {title: qsTr("Trim"), rows: [
+            [qsTr("Selection Mode"), "select-mode"], [qsTr("Trim Edit Mode"), "trim-mode"],
+            [qsTr("Blade Edit Mode"), "blade-mode"], [qsTr("Dynamic Trim Mode"), "dynamic-trim"], [],
+            [qsTr("Razor"), "razor"], [qsTr("Join Clips"), "join"], [],
+            [qsTr("Select Nearest Edit Point"), "select-edit"], [qsTr("Edit Point Type"), "edit-type"],
+            [qsTr("Toggle Video, Audio or Both"), "edit-side"], [],
+            [qsTr("Trim Start to Playhead"), "trim-start"], [qsTr("Trim End to Playhead"), "trim-end"],
+            [qsTr("Extend Edit"), "extend-edit"], [],
+            [qsTr("Nudge One Frame Left"), "nudge-left"], [qsTr("Nudge One Frame Right"), "nudge-right"]]},
+        {title: qsTr("Timeline"), rows: [
+            [qsTr("Insert"), "insert"], [qsTr("Overwrite"), "overwrite"], [qsTr("Replace"), "replace"],
+            [qsTr("Place on Top"), "place-on-top"], [qsTr("Append at End"), "append"],
+            [qsTr("Ripple Overwrite"), "ripple-overwrite"], [qsTr("Fit to Fill"), "fit-to-fill"], [],
+            [qsTr("Add Transition"), "transition"], [],
+            [qsTr("Snapping"), "snapping"], [qsTr("Linked Selection"), "linked-selection"], [],
+            [qsTr("Add Video Track"), "add-video-track"], [qsTr("Add Audio Track"), "add-audio-track"],
+            [qsTr("Delete Empty Tracks"), "delete-empty-tracks"], [qsTr("Delete Gaps"), "close-gaps"], [],
+            [qsTr("Zoom to Fit"), "zoom-fit"], [qsTr("Export Timeline…"), "deliver"]]},
+        {title: qsTr("Clip"), rows: [
+            [qsTr("Enable Clip"), "enable"], [qsTr("Link or Unlink Clips"), "link"],
+            [qsTr("Change Clip Speed…"), "change-speed"], [qsTr("Add Speed Point"), "speed-point"],
+            [qsTr("Reset Speed"), "clear-speed-points"], [qsTr("Freeze Frame"), "freeze"],
+            [qsTr("Paste Attributes…"), "paste-attributes"], [qsTr("Rename Clip…"), "rename"], [],
+            [qsTr("Move Clip Up a Track"), "clip-up"], [qsTr("Move Clip Down a Track"), "clip-down"],
+            [qsTr("Swap Towards Left"), "swap-left"], [qsTr("Swap Towards Right"), "swap-right"], [],
+            [qsTr("New Compound Clip…"), "compound"], [qsTr("Decompose in Place"), "decompose"],
+            [qsTr("Open in Timeline"), "open-in-timeline"], [],
+            [qsTr("Add Flag"), "flag"], [qsTr("Clear Flags"), "clear-flags"]]},
+        {title: qsTr("Mark"), rows: [
+            [qsTr("Mark In"), "mark-in"], [qsTr("Mark Out"), "mark-out"],
+            [qsTr("Clear In and Out"), "clear-range"], [qsTr("Mark Clip"), "mark-clip"],
+            [qsTr("Mark Selection"), "mark-selection"], [],
+            [qsTr("Add Marker"), "marker"], [qsTr("Modify Marker…"), "modify-marker"],
+            [qsTr("Delete Marker"), "delete-marker"], [],
+            [qsTr("Previous Marker"), "previous-marker"], [qsTr("Next Marker"), "next-marker"],
+            [qsTr("Match Frame"), "match-frame"]]}
+    ]
+    readonly property var mediaMenus: {
+        const project = () => Media.hasProject;
+        const picked = () => Media.pickedCount > 0;
+        const one = () => Media.pickedCount === 1;
+        const pool = (text, what, key) => [text, () => bar.askPool(what), project, key];
+        const verb = (text, name, can) => [text, () => Media.perform(name), can, "media." + name];
+        return [
+            {title: qsTr("Media"), rows: [
+                pool(qsTr("Import Media…"), "import", "media.import"),
+                pool(qsTr("Add Folder as Bins…"), "add-folder"),
+                [qsTr("Copy and Verify a Card…"), () => Media.asked("copy-card"), project], [],
+                pool(qsTr("New Bin…"), "new-bin", "media.new-bin"),
+                pool(qsTr("New Smart Bin…"), "new-smart-bin"),
+                pool(qsTr("New Shared Bin…"), "new-shared-bin"), [],
+                pool(qsTr("Find Media"), "find", "media.find"),
+                pool(qsTr("Find Missing Media…"), "find-missing"), [],
+                [qsTr("Use Proxies"), () => Media.proxies = !Media.proxies, project, "", () => Media.proxies]]},
             {title: qsTr("Clip"), rows: [
-                [qsTr("Enable Clip"), "enable"], [qsTr("Link or Unlink Clips"), "link"],
-                [qsTr("Change Clip Speed…"), "change-speed"], [qsTr("Add Speed Point"), "speed-point"],
-                [qsTr("Reset Speed"), "clear-speed-points"], [qsTr("Freeze Frame"), "freeze"],
-                [qsTr("Paste Attributes…"), "paste-attributes"], [qsTr("Rename Clip…"), "rename"], [],
-                [qsTr("Move Clip Up a Track"), "clip-up"], [qsTr("Move Clip Down a Track"), "clip-down"],
-                [qsTr("Swap Towards Left"), "swap-left"], [qsTr("Swap Towards Right"), "swap-right"], [],
-                [qsTr("New Compound Clip…"), "compound"], [qsTr("Decompose in Place"), "decompose"],
-                [qsTr("Open in Timeline"), "open-in-timeline"], [],
-                [qsTr("Add Flag"), "flag"], [qsTr("Clear Flags"), "clear-flags"]]},
-            {title: qsTr("Mark"), rows: [
-                [qsTr("Mark In"), "mark-in"], [qsTr("Mark Out"), "mark-out"],
-                [qsTr("Clear In and Out"), "clear-range"], [qsTr("Mark Clip"), "mark-clip"],
-                [qsTr("Mark Selection"), "mark-selection"], [],
-                [qsTr("Add Marker"), "marker"], [qsTr("Modify Marker…"), "modify-marker"],
-                [qsTr("Delete Marker"), "delete-marker"], [],
-                [qsTr("Previous Marker"), "previous-marker"], [qsTr("Next Marker"), "next-marker"],
-                [qsTr("Match Frame"), "match-frame"]]}
-        ]
+                verb(qsTr("Good Take"), "good", picked), verb(qsTr("Reject"), "reject", picked), [],
+                verb(qsTr("Rate 5 Stars"), "rate-5", picked), verb(qsTr("Rate 4 Stars"), "rate-4", picked),
+                verb(qsTr("Rate 3 Stars"), "rate-3", picked), verb(qsTr("Rate 2 Stars"), "rate-2", picked),
+                verb(qsTr("Rate 1 Star"), "rate-1", picked), verb(qsTr("Clear Rating"), "rate-0", picked), [],
+                verb(qsTr("Add Keywords"), "keywords", picked), verb(qsTr("Rename…"), "rename", one), [],
+                [qsTr("Find Scenes"), () => Media.findScenes(Media.selectedItem.key),
+                 () => one() && Media.selectedItem.kind === "video" && !Media.selectedItem.offline],
+                [qsTr("Sync Sound"), () => Media.syncSound(), () => Media.pickedCount > 1],
+                [qsTr("Make Proxies"), () => Media.makeProxies(), picked], [],
+                verb(qsTr("Previous Clip"), "previous-clip", project),
+                verb(qsTr("Next Clip"), "next-clip", project)]}
+        ];
+    }
+    readonly property var graphicsMenus: {
+        const open = () => Graphics.hasGraphic;
+        const still = () => Graphics.hasGraphic && !Graphics.rehearsing;
+        const picked = () => Graphics.selectedLayer !== "" && !Graphics.rehearsing;
+        const add = (text, kind) => [text, () => Graphics.addLayer(kind), still];
+        const save = (text, format) => [text, () => Graphics.exportAs(format), open];
+        const align = (text, across, side) => [text, () => Graphics.alignSelectedLayers(across, side), picked];
+        return [
+            {title: qsTr("Graphic"), rows: [
+                [qsTr("New Graphic"), () => Graphics.createGraphic(qsTr("Graphic %1").arg(Graphics.graphics.length + 1)),
+                 () => Document.hasProject],
+                [qsTr("Duplicate Graphic"), () => Graphics.duplicateGraphic(), open],
+                [qsTr("Save as Template"), () => Graphics.saveAsTemplate(), open], [],
+                [qsTr("Rehearse"), () => Graphics.rehearse(!Graphics.rehearsing), open, "", () => Graphics.rehearsing], [],
+                save(qsTr("Export as Web Page"), "html"), save(qsTr("Export for OGraf"), "ograf"),
+                save(qsTr("Export for CasparCG"), "casparcg"), save(qsTr("Export for SPX"), "spx")]},
+            {title: qsTr("Layer"), rows: [
+                add(qsTr("Add Box"), "rect"), add(qsTr("Add Ellipse"), "ellipse"), add(qsTr("Add Text"), "text"),
+                [qsTr("Add Picture…"), () => {
+                    const path = FileDialog.pick(qsTr("Choose a picture"), "", true);
+                    if (path !== "")
+                        Graphics.addImage(path);
+                }, still], [],
+                align(qsTr("Align Left"), true, -1), align(qsTr("Centre Across"), true, 0),
+                align(qsTr("Align Right"), true, 1), align(qsTr("Align Top"), false, -1),
+                align(qsTr("Centre Down"), false, 0), align(qsTr("Align Bottom"), false, 1), [],
+                [qsTr("Snapping"), () => Preferences.setSnapGraphics(!Preferences.snapGraphics), null, "",
+                 () => Preferences.snapGraphics]]}
+        ];
+    }
+    Instantiator {
+        model: bar.pageMenus
         delegate: Menu {
             id: page
             required property var modelData
-            required property int index
             title: page.modelData.title
             Instantiator {
                 model: page.modelData.rows
@@ -419,25 +531,44 @@ Controls.MenuBar {
                 onObjectAdded: (index, object) => page.insertItem(index, object.made)
             }
         }
-        onObjectAdded: (index, object) => bar.insertMenu(2 + index, object)
-        onObjectRemoved: (index, object) => {
-            // Taken, not removed: removing would destroy it, and it is not the bar's to destroy.
-            for (let i = 0; i < bar.count; ++i)
-                if (bar.menuAt(i) === object)
-                    bar.takeMenu(i);
-        }
+        onObjectAdded: (index, object) => bar.insertMenu(4 + index, object)
+        onObjectRemoved: (index, object) => bar.lift(object)
     }
     component PageRow: QtObject {
         id: line
         property var row: []
         readonly property Item made: line.row.length > 0 ? line.entry : line.rule
-        property PageEntry entry: PageEntry { text: line.row[0] || ""; verb: line.row[1] || "" }
+        property PageEntry entry: PageEntry { row: line.row }
         property Divider rule: Divider {}
     }
+
+    /// Off the bar. Taken, not removed: removing would destroy it, and it is not the bar's to
+    /// destroy.
+    function lift(menu) {
+        for (let i = 0; i < bar.count; ++i)
+            if (bar.menuAt(i) === menu) {
+                bar.takeMenu(i);
+                return;
+            }
+    }
+
+    /// The show's own menus. Encoder Flow is part of the show and plays nothing, so it has no
+    /// use for the cache.
+    readonly property var showMenus: bar.showPage ? [bar.cachingMenu, bar.profileMenu, bar.collectionsMenu]
+                                   : bar.page === "Encode" ? [bar.profileMenu, bar.collectionsMenu] : []
+    function arrange() {
+        for (const menu of [bar.cachingMenu, bar.profileMenu, bar.collectionsMenu])
+            bar.lift(menu);
+        bar.showMenus.forEach((menu, i) => bar.insertMenu(4 + i, menu));
+    }
+    // Later, because the page can be changed from a row of one of these.
+    onShowMenusChanged: Qt.callLater(bar.arrange)
+    Component.onCompleted: bar.arrange()
+
     // Top-level rather than inside Edit, because what it governs is the whole show: whether
     // this machine plays from local copies at all. The directory it keeps them in is in
     // Preferences, where the other machine-wide settings are.
-    Menu {
+    property Controls.Menu cachingMenu: Menu {
         title: qsTr("Cachin&g")
         Entry {
             objectName: "menuCachingEnabled"
@@ -472,8 +603,8 @@ Controls.MenuBar {
             onTriggered: cacheConfirm.ask("clear")
         }
     }
-    Menu {
-        title: qsTr("&Profile")
+    property Controls.Menu profileMenu: Menu {
+        title: qsTr("P&rofile")
         Pending { text: qsTr("New...") }
         Pending { text: qsTr("Duplicate...") }
         Pending { text: qsTr("Rename...") }
@@ -484,8 +615,8 @@ Controls.MenuBar {
         Divider {}
         Pending { text: qsTr("Profiles are not available yet") }
     }
-    Menu {
-        id: collectionsMenu
+    property Controls.Menu collectionsMenu: Menu {
+        id: collectionList
         title: qsTr("&Scene Collection")
         Entry { objectName: "menuCollectionNew"; text: qsTr("New..."); onTriggered: bar.collectionDialog.open("new") }
         Entry { objectName: "menuCollectionDuplicate"; text: qsTr("Duplicate..."); onTriggered: bar.collectionDialog.open("duplicate") }
@@ -503,34 +634,33 @@ Controls.MenuBar {
             delegate: Entry {
                 required property var modelData
                 text: modelData.name
-                visible: modelData.path !== Document.projectPath
-                height: visible ? implicitHeight : 0
-                enabled: visible
+                shown: modelData.path !== Document.projectPath
+                enabled: shown
                 onTriggered: Document.openCollection(modelData.path)
             }
-            onObjectAdded: (index, object) => collectionsMenu.insertItem(collectionsMenu.count, object)
-            onObjectRemoved: (index, object) => collectionsMenu.removeItem(object)
+            onObjectAdded: (index, object) => collectionList.insertItem(collectionList.count, object)
+            onObjectRemoved: (index, object) => collectionList.removeItem(object)
         }
     }
     Menu {
         // Alt+T is a transition on the Edit page.
         title: bar.editActive ? qsTr("Tools") : qsTr("&Tools")
-        Pending { text: qsTr("Auto-Configuration Wizard") }
+        Pending { shown: bar.showPage; text: qsTr("Auto-Configuration Wizard") }
         Pending { text: qsTr("Plugin Manager") }
         Divider {}
-        Pending { text: qsTr("Output Timer") }
+        Pending { shown: bar.showPage; text: qsTr("Output Timer") }
         Pending { text: qsTr("Scripts") }
         Entry {
             objectName: "menuWebsocketSettings"
             text: qsTr("WebSocket Server Settings")
-            onTriggered: websocketSettings.open()
+            onTriggered: preferences.open("connections")
         }
         Entry {
             objectName: "menuMcpSettings"
             text: qsTr("MCP Server Settings")
-            onTriggered: mcpSettings.open()
+            onTriggered: preferences.open("connections")
         }
-        Pending { text: qsTr("Source Profiler") }
+        Pending { shown: bar.showPage; text: qsTr("Source Profiler") }
     }
     Menu {
         title: qsTr("&Help")

@@ -14,6 +14,7 @@
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <vector>
 
 namespace munkicast::ui {
 namespace {
@@ -28,6 +29,99 @@ bool g_snap_graphics = true;
 double g_graphics_tools_split = 0.55;
 QVariantMap g_edit_page;
 QStringList g_hidden_problems;
+/// Only what differs from its default, so a default that changes reaches everyone on it.
+QVariantMap g_values;
+
+struct Setting {
+    const char* key;
+    QVariant fallback;
+    double minimum = 0.0;
+    double maximum = 0.0;
+};
+
+const std::vector<Setting>& settings() {
+    static const std::vector<Setting> all{
+        // General
+        {"reopenProject", true},
+        {"projectFolder", QString{}},
+        {"autosaveSeconds", 2, 1, 300},
+        {"confirmQuit", true},
+        // Interface
+        {"systemTheme", true},
+        {"statusBar", true},
+        {"noticeSeconds", 7, 2, 60},
+        // Editing
+        {"timelineWidth", 1920, 16, 8192},
+        {"timelineHeight", 1080, 16, 8192},
+        {"timelineRate", QStringLiteral("30/1")},
+        {"timelineVideoTracks", 1, 1, 16},
+        {"timelineAudioTracks", 1, 1, 16},
+        {"stillSeconds", 5.0, 0.1, 3600},
+        {"transitionSeconds", 1.0, 0.1, 60},
+        {"transitionKind", QStringLiteral("cross-dissolve")},
+        {"snapping", true},
+        {"linkedSelection", true},
+        {"jumpSeconds", 1.0, 0.1, 60},
+        {"playAroundSeconds", 2.0, 0.1, 60},
+        {"exportFormat", QStringLiteral("h264")},
+        {"exportHeight", 0, 0, 4320},
+        // Graphics
+        {"graphicWidth", 1920, 16, 8192},
+        {"graphicHeight", 1080, 16, 8192},
+        {"graphicRate", QStringLiteral("30/1")},
+        {"graphicSeconds", 5.0, 0.1, 3600},
+        // Recording and streaming
+        {"recordingFolder", QString{}},
+        {"recordingName", QString{}},
+        {"canvasWidth", 1920, 16, 8192},
+        {"canvasHeight", 1080, 16, 8192},
+        {"canvasRate", QStringLiteral("60/1")},
+        {"encoder", QString{}},
+        {"videoKbps", 6000, 100, 300000},
+        {"keyframeSeconds", 2.0, 0.1, 20},
+        {"audioKbps", 160, 32, 512},
+        {"replaySeconds", 20, 1, 86400},
+        {"replayMegabytes", 512, 1, 1048576},
+        // Audio
+        {"editSpeaker", QString{}},
+    };
+    return all;
+}
+
+/// The value as the setting holds it, or nothing when it may not be that.
+QVariant checked(const Setting& s, QVariant value) {
+    const QByteArray key{s.key};
+    if (!value.convert(s.fallback.metaType()))
+        return {};
+    if (s.maximum > s.minimum) {
+        const double number = value.toDouble();
+        if (!(number >= s.minimum && number <= s.maximum))
+            return {};
+        // Encoders refuse an odd picture.
+        if (key.endsWith("Width") || key.endsWith("Height"))
+            value = value.toInt() / 2 * 2;
+    } else if (s.fallback.metaType().id() == QMetaType::QString) {
+        const QString text = value.toString().trimmed();
+        if (text.size() > 4096 || text.contains(QChar::Null) ||
+            (key.endsWith("Folder") && !text.isEmpty() && !QDir::isAbsolutePath(text)))
+            return {};
+        if (key.endsWith("Rate")) {
+            const int num = text.section(QLatin1Char('/'), 0, 0).toInt();
+            const int den = text.section(QLatin1Char('/'), 1).toInt();
+            if (num < 1 || den < 1 || num / den < 1 || num / den > 240)
+                return {};
+        }
+        value = text;
+    }
+    return value;
+}
+
+const Setting* find_setting(const QString& key) {
+    const auto it = std::ranges::find_if(settings(), [&](const Setting& s) {
+        return key == QLatin1String(s.key);
+    });
+    return it == settings().end() ? nullptr : &*it;
+}
 
 QString default_cache_dir() {
     const auto base = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
@@ -67,6 +161,7 @@ bool save() {
                                          {"snapGraphics", g_snap_graphics},
                                          {"graphicsToolsSplit", g_graphics_tools_split},
                                          {"editPage", QJsonObject::fromVariantMap(g_edit_page)},
+                                         {"values", QJsonObject::fromVariantMap(g_values)},
                                          {"hiddenProblems",
                                           QJsonArray::fromStringList(g_hidden_problems)}})
                    .toJson());
@@ -81,6 +176,7 @@ void Preferences::configure(std::filesystem::path path) {
     g_graphics_tools_split = 0.55;
     g_edit_page.clear();
     g_hidden_problems.clear();
+    g_values.clear();
     QFile file(g_path);
     if (file.open(QIODevice::ReadOnly) && file.size() <= 64 * 1024) {
         const auto json = QJsonDocument::fromJson(file.readAll()).object();
@@ -94,6 +190,12 @@ void Preferences::configure(std::filesystem::path path) {
         g_graphics_tools_split =
             std::clamp(json.value("graphicsToolsSplit").toDouble(0.55), 0.0, 1.0);
         g_edit_page = json.value("editPage").toObject().toVariantMap();
+        const auto values = json.value("values").toObject();
+        for (const Setting& s : settings())
+            if (values.contains(QLatin1String(s.key)))
+                if (const QVariant v = checked(s, values.value(QLatin1String(s.key)).toVariant());
+                    v.isValid())
+                    g_values[QLatin1String(s.key)] = v;
         for (const auto& key : json.value("hiddenProblems").toArray())
             g_hidden_problems << key.toString();
     }
@@ -107,6 +209,12 @@ int Preferences::gpuBudgetMib() const { return g_gpu_budget_mib; }
 QString cache_dir() { return g_cache_dir.isEmpty() ? default_cache_dir() : g_cache_dir; }
 
 bool caching_enabled() { return g_caching_enabled; }
+
+QVariant preference(const char* key) {
+    const Setting* s = find_setting(QLatin1String(key));
+    Q_ASSERT(s);
+    return s ? g_values.value(QLatin1String(key), s->fallback) : QVariant{};
+}
 
 bool problem_hidden(const QString& key) { return g_hidden_problems.contains(key); }
 
@@ -211,6 +319,33 @@ void Preferences::setEditPage(const QString& key, const QVariant& value) {
     g_edit_page[key] = value;
     save();
     emit changed();
+}
+
+QVariantMap Preferences::values() const {
+    QVariantMap all;
+    for (const Setting& s : settings())
+        all[QLatin1String(s.key)] = preference(s.key);
+    return all;
+}
+
+bool Preferences::set(const QString& key, const QVariant& value) {
+    const Setting* s = find_setting(key);
+    const QVariant to = s ? checked(*s, value) : QVariant{};
+    if (!to.isValid())
+        return false;
+    if (to == preference(s->key))
+        return true;
+    const auto previous = g_values;
+    if (to == s->fallback)
+        g_values.remove(key);
+    else
+        g_values[key] = to;
+    if (!save()) {
+        g_values = previous;
+        return false;
+    }
+    emit changed();
+    return true;
 }
 
 double Preferences::graphicsToolsSplit() const { return g_graphics_tools_split; }

@@ -87,6 +87,8 @@ Item {
             dialog.picked = {};
         } else if (what === "deliver") {
             dialog.name = Edit.timelineSummary.name || "";
+            dialog.format = Preferences.values.exportFormat;
+            dialog.tall = Preferences.values.exportHeight;
             dialog.range = Edit.timelineSummary.inPoint >= 0 || Edit.timelineSummary.outPoint >= 0;
         }
         dialog.visible = true;
