@@ -74,6 +74,15 @@ Item {
                     color: Theme.c.accent
                 }
 
+                // Tells two inactive tabs apart. The active one stands out by its own fill.
+                Rectangle {
+                    objectName: "tabDivider"
+                    anchors { right: parent.right; top: parent.top; bottom: parent.bottom; topMargin: 4; bottomMargin: 4 }
+                    width: 1
+                    visible: !tab.isActive && tab.index + 1 !== Workspace.activeWorkspace
+                    color: Theme.c.border
+                }
+
                 MouseArea {
                     id: tabMouse
 

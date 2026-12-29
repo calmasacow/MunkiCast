@@ -29,6 +29,13 @@ Row {
             Accessible.role: Accessible.PageTab
             Accessible.name: tab.modelData
 
+            Rectangle {
+                objectName: "tabDivider"
+                anchors { left: parent.right; top: parent.top; bottom: parent.bottom; topMargin: 4; bottomMargin: 4 }
+                width: 1
+                visible: tabs.current !== tab.index && tabs.current !== tab.index + 1
+                color: Theme.c.border
+            }
             Text {
                 id: name
                 anchors.centerIn: parent

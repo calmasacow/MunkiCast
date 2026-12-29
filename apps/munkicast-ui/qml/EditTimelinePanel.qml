@@ -256,6 +256,7 @@ FocusScope {
                     id: tab
 
                     required property var modelData
+                    required property int index
 
                     objectName: "timelineTab"
                     width: Math.min(240, tabName.implicitWidth + 40)
@@ -263,6 +264,13 @@ FocusScope {
                     color: tab.modelData.current ? Theme.c.panelBackground
                          : tabMouse.containsMouse ? Theme.c.panelHeader : "transparent"
 
+                    Rectangle {
+                        objectName: "tabDivider"
+                        anchors { right: parent.right; top: parent.top; bottom: parent.bottom; topMargin: 4; bottomMargin: 4 }
+                        width: 1
+                        visible: !tab.modelData.current && !Edit.tabs[tab.index + 1]?.current
+                        color: Theme.c.border
+                    }
                     EditIcon {
                         anchors { left: parent.left; leftMargin: 6; verticalCenter: parent.verticalCenter }
                         name: "close"
