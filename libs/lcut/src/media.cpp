@@ -149,13 +149,15 @@ struct SwrDeleter {
     void operator()(SwrContext* p) const { swr_free(&p); }
 };
 
-/// What frames decoded on a card are called: by Vulkan, Direct3D or VideoToolbox.
+/// What frames decoded on a card are called: by Vulkan, VAAPI, Direct3D or VideoToolbox.
 AVPixelFormat format_on(const AVBufferRef* card) {
     if (!card)
         return AV_PIX_FMT_NONE;
     switch (reinterpret_cast<const AVHWDeviceContext*>(card->data)->type) {
     case AV_HWDEVICE_TYPE_VULKAN:
         return AV_PIX_FMT_VULKAN;
+    case AV_HWDEVICE_TYPE_VAAPI:
+        return AV_PIX_FMT_VAAPI;
     case AV_HWDEVICE_TYPE_D3D11VA:
         return AV_PIX_FMT_D3D11;
     case AV_HWDEVICE_TYPE_VIDEOTOOLBOX:
@@ -201,8 +203,13 @@ struct Stream {
     /// The card's decoder if there is one for it, which only the first frame can say for sure.
     static AVPixelFormat choose(AVCodecContext* c, const AVPixelFormat* offered) {
         const AVPixelFormat wanted = format_on(c->hw_device_ctx);
+        // VAAPI packs anything but 4:2:0 into one plane, which is not read here. Those are left to
+        // the processor, whose layout is always the last one offered.
+        const auto* made = av_pix_fmt_desc_get(c->sw_pix_fmt);
+        const bool readable = wanted != AV_PIX_FMT_VAAPI ||
+                              (made && made->log2_chroma_w == 1 && made->log2_chroma_h == 1);
         for (const AVPixelFormat* f = offered; *f != AV_PIX_FMT_NONE; ++f)
-            if (*f == wanted)
+            if (readable ? *f == wanted : f[1] == AV_PIX_FMT_NONE)
                 return *f;
         return avcodec_default_get_format(c, offered);
     }

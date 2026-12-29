@@ -15,6 +15,7 @@
 #include <lcore/log.hpp>
 
 extern "C" {
+#include <libavutil/dict.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
@@ -30,6 +31,7 @@ extern "C" {
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -86,6 +88,8 @@ using SurfacePtr = std::shared_ptr<Surface>;
 /// The card, FFmpeg's device on it, and the pictures there are to use again.
 struct Card : std::enable_shared_from_this<Card> {
     AVBufferRef* ref = nullptr;
+    /// The same card through VAAPI, where its Vulkan driver does not decode: Intel's.
+    AVBufferRef* vaapi = nullptr;
     AVHWDeviceContext* context = nullptr;
     AVVulkanDeviceContext* hw = nullptr;
     VkDevice device = VK_NULL_HANDLE;
@@ -130,6 +134,9 @@ struct Card : std::enable_shared_from_this<Card> {
         device = hw->act_dev;
         VkPhysicalDeviceIDProperties id{};
         id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceDrmPropertiesEXT drm{};
+        drm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
+        id.pNext = &drm;
         VkPhysicalDeviceProperties2 props{};
         props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         props.pNext = &id;
@@ -193,7 +200,28 @@ struct Card : std::enable_shared_from_this<Card> {
         mix = pipeline(kCutTransitionSpv, sizeof kCutTransitionSpv);
         wire = pipeline(kCutWireSpv, sizeof kCutWireSpv);
         filter = pipeline(kFilterSpv, sizeof kFilterSpv, true);
-        lc::info("Timeline pictures: {}", props.properties.deviceName);
+        if (drm.hasRender &&
+            std::none_of(hw->qf, hw->qf + hw->nb_qf,
+                         [](const auto& f) { return f.flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR; }))
+            open_vaapi(props.properties.vendorID, drm.renderMinor);
+        lc::info("Timeline pictures: {}{}", props.properties.deviceName,
+                 vaapi ? ", decoded through VAAPI" : "");
+    }
+
+    void open_vaapi(std::uint32_t vendor, std::int64_t node) {
+        // Named outright, because LIBVA_DRIVER_NAME may be set for another card.
+        const char* driver = vendor == 0x8086 ? "iHD" : vendor == 0x1002 ? "radeonsi" : nullptr;
+        if (!driver)
+            return;
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "driver", driver, 0);
+        const int opened =
+            av_hwdevice_ctx_create(&vaapi, AV_HWDEVICE_TYPE_VAAPI,
+                                   std::format("/dev/dri/renderD{}", node).c_str(), options, 0);
+        av_dict_free(&options);
+        if (opened < 0)
+            lc::warn("Video is decoded by the processor: the {} VAAPI driver does not load ({})",
+                     driver, opened);
     }
 
     ~Card() {
@@ -207,6 +235,7 @@ struct Card : std::enable_shared_from_this<Card> {
             vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
             vkDestroySampler(device, sampler, nullptr);
         }
+        av_buffer_unref(&vaapi);
         av_buffer_unref(&ref);
     }
 
@@ -390,6 +419,9 @@ struct Gpu::Impl {
     std::vector<VkImageView> views;
     std::vector<VkSemaphoreSubmitInfo> waits;
     std::vector<VkSemaphoreSubmitInfo> signals;
+    /// What VAAPI's pictures are lent to Vulkan as, by size and layout.
+    std::map<std::tuple<int, int, int>, std::shared_ptr<AVBufferRef>> lent;
+    bool lending = true;
     /// Masks and colour tables, by the picture they were sent from.
     std::map<const void*, std::pair<std::weak_ptr<lcomp::Picture>, SurfacePtr>> tables;
     bool failed = false;
@@ -707,6 +739,7 @@ struct Gpu::Impl {
                 (push->rect[3] - push->rect[1] + 15) / 16);
     }
 
+    std::shared_ptr<AVFrame> from_vaapi(const AVFrame& f);
     SurfacePtr decoded(const AVFrame& f, int w, int h, int turns);
 };
 
@@ -723,7 +756,52 @@ Image as_image(const SurfacePtr& s, bool opaque) {
 
 } // namespace
 
+/// The same picture for Vulkan to read where it is, or failing that a copy of it in memory.
+std::shared_ptr<AVFrame> Gpu::Impl::from_vaapi(const AVFrame& f) {
+    const auto empty = [] {
+        return std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame* p) { av_frame_free(&p); });
+    };
+    const auto& theirs = *reinterpret_cast<const AVHWFramesContext*>(f.hw_frames_ctx->data);
+    auto out = empty();
+    if (lending && out) {
+        auto& frames = lent[{f.width, f.height, int(theirs.sw_format)}];
+        if (!frames) {
+            AVBufferRef* made = av_hwframe_ctx_alloc(card->ref);
+            if (made) {
+                auto& c = *reinterpret_cast<AVHWFramesContext*>(made->data);
+                c.format = AV_PIX_FMT_VULKAN;
+                c.sw_format = theirs.sw_format;
+                c.width = f.width;
+                c.height = f.height;
+                if (av_hwframe_ctx_init(made) < 0)
+                    av_buffer_unref(&made);
+            }
+            if (made)
+                frames.reset(made, [](AVBufferRef* p) { av_buffer_unref(&p); });
+        }
+        int got = AVERROR(ENOMEM);
+        if (frames) {
+            out->format = AV_PIX_FMT_VULKAN;
+            out->hw_frames_ctx = av_buffer_ref(frames.get());
+            got = av_hwframe_map(out.get(), &f, AV_HWFRAME_MAP_READ);
+        }
+        if (got >= 0 && av_frame_copy_props(out.get(), &f) >= 0)
+            return out;
+        lc::warn("Decoded video is copied through memory: Vulkan cannot read it in place ({})", got);
+        lending = false;
+        out = empty();
+    }
+    if (!out || av_hwframe_transfer_data(out.get(), &f, 0) < 0 ||
+        av_frame_copy_props(out.get(), &f) < 0)
+        return nullptr;
+    return out;
+}
+
 SurfacePtr Gpu::Impl::decoded(const AVFrame& f, int w, int h, int turns) {
+    if (f.format == AV_PIX_FMT_VAAPI) {
+        const auto here = from_vaapi(f);
+        return here ? decoded(*here, w, h, turns) : nullptr;
+    }
     const bool there = f.format == AV_PIX_FMT_VULKAN;
     const auto* frames =
         there ? reinterpret_cast<const AVHWFramesContext*>(f.hw_frames_ctx->data) : nullptr;
@@ -837,7 +915,7 @@ bool Gpu::failed() const {
 }
 
 AVBufferRef* Gpu::device() const {
-    return impl_->card->ref;
+    return impl_->card->vaapi ? impl_->card->vaapi : impl_->card->ref;
 }
 
 namespace {

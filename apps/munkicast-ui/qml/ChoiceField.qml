@@ -208,7 +208,10 @@ Item {
                 Text {
                     anchors.left: parent.left
                     anchors.leftMargin: 7
+                    anchors.right: parent.right
+                    anchors.rightMargin: 7
                     anchors.verticalCenter: parent.verticalCenter
+                    elide: Text.ElideRight
                     text: field.choiceLabels[choice.modelData] || choice.modelData
                     font.pixelSize: 11
                     color: choice.modelData === field.value ? Theme.c.window : Theme.c.text

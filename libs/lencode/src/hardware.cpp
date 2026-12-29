@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <string_view>
 #ifdef _WIN32
 #include <cstring>
 #include <dxgi.h>
@@ -44,10 +45,13 @@ std::string pci_name(unsigned vendor, unsigned device) {
             if (const auto open = name.find('['), close = name.rfind(']');
                 open != std::string::npos && close != std::string::npos && close > open)
                 name = name.substr(open + 1, close - open - 1);
-            // Several cards on one chip share a line, and a revision is no use to anybody.
-            for (const char* end : {" / ", "/", " Rev."})
-                if (const auto cut = name.find(end); cut != std::string::npos && cut > 0)
-                    name.resize(cut);
+            // "Core Ultra 200V Series Processors Arc Graphics 130V/140V GPU" names the processor first.
+            // Cards that share a chip stay listed together: nothing here says which one this is.
+            constexpr std::string_view processor = "Processors ";
+            if (const auto at = name.find(processor); at != std::string::npos)
+                name.erase(0, at + processor.size());
+            if (const auto cut = name.find(" Rev."); cut != std::string::npos && cut > 0)
+                name.resize(cut);
             return name;
         }
     }

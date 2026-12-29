@@ -12,6 +12,7 @@
 #include <lcapture/screen.hpp>
 #include <lcomp/filters.hpp>
 #include <lencode/encoder.hpp>
+#include <lencode/hardware.hpp>
 #include <lrhi/composite.hpp>
 #include <libdrm/drm_fourcc.h>
 #include <mutex>
@@ -793,6 +794,11 @@ LTEST_CASE(a_real_capture_slot_stays_on_device_until_preview_readback) {
 // The release path for NVIDIA: Vulkan composites to NV12 in exported memory, NVENC reads it via
 // CUDA, and no frame visits system RAM. Decodes the file and checks luma against the CPU oracle.
 void check_gpu_nv12_encode(const char* tier, AVCodecID codec) {
+    if (std::ranges::none_of(munkicast::encode::gpus(),
+                             [](const auto& card) { return card.vendor == 0x10de; })) {
+        std::fprintf(stderr, "skipped, no NVIDIA card here\n");
+        return;
+    }
     auto d = device();
     std::string error;
     auto gpu = munkicast::rhi::GpuCompositor::create(*d, error);
