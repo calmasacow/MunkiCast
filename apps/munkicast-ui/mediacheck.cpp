@@ -546,6 +546,67 @@ int check_media_page(QQmlEngine& engine, QQuickWindow& window, const QString& sh
     media->setProxies(false);
     report(media->playPath(three) == three, "until they are switched off");
 
+    // ---- what the show plays ----------------------------------------------------------------------
+    std::fprintf(stderr, "media page: live bins\n");
+    {
+        const QString played = card + QStringLiteral("/DCIM/100 A/C0001.mp4");
+        const QString gone = card + QStringLiteral("/gone.webm");
+        const auto count_of = [&](const QString& id) {
+            for (const QVariant& b : media->tree())
+                if (b.toMap().value("id") == id)
+                    return b.toMap().value("count").toInt();
+            return -1;
+        };
+        const auto source = [&](const char* type, const char* key, const QString& file) {
+            document->addNewSourceToScene(QFileInfo(file).baseName(), QLatin1String(type), true);
+            hands.wait();
+            document->applySourceSettings(
+                document->nodeProperties().value(QStringLiteral("sourceId")).toString(), QString{},
+                {{QLatin1String(key), file}});
+        };
+        const QString films = QStringLiteral("live:source.media");
+        const QString stills = QStringLiteral("live:source.image");
+        report(count_of(films) == -1 && count_of(QStringLiteral("heading:live")) == -1,
+               "a show that plays no files has no live bins");
+        const int all = count_of(QStringLiteral("stock:all"));
+        source("source.media", "localFile", played);
+        source("source.media", "localFile", gone);
+        source("source.image", "file", project + QStringLiteral("/Graphics/card.png"));
+        report(count_of(films) == 2 && count_of(stills) == 1,
+               "a source added to the show is in the live bin for its type");
+        hands.click(place(stills));
+        report(names() == QStringList{QStringLiteral("card.png")}, "an image with the images");
+        hands.click(place(films));
+        report(names() == QStringList({"C0001.mp4", "gone.webm"}), "and films with the media");
+        report(hands.until([&] {
+                   return item("gone.webm").offline && !item("C0001.mp4").offline &&
+                          item("C0001.mp4").probe.width == 320;
+               }, 10000), "with what they are, and which one is missing");
+        report(count_of(QStringLiteral("stock:all")) == all && !media->said(played),
+               "and none of it counted as the pool's");
+        hands.click(row(QStringLiteral("C0001.mp4")));
+        report(edit->sourceMap().value("path").toString() == played, "one can be looked at");
+        picture("media-live-bins");
+        hands.key(Qt::Key_Delete);
+        report(names().size() == 2, "and not deleted from there");
+        hands.key(Qt::Key_4);
+        report(media->said(played) && media->said(played)->rating == 4 &&
+                   count_of(QStringLiteral("stock:all")) == all + 1,
+               "rating one puts it in the pool");
+        hands.key(Qt::Key_Z, kCtrl);
+        report(!media->said(played) && names().size() == 2 && count_of(QStringLiteral("stock:all")) == all,
+               "which can be undone");
+        carry(row(QStringLiteral("C0001.mp4")), place(bin));
+        report(count_of(QStringLiteral("stock:all")) == all + 1 && names().size() == 2,
+               "one dragged to a bin is a link in both");
+        hands.key(Qt::Key_Z, kCtrl);
+        for (int i = 0; i < 6; ++i)
+            document->undo();
+        hands.wait();
+        report(count_of(films) == -1 && media->openBin().isEmpty(),
+               "and with the sources gone the bins are too");
+    }
+
     // ---- storage, and copying a card ----------------------------------------------------------------
     std::fprintf(stderr, "media page: storage\n");
     storage->open(card + QStringLiteral("/DCIM"));

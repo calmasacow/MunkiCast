@@ -144,8 +144,11 @@ Media* Media::create(QQmlEngine* engine, QJSEngine*) {
             };
             connect(document, &Document::projectChanged, m, follow);
             connect(document, &Document::saving, m, [m] { m->flushSave(true); });
+            connect(document, &Document::changed, m,
+                    [m, document] { m->followLive(document->projectForBindings()); });
             // Created lazily, so it can miss the signal for a project already open.
             follow();
+            m->followLive(document->projectForBindings());
         }
         // What is on a timeline has been used. Not at once: a trim is a hundred changes.
         if (auto* edit = engine->singletonInstance<Edit*>("MunkiCast", "Edit")) {
@@ -341,6 +344,7 @@ void Media::setProjectDirectory(const QString& dir) {
     loadPool();
     refreshProxies();
     scan(true, true);
+    lookAtLive();
     emit filterChanged();
     // The pool is a different project's now, so every bin in it changed. Without this the
     // Media Pool panel kept whatever list it last read -- which, on a shell that opened its
@@ -370,6 +374,7 @@ QStringList Media::mediaSuffixes() const {
 void Media::refresh() {
     refreshProxies();
     scan(true, true);
+    lookAtLive();
 }
 
 const MediaProbe* Media::knownProbe(const QString& path) const {
@@ -382,6 +387,9 @@ void Media::probeNext() {
     const auto enqueue = [&](const MediaItem& item) {
         if (item.probed || item.offline || item.path.isEmpty() || probe_queued_.contains(item.path))
             return;
+        if (const auto live = live_files_.constFind(item.path);
+            live != live_files_.constEnd() && !live->seen)
+            return; // What is learned of it is kept with its size, which is still being asked.
         probe_queued_.insert(item.path);
         seen_[item.path] = {item.bytes, item.modified, false, {}};
         batch.push_back({item.path, item.bytes, item.modified, project_gen_});

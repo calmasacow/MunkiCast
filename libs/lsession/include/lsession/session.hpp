@@ -85,7 +85,12 @@ public:
 
     /// Everything structurally wrong with the document right now, plus anything that went wrong
     /// opening it. Recomputed on demand.
-    [[nodiscard]] virtual std::vector<Problem> problems() const = 0;
+    ///
+    /// `present` says whether a media file is there. Left out, the disk is asked, once per file:
+    /// a network drive takes over a tenth of a second each, so an interface answers from memory.
+    using FileCheck = std::function<bool(const std::string& path)>;
+    [[nodiscard]] virtual std::vector<Problem> problems(const FileCheck& present) const = 0;
+    [[nodiscard]] std::vector<Problem> problems() const { return problems(FileCheck{}); }
 
     // ---- writing ----------------------------------------------------------------------------
 

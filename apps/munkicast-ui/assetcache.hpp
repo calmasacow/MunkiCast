@@ -231,7 +231,7 @@ class AssetCache : public QObject {
     std::map<QString, Entry> index_;
     /// Prepared files an entry has stopped naming, absolute paths, awaiting deletion.
     ///
-    /// A rebuild writes a fresh ULID-named copy and then replaces the entry, so the file the
+    /// A rebuild writes a freshly named copy and then replaces the entry, so the file the
     /// entry used to name is still on disk and no longer indexed. Deleting it at that moment
     /// would be wrong twice over: a reader still following the old path -- the renderer holds
     /// a published project, and a build runs during a show -- would lose its file, and a crash

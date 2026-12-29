@@ -6,6 +6,7 @@
 
 #include "media.hpp"
 
+#include "assetcache.hpp"
 #include "clipart.hpp"
 #include "copier.hpp"
 #include "edit.hpp"
@@ -27,6 +28,7 @@
 #include <ldoc/project.hpp>
 
 #include <algorithm>
+#include <array>
 #include <map>
 
 namespace munkicast::ui {
@@ -38,6 +40,7 @@ using ldoc::PoolCommand;
 
 constexpr QLatin1String kStock("stock:");
 constexpr QLatin1String kKeyword("keyword:");
+constexpr QLatin1String kLive("live:");
 /// Imported copies land here. It is not a bin, but what is in it is in the pool.
 constexpr QLatin1String kCopies("SourceMedia");
 
@@ -45,6 +48,23 @@ QString qstr(const std::string& s) { return QString::fromStdString(s); }
 QString qid(const ldoc::Id& id) { return id.is_nil() ? QString{} : qstr(id.to_string()); }
 ldoc::Id toId(const QString& s) {
     return ldoc::Id::parse(s.toStdString()).value_or(ldoc::Id{});
+}
+
+/// The sources that play files, in the order their bins are listed.
+struct LiveKind {
+    const char* type;
+    const char* name;
+};
+constexpr std::array kLiveKinds = {LiveKind{"source.media", QT_TRANSLATE_NOOP("Media", "Media")},
+                                   LiveKind{"source.image", QT_TRANSLATE_NOOP("Media", "Images")},
+                                   LiveKind{"source.playlist", QT_TRANSLATE_NOOP("Media", "Playlists")},
+                                   LiveKind{"source.slideshow", QT_TRANSLATE_NOOP("Media", "Slide Shows")}};
+
+QString liveName(const QString& type) {
+    const auto kind = std::ranges::find(kLiveKinds, type, [](const LiveKind& k) {
+        return QString::fromLatin1(k.type);
+    });
+    return kind == kLiveKinds.end() ? type : Media::tr(kind->name);
 }
 
 bool isSystem(const QString& id) {
@@ -328,7 +348,7 @@ bool Media::change(PoolCommand command, const QString& gesture, bool suppress_se
         for (const auto& [k, v] : command.clips) {
             const QString key = outer(k);
             const auto all_it = all_.constFind(key);
-            if (!v.has_value() || all_it == all_.constEnd()) {
+            if (!v.has_value() || all_it == all_.constEnd() || live_only_.contains(key)) {
                 metadata_only = false;
                 break;
             }
@@ -524,6 +544,14 @@ MediaItem Media::itemFor(const std::string& key, const QString& path,
         item.offline = false;
         item.bytes = cached_disk->bytes;
         item.modified = cached_disk->modified;
+    } else if (const auto live = live_files_.constFind(path); live != live_files_.constEnd()) {
+        const QFileInfo info(path);
+        item.name = info.fileName();
+        item.folder = info.dir().dirName();
+        item.kind = kindOf(path);
+        item.offline = !live->present;
+        item.bytes = live->bytes;
+        item.modified = live->modified;
     } else {
         const QFileInfo info(path);
         item.name = info.fileName();
@@ -655,19 +683,123 @@ void Media::scan(bool scan_disk, bool scan_timelines) {
     if (scan_disk) {
         rebuildAllFromDiskAndPool();
     } else if (scan_timelines) {
-        for (MediaItem& item : all_) {
-            item.used = 0;
-            const auto uses = used_.constFind(item.path);
-            if (uses != used_.constEnd())
-                for (const auto& [in, out] : *uses)
-                    item.used +=
-                        !item.said.subclip() || (in < *item.said.out && out > *item.said.in);
-        }
+        for (MediaItem& item : all_)
+            item.used = timesUsed(item);
     }
 
     rebuildView(true);
     if (scan_disk)
         probeNext();
+}
+
+int Media::timesUsed(const MediaItem& item) const {
+    const auto uses = used_.constFind(item.path);
+    return uses == used_.constEnd()
+               ? 0
+               : static_cast<int>(std::ranges::count_if(*uses, [&](const QPair<double, double>& stretch) {
+                     return !item.said.subclip() || (stretch.first < *item.said.out &&
+                                                     stretch.second > *item.said.in);
+                 }));
+}
+
+void Media::followLive(const ldoc::Project& show) {
+    QVector<QPair<QString, QStringList>> next;
+    for (const LiveKind& kind : kLiveKinds) {
+        QStringList files;
+        for (const ldoc::Source& source : show.sources) {
+            if (source.type != kind.type)
+                continue;
+            for (const QString& path : source_asset_paths(source))
+                if (QDir::isAbsolutePath(path) && !kindOf(path).isEmpty())
+                    files << QDir::cleanPath(path);
+        }
+        files.removeDuplicates();
+        if (!files.isEmpty())
+            next.push_back({QString::fromLatin1(kind.type), files});
+    }
+    if (next == live_)
+        return; // Which is nearly every change there is.
+    live_ = std::move(next);
+    QHash<QString, LiveFile> files;
+    for (const auto& [type, paths] : std::as_const(live_))
+        for (const QString& path : paths)
+            files.insert(path, live_files_.value(path));
+    live_files_ = std::move(files);
+    if (projectDir_.isEmpty())
+        return;
+    addLive();
+    if (open_bin_.startsWith(kLive) && openPlace().isEmpty()) {
+        open_bin_.clear();
+        pickNone();
+    }
+    rebuildView(true);
+    invalidateMetaCaches();
+    emit binsChanged();
+    lookAtLive();
+}
+
+void Media::addLive() {
+    for (const QString& key : std::as_const(live_only_)) {
+        all_.remove(key);
+        keys_for_path_[key].removeOne(key);
+    }
+    live_only_.clear();
+    if (projectDir_.isEmpty())
+        return;
+    for (const auto& [type, paths] : std::as_const(live_))
+        for (const QString& path : paths) {
+            if (all_.contains(path))
+                continue;
+            MediaItem item = itemFor(inner(path), path);
+            item.used = timesUsed(item);
+            keys_for_path_[path].push_back(path);
+            live_only_.insert(path);
+            all_.insert(path, std::move(item));
+        }
+}
+
+void Media::lookAtLive() {
+    if (looking_at_live_ || live_files_.isEmpty() || projectDir_.isEmpty())
+        return;
+    looking_at_live_ = true;
+    QThreadPool::globalInstance()->start([paths = live_files_.keys(), self = QPointer(this)] {
+        QHash<QString, LiveFile> found;
+        for (const QString& path : paths) {
+            const QFileInfo info(path);
+            const bool present = info.isFile() && info.isReadable();
+            found.insert(path, {true, present, present ? info.size() : 0,
+                                present ? info.lastModified().toSecsSinceEpoch() : 0});
+        }
+        QMetaObject::invokeMethod(
+            qApp,
+            [found, self] {
+                if (!self)
+                    return;
+                self->looking_at_live_ = false;
+                bool moved = false;
+                for (auto it = found.cbegin(); it != found.cend(); ++it) {
+                    const auto held = self->live_files_.find(it.key());
+                    if (held == self->live_files_.end() || *held == *it)
+                        continue;
+                    *held = *it;
+                    moved = true;
+                    for (const QString& key : self->keys_for_path_.value(it.key())) {
+                        MediaItem item = self->itemFor(self->inner(key), it.key());
+                        item.used = self->timesUsed(item);
+                        self->all_.insert(key, std::move(item));
+                    }
+                }
+                if (moved) {
+                    self->rebuildView(true);
+                    self->probeNext();
+                    emit self->selectedChanged();
+                }
+                // Some may have joined while these were being looked for.
+                if (std::ranges::any_of(self->live_files_, [](const LiveFile& f) { return !f.seen; }))
+                    self->lookAtLive();
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void Media::rebuildAllFromDiskAndPool() {
@@ -684,10 +816,7 @@ void Media::rebuildAllFromDiskAndPool() {
         if (all.contains(out_key))
             return;
         MediaItem item = itemFor(key, path, cached_disk);
-        const auto uses = used_.constFind(path);
-        if (uses != used_.constEnd())
-            for (const auto& [in, out] : *uses)
-                item.used += !item.said.subclip() || (in < *item.said.out && out > *item.said.in);
+        item.used = timesUsed(item);
         keys_for_path[item.path].push_back(item.key);
         order.push_back(item.key);
         all.insert(item.key, std::move(item));
@@ -713,6 +842,8 @@ void Media::rebuildAllFromDiskAndPool() {
     all_ = std::move(all);
     order_ = std::move(order);
     keys_for_path_ = std::move(keys_for_path);
+    live_only_.clear();
+    addLive();
 }
 
 bool Media::rebuildView(bool recount) {
@@ -806,6 +937,16 @@ bool Media::rebuildView(bool recount) {
             if (const auto it = all_.constFind(outer(key));
                 it != all_.constEnd() && passes_filter(*it, false))
                 rows.push_back(*it);
+    }
+
+    for (const auto& [type, paths] : std::as_const(live_)) {
+        if (recount && !projectDir_.isEmpty())
+            counts_.insert(kLive + type, static_cast<int>(paths.size()));
+        if (open_bin_ == kLive + type)
+            for (const QString& path : paths)
+                if (const auto it = all_.constFind(path);
+                    it != all_.constEnd() && passes_filter(*it, false))
+                    rows.push_back(*it);
     }
 
     if (need_full_pass) {
@@ -1593,6 +1734,10 @@ QVariantList Media::tree() const {
                             [](const PoolBin& b) { return b.shared && !b.smart; }) &&
         row(QStringLiteral("heading:shared"), tr("Shared Bins"), 0, "heading", true, false))
         under({}, 1, true);
+    if (!live_.isEmpty() &&
+        row(QStringLiteral("heading:live"), tr("Live Bins"), 0, "heading", true, false))
+        for (const auto& [type, paths] : live_)
+            row(kLive + type, liveName(type), 1, "live", false, false);
     if (row(QStringLiteral("heading:smart"), tr("Smart Bins"), 0, "heading", true, false)) {
         for (const ldoc::StockBin& s : ldoc::stock_bins())
             row(kStock + qstr(s.key), tr(s.bin.name.c_str()), 1, "stock", false, false);
@@ -1619,6 +1764,11 @@ QVariantMap Media::openPlace() const {
             if (open_bin_ == kStock + qstr(s.key))
                 name = tr(s.bin.name.c_str());
         kind = QStringLiteral("stock");
+    } else if (open_bin_.startsWith(kLive)) {
+        for (const auto& [type, paths] : live_)
+            if (open_bin_ == kLive + type)
+                name = liveName(type);
+        kind = QStringLiteral("live");
     } else if (open_bin_.startsWith(kKeyword)) {
         name = open_bin_.mid(kKeyword.size());
         kind = QStringLiteral("keyword");
@@ -1652,6 +1802,10 @@ void Media::openBinById(const QString& id) {
     rebuildView(false);
     invalidateMetaCaches();
     emit binsChanged();
+    if (id.startsWith(kLive)) {
+        probeNext();
+        lookAtLive();
+    }
 }
 
 void Media::closeBin() {
@@ -1845,7 +1999,10 @@ void Media::addToBin(const QStringList& keys, const QString& id) {
         // Its size, so that it can be known again if it is moved.
         if (!c) {
             PoolClip fresh;
-            fresh.bytes = static_cast<std::uint64_t>(QFileInfo(key).size());
+            const auto known = live_files_.constFind(key);
+            fresh.bytes = static_cast<std::uint64_t>(
+                known != live_files_.constEnd() && known->seen ? known->bytes
+                                                               : QFileInfo(key).size());
             command.clips[k] = fresh;
         }
     }
@@ -1897,6 +2054,9 @@ void Media::removeFromBin() {
                             ? tr("%1 shows a folder of the project's. A file leaves it by being "
                                  "moved out of the folder.")
                                   .arg(open_bin_)
+                        : open_bin_.startsWith(kLive)
+                            ? tr("Live Bins show what the scene collection plays. A clip leaves "
+                                 "when its source is removed from there.")
                             : tr("Clips are here because of what they are, and leave when that "
                                  "changes."));
         return;
@@ -1956,8 +2116,9 @@ int Media::wouldFind(bool any, const QVariantList& rules) const {
     b.any = any;
     b.rules = toRules(rules);
     const qint64 today_epoch = QDate::currentDate().startOfDay().toSecsSinceEpoch();
-    return static_cast<int>(std::ranges::count_if(
-        all_, [&](const MediaItem& i) { return ldoc::matches(b, factsOf(i, today_epoch)); }));
+    return static_cast<int>(std::ranges::count_if(all_, [&](const MediaItem& i) {
+        return !live_only_.contains(i.key) && ldoc::matches(b, factsOf(i, today_epoch));
+    }));
 }
 
 // ---- finding -----------------------------------------------------------------------------
@@ -2222,7 +2383,7 @@ void Media::relinkFrom(const QString& folder) {
     QMultiHash<QString, Lost> lost; // By file name.
     QSet<QString> asked;
     for (const MediaItem& item : std::as_const(all_))
-        if (item.offline && !asked.contains(item.path)) {
+        if (item.offline && !asked.contains(item.path) && !live_only_.contains(item.key)) {
             asked.insert(item.path);
             const PoolClip* whole = said(item.path);
             lost.insert(QFileInfo(item.path).fileName(),

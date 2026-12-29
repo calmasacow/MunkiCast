@@ -16,6 +16,7 @@
 #include <QJsonObject>
 #include <QMetaObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSaveFile>
 
 #include <algorithm>
@@ -481,7 +482,7 @@ bool AssetCache::build(bool rebuild, QStringList originals) {
     // worker is handed a finished list so it never asks the document anything.
     struct Job {
         QString original;
-        /// The ULID stem. The extension is decided in the worker, once the probe has said
+        /// The original's name and a short unique ending. The extension is decided in the worker, once the probe has said
         /// whether this is a copy (keep the original's) or a re-encode (.mp4).
         QString stem;
     };
@@ -497,7 +498,11 @@ bool AssetCache::build(bool rebuild, QStringList originals) {
         // A fresh name on every preparation, rather than overwriting in place: the old copy
         // stays readable until the new one is committed, so a rebuild during a show never
         // leaves a source pointed at a half-written file.
-        jobs.push_back({original, QString::fromStdString(lc::Ulid::generate().to_string())});
+        static const QRegularExpression unsafe(QStringLiteral(R"([\\/:*?"<>|%\x00-\x1f])"));
+        auto name = QFileInfo(original).completeBaseName().left(60);
+        name.replace(unsafe, QStringLiteral("_"));
+        const auto ending = QString::fromStdString(lc::Ulid::generate().to_string()).right(6);
+        jobs.push_back({original, name + QLatin1Char('-') + ending});
     }
     if (jobs.empty()) {
         emit notice(tr("Every asset already has a prepared copy."));
@@ -618,7 +623,7 @@ bool AssetCache::build(bool rebuild, QStringList originals) {
                         << QStringLiteral("-movflags") << QStringLiteral("+faststart")
                         << QStringLiteral("-progress") << QStringLiteral("pipe:1")
                         << QStringLiteral("-nostats")
-                        // Named, not guessed. The output is written to `<ulid>.mp4.part`, and
+                        // Named, not guessed. The output is written to `<name>.mp4.part`, and
                         // ffmpeg infers the container from the extension -- which is `.part`,
                         // which it has never heard of, so without this nothing is written at
                         // all and the failure reads as an encoder problem.

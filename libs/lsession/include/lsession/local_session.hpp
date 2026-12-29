@@ -40,7 +40,8 @@ public:
 
     [[nodiscard]] const Project& project() const override;
     [[nodiscard]] std::uint64_t revision() const override { return revision_; }
-    [[nodiscard]] std::vector<Problem> problems() const override;
+    using Session::problems;
+    [[nodiscard]] std::vector<Problem> problems(const FileCheck& present) const override;
 
     std::expected<std::string, std::string> run(const Command& command) override;
     std::expected<std::string, std::string> run(const Command& command,

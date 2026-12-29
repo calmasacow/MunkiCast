@@ -8,6 +8,7 @@
 #include "lsession/local_session.hpp"
 
 #include <QAbstractItemModel>
+#include <QDeadlineTimer>
 #include <QObject>
 #include <QSize>
 #include <QString>
@@ -22,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string_view>
 
 class QJSEngine;
@@ -107,7 +109,9 @@ class Document : public QObject {
     /// removed, so the panel greys its own button rather than offering a refused press.
     Q_PROPERTY(int currentCanvasSceneCount READ currentCanvasSceneCount NOTIFY changed)
 
-    Q_PROPERTY(QStringList problems READ problems NOTIFY changed)
+    Q_PROPERTY(QStringList problems READ problems NOTIFY problemsChanged)
+    /// How many more there are that the operator chose not to see.
+    Q_PROPERTY(int hiddenProblems READ hiddenProblems NOTIFY problemsChanged)
     Q_PROPERTY(QString monitoringOutput READ monitoringOutput NOTIFY changed)
     Q_PROPERTY(QStringList blendModes READ blendModes CONSTANT)
     Q_PROPERTY(QVariantList countdowns READ countdowns NOTIFY changed)
@@ -260,6 +264,15 @@ public:
 
     [[nodiscard]] QVariantMap nodeProperties() const;
     [[nodiscard]] QStringList problems() const;
+    [[nodiscard]] int hiddenProblems() const;
+    /// Takes a line of `problems` off the list: until MunkiCast restarts, or for good.
+    Q_INVOKABLE void hideProblem(const QString& line, bool always);
+    /// Puts back every hidden problem this project still has.
+    Q_INVOKABLE void showHiddenProblems();
+    /// Whether a media file is there, from memory. Looked for on another thread, because on a
+    /// network drive every look is a wait; a file not looked for yet counts as there.
+    [[nodiscard]] bool mediaPresent(const std::string& path) const;
+    void lookForMedia() const;
     [[nodiscard]] QString monitoringOutput() const;
     Q_INVOKABLE [[nodiscard]] QVariantMap monitoringOutputChoices() const;
     Q_INVOKABLE void setMonitoringOutput(const QString& output);
@@ -839,6 +852,8 @@ signals:
   void encoderPresetsChanged();
   void encodersChanged();
   void changed();
+  /// With every `changed`, and when a media file turns out to be missing or back.
+  void problemsChanged();
   void selectionChanged();
   /// The shell is now working on a different canvas.
   void canvasChanged();
@@ -857,6 +872,23 @@ signals:
   void renameRequested(const QString& nodeId);
 
 private:
+    struct MediaFile {
+        bool present = true;
+        QDeadlineTimer good;
+    };
+    mutable std::map<std::string, MediaFile> media_files_;
+    mutable std::set<std::string> media_wanted_;
+    mutable bool looking_for_media_ = false;
+
+    struct ProblemLine {
+        QString text;
+        QString key;
+        bool hidden = false;
+    };
+    [[nodiscard]] std::vector<ProblemLine> problemLines() const;
+    /// Problems hidden until the restart. The ones hidden for good are in the preferences.
+    std::set<QString> hidden_for_now_;
+
     void rebuild();
     static ldoc::Project studioProject(std::string name);
     void initCollections();

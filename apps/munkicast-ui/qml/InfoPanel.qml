@@ -14,6 +14,13 @@ import MunkiCast
 Item {
     id: panel
 
+    // Fills the window, so it can hang past the edge of a narrow docked panel.
+    StripMenu {
+        id: problemMenu
+        parent: panel.Window.contentItem
+        z: 100
+    }
+
     Flickable {
         anchors.fill: parent
         contentHeight: body.implicitHeight + 20
@@ -95,17 +102,51 @@ Item {
                 model: Document.problems
 
                 delegate: Text {
+                    id: problem
+
                     required property string modelData
 
+                    objectName: "problemLine"
                     width: body.width
                     text: modelData
                     wrapMode: Text.WordWrap
                     font.pixelSize: 10
                     color: modelData.startsWith("error") ? Theme.c.error : Theme.c.warning
                     bottomPadding: 3
+
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.RightButton
+                        onClicked: mouse => {
+                            const line = problem.modelData;
+                            const at = mapToItem(problemMenu, mouse.x, mouse.y);
+                            problemMenu.popup(at.x, at.y, [
+                                {text: qsTr("Hide for Now"), action: () => Document.hideProblem(line, false)},
+                                {text: qsTr("Always Hide"), action: () => Document.hideProblem(line, true)}
+                            ]);
+                        }
+                    }
                 }
             }
 
+            Text {
+                objectName: "showHiddenProblems"
+                visible: Document.hiddenProblems > 0
+                text: qsTr("%1 hidden. Show").arg(Document.hiddenProblems)
+                font.pixelSize: 10
+                font.underline: showHidden.containsMouse
+                color: Theme.c.textMuted
+                topPadding: 4
+
+                MouseArea {
+                    id: showHidden
+
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: Document.showHiddenProblems()
+                }
+            }
         }
     }
 }

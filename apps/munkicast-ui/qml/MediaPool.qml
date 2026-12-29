@@ -14,7 +14,8 @@ import MunkiCast
 ///
 /// Three kinds of bin. Clips, Recordings and Graphics are windows onto the project's folders of
 /// those names. A bin the operator makes holds references to files wherever they are, and may
-/// have others inside it. A smart bin holds whatever passes its rules.
+/// have others inside it. A smart bin holds whatever passes its rules, and a live bin whatever
+/// the open scene collection plays.
 Item {
     id: panel
 
@@ -310,7 +311,8 @@ Item {
             {text: qsTr("Export As"), children: Media.presets.map(p => ({
                 text: p, action: () => Media.enqueuePicked(p)}))},
             {separator: true},
-            {text: qsTr("Relink…"), enabled: !many, action: () => {
+            // What a source plays is changed where the source is.
+            {text: qsTr("Relink…"), enabled: !many && panel.place.kind !== "live", action: () => {
                 const to = FileDialog.pick(qsTr("Choose the file to use"), one.path, false);
                 if (to)
                     Media.relinkTo(key, to);

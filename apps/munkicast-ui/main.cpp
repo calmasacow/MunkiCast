@@ -7856,6 +7856,97 @@ int main(int argc, char** argv) {
                    "and a source node can be taken off its bus");
         }
 
+        // Media files are looked for on another thread, so a slow drive never holds a page up.
+        {
+            QTemporaryDir place;
+            const QString file = place.filePath(QStringLiteral("not-there-yet.png"));
+            const auto listed = [&] {
+                return !document.problems().filter(QStringLiteral("not-there-yet.png")).isEmpty();
+            };
+            const auto comes = [&](bool wanted) {
+                QElapsedTimer timer;
+                timer.start();
+                while (listed() != wanted && timer.elapsed() < 10000) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+                    QThread::msleep(10);
+                }
+                return listed() == wanted;
+            };
+            document.addNewSourceToScene(QStringLiteral("Lost still"),
+                                         QStringLiteral("source.image"), true);
+            settle();
+            document.applySourceSettings(
+                document.nodeProperties().value(QStringLiteral("sourceId")).toString(), QString{},
+                {{QStringLiteral("file"), file}});
+            report(!listed(), "asking for problems does not wait for the drive");
+            report(comes(true), "a missing media file is then listed as a problem");
+            {
+                workspace.openPanel(QStringLiteral("info"));
+                workspace.activate(QStringLiteral("info"));
+                settle();
+                const auto shown = [&](const char* name, const char* property, const QString& text) {
+                    QQuickItem* found = nullptr;
+                    for (auto* item : collect(window->contentItem(), QString::fromLatin1(name)))
+                        if (item->isVisible() && item->property(property).toString().contains(text))
+                            found = item;
+                    return found;
+                };
+                const auto click = [&](QQuickItem* item, Qt::MouseButton button) {
+                    if (!item)
+                        return false;
+                    // A long list can put the line below the panel's edge.
+                    for (auto* up = item->parentItem(); up; up = up->parentItem())
+                        if (up->property("contentY").isValid()) {
+                            up->setProperty("contentY",
+                                            std::max(0.0, item->mapToItem(up, QPointF{}).y() +
+                                                              up->property("contentY").toDouble() +
+                                                              item->height() - up->height()));
+                            settle();
+                            break;
+                        }
+                    const auto at = item->mapToScene(QPointF(8, item->height() / 2));
+                    post(QEvent::MouseButtonPress, at, button, button);
+                    post(QEvent::MouseButtonRelease, at, button, Qt::NoButton);
+                    settle();
+                    return true;
+                };
+                const auto choose = [&](const char* label) {
+                    return click(shown("problemLine", "text", QStringLiteral("not-there-yet.png")),
+                                 Qt::RightButton) &&
+                           click(shown("stripMenuItem", "label", QString::fromLatin1(label)),
+                                 Qt::LeftButton);
+                };
+                const auto reload = [&] {
+                    munkicast::ui::Preferences::configure(
+                        std::filesystem::path(checkPreferences.path().toStdString()) /
+                        "preferences.json");
+                };
+                const auto others = document.problems().size() - 1;
+                report(choose("Hide for Now") && !listed() && document.hiddenProblems() == 1 &&
+                           document.problems().size() == others,
+                       "right-clicking a problem and choosing Hide for Now hides only that one");
+                report(click(shown("showHiddenProblems", "text", QStringLiteral("1 hidden")),
+                             Qt::LeftButton) &&
+                           listed() && document.hiddenProblems() == 0,
+                       "and the hidden line under the list brings it back");
+                report(choose("Always Hide") && !listed(), "Always Hide hides it too");
+                reload();
+                report(!listed(), "and it is still hidden after a restart");
+                if (const auto dirs = parser.values(QStringLiteral("check-shots")); !dirs.isEmpty())
+                    window->grabWindow().save(dirs.front() + QStringLiteral("/problems-hidden.png"));
+                document.showHiddenProblems();
+                reload();
+                report(listed(), "until it is asked for again, which is remembered as well");
+            }
+            QFile made(file);
+            report(made.open(QIODevice::WriteOnly) && made.write("x") == 1 && (made.close(), true) &&
+                       comes(false),
+                   "and goes from the list once the file is back");
+            document.undo();
+            document.undo();
+            settle();
+        }
+
         // A group has no audio, and saying so is better than silently doing nothing.
         document.addGroup(QStringLiteral("Overlays"));
         settle();
@@ -11189,6 +11280,9 @@ int main(int argc, char** argv) {
             report(!prepared.isEmpty() && prepared.startsWith(cacheDir.path()) &&
                        QFileInfo::exists(prepared),
                    "the prepared copy is a real file inside the cache directory");
+            report(QFileInfo(prepared).fileName().startsWith(
+                       QFileInfo(assetPath).completeBaseName() + QLatin1Char('-')),
+                   "and is named after the original");
             report(published_file() == prepared,
                    "the project the renderer is handed points at the prepared copy");
             report(document.sourceDetails(source).value("settings").toMap().value("file").toString() ==

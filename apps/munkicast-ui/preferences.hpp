@@ -21,6 +21,11 @@ namespace munkicast::ui {
 [[nodiscard]] QString cache_dir();
 [[nodiscard]] bool caching_enabled();
 
+/// The project problems the operator chose never to see again, by `Document`'s key for them.
+[[nodiscard]] bool problem_hidden(const QString& key);
+/// False when the preferences file cannot be written, and then nothing changed.
+bool set_problems_hidden(const QStringList& keys, bool hidden);
+
 /// Machine-wide settings from Edit > Preferences, kept in preferences.json beside the other
 /// configuration. They belong to this computer, not to a collection.
 class Preferences : public QObject {

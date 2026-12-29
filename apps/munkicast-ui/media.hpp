@@ -6,6 +6,7 @@
 #include <QFileSystemWatcher>
 #include <QHash>
 #include <QObject>
+#include <QPair>
 #include <QProcess>
 #include <QQmlEngine>
 #include <QSet>
@@ -15,6 +16,7 @@
 #include <QUrl>
 #include <QVariantList>
 
+#include <ldoc/document.hpp>
 #include <ldoc/pool.hpp>
 
 #include <atomic>
@@ -289,7 +291,8 @@ public:
     // A system bin is a window onto one of the project's folders, so a file copied in there
     // by any means appears with no import step. A bin the operator makes holds references to
     // files wherever they are, and a clip can be in as many as there is reason for. A smart bin
-    // holds whatever passes its rules.
+    // holds whatever passes its rules. The live bins hold the files the open scene collection
+    // plays, one bin for each type of source, and follow it.
 
     [[nodiscard]] QVariantList bins() const;
     [[nodiscard]] QVariantList tree() const;
@@ -458,6 +461,13 @@ private:
 
     void scan(bool scan_disk = true, bool scan_timelines = true);
     void rebuildAllFromDiskAndPool();
+    /// Take note of the files the open scene collection plays.
+    void followLive(const ldoc::Project& show);
+    /// Put them in `all_`, without making them part of the pool.
+    void addLive();
+    /// See whether they are there, on another thread: shows are played off network drives.
+    void lookAtLive();
+    [[nodiscard]] int timesUsed(const MediaItem& item) const;
     bool rebuildView(bool recount = true);
     void invalidateMetaCaches();
     /// Put `next` on screen, moving no row that does not have to move.
@@ -518,6 +528,19 @@ private:
     QStringList order_;
     QHash<QString, QString> folder_of_;
     QHash<QString, QStringList> keys_for_path_;
+    /// The live bins: a type of source, and the files of it.
+    QVector<QPair<QString, QStringList>> live_;
+    struct LiveFile {
+        bool seen = false; ///< Until it has been looked for it counts as there.
+        bool present = true;
+        qint64 bytes = 0;
+        qint64 modified = 0;
+        friend bool operator==(const LiveFile&, const LiveFile&) = default;
+    };
+    QHash<QString, LiveFile> live_files_;
+    /// Those that are in `all_` only because the show plays them.
+    QSet<QString> live_only_;
+    bool looking_at_live_ = false;
     /// What is listed of it, and each visible key's row index.
     QVector<MediaItem> items_;
     QHash<QString, int> row_of_key_;

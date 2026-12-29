@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
@@ -26,6 +27,7 @@ bool g_show_output_missed_frames = false;
 bool g_snap_graphics = true;
 double g_graphics_tools_split = 0.55;
 QVariantMap g_edit_page;
+QStringList g_hidden_problems;
 
 QString default_cache_dir() {
     const auto base = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
@@ -64,7 +66,9 @@ bool save() {
                                          {"showOutputMissedFrames", g_show_output_missed_frames},
                                          {"snapGraphics", g_snap_graphics},
                                          {"graphicsToolsSplit", g_graphics_tools_split},
-                                         {"editPage", QJsonObject::fromVariantMap(g_edit_page)}})
+                                         {"editPage", QJsonObject::fromVariantMap(g_edit_page)},
+                                         {"hiddenProblems",
+                                          QJsonArray::fromStringList(g_hidden_problems)}})
                    .toJson());
     return file.commit();
 }
@@ -76,6 +80,7 @@ void Preferences::configure(std::filesystem::path path) {
     g_snap_graphics = true;
     g_graphics_tools_split = 0.55;
     g_edit_page.clear();
+    g_hidden_problems.clear();
     QFile file(g_path);
     if (file.open(QIODevice::ReadOnly) && file.size() <= 64 * 1024) {
         const auto json = QJsonDocument::fromJson(file.readAll()).object();
@@ -89,6 +94,8 @@ void Preferences::configure(std::filesystem::path path) {
         g_graphics_tools_split =
             std::clamp(json.value("graphicsToolsSplit").toDouble(0.55), 0.0, 1.0);
         g_edit_page = json.value("editPage").toObject().toVariantMap();
+        for (const auto& key : json.value("hiddenProblems").toArray())
+            g_hidden_problems << key.toString();
     }
     export_budget();
 }
@@ -100,6 +107,24 @@ int Preferences::gpuBudgetMib() const { return g_gpu_budget_mib; }
 QString cache_dir() { return g_cache_dir.isEmpty() ? default_cache_dir() : g_cache_dir; }
 
 bool caching_enabled() { return g_caching_enabled; }
+
+bool problem_hidden(const QString& key) { return g_hidden_problems.contains(key); }
+
+bool set_problems_hidden(const QStringList& keys, bool hidden) {
+    const auto previous = g_hidden_problems;
+    for (const QString& key : keys) {
+        g_hidden_problems.removeAll(key);
+        if (hidden)
+            g_hidden_problems << key;
+    }
+    // ponytail: the oldest go first past 500, which keeps the file under the size it is read at.
+    while (g_hidden_problems.size() > 500)
+        g_hidden_problems.removeFirst();
+    if (g_hidden_problems == previous || save())
+        return true;
+    g_hidden_problems = previous;
+    return false;
+}
 
 QString Preferences::cacheDir() const { return cache_dir(); }
 

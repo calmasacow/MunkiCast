@@ -166,7 +166,7 @@ std::unique_ptr<LocalSession> LocalSession::in_memory(Project p) {
 
 const Project& LocalSession::project() const { return history_.project(); }
 
-std::vector<Problem> LocalSession::problems() const {
+std::vector<Problem> LocalSession::problems(const FileCheck& present) const {
     std::vector<Problem> out = open_problems_;
     for (Problem& p : ldoc::validate(history_.project()))
         out.push_back(std::move(p));
@@ -189,7 +189,7 @@ std::vector<Problem> LocalSession::problems() const {
         }
         const auto check = [&](const std::string& path) {
             std::error_code ec;
-            if (!std::filesystem::is_regular_file(path, ec))
+            if (!(present ? present(path) : std::filesystem::is_regular_file(path, ec)))
                 out.push_back({ldoc::Severity::Error,
                                std::format("Media file missing or inaccessible for source '{}': {}",
                                            source.name, path), source.id});

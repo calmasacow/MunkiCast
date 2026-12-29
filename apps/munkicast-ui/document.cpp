@@ -10,7 +10,9 @@
 #include "assetcache.hpp"
 #include "lcomp/composite.hpp"
 #include "ldoc/command.hpp"
+#include "preferences.hpp"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
@@ -108,6 +110,7 @@ void Document::configure(std::filesystem::path project_dir) {
 Document* Document::create(QQmlEngine*, QJSEngine*) { return new Document; }
 
 Document::Document(QObject* parent) : QObject(parent) {
+    connect(this, &Document::changed, this, &Document::problemsChanged);
     connect(this, &Document::outputKeySaveFinished, &connectors_, &Connectors::keySaved);
     connect(&connectors_, &Connectors::authorized, this,
             [this](const QString& id, const QString& service, const QString& project,
@@ -207,14 +210,107 @@ bool Document::canRedo() const { return session_->can_redo(); }
 QString Document::undoDescription() const { return qstr(session_->undo_description()); }
 QString Document::redoDescription() const { return qstr(session_->redo_description()); }
 
+bool Document::mediaPresent(const std::string& path) const {
+    const auto known = media_files_.find(path);
+    if (known == media_files_.end() || known->second.good.hasExpired()) {
+        media_wanted_.insert(path);
+        lookForMedia();
+    }
+    return known == media_files_.end() || known->second.present;
+}
+
+void Document::lookForMedia() const {
+    if (looking_for_media_ || media_wanted_.empty())
+        return;
+    looking_for_media_ = true;
+    // Queued, so that one look takes every path the caller is about to ask for.
+    QTimer::singleShot(0, this, [this] {
+        QThreadPool::globalInstance()->start(
+            [wanted = std::exchange(media_wanted_, {}), self = QPointer(this)] {
+                std::map<std::string, bool> found;
+                for (const auto& path : wanted) {
+                    std::error_code ec;
+                    found[path] = std::filesystem::is_regular_file(path, ec);
+                }
+                QMetaObject::invokeMethod(
+                    qApp,
+                    [found, self] {
+                        if (!self)
+                            return;
+                        bool moved = false;
+                        for (const auto& [path, present] : found) {
+                            const auto known = self->media_files_.find(path);
+                            moved |= present !=
+                                     (known == self->media_files_.end() || known->second.present);
+                            self->media_files_[path] = {present, QDeadlineTimer(2000)};
+                            self->media_wanted_.erase(path);
+                        }
+                        self->looking_for_media_ = false;
+                        if (moved)
+                            emit const_cast<Document*>(self.data())->problemsChanged();
+                        self->lookForMedia();
+                    },
+                    Qt::QueuedConnection);
+            });
+    });
+}
+
+std::vector<Document::ProblemLine> Document::problemLines() const {
+    // A count in the message is not part of the key, so a scene hidden for having three sources
+    // stays hidden with four. What it is about is, so another scene still gets its warning.
+    static const QRegularExpression count(QStringLiteral("(?<= )\\d+(?= )"));
+    std::vector<ProblemLine> out;
+    for (const ldoc::Problem& p :
+         session_->problems([this](const std::string& path) { return mediaPresent(path); })) {
+        const QString text =
+            QStringLiteral("%1: %2").arg(p.severity == ldoc::Severity::Error
+                                             ? QStringLiteral("error")
+                                             : QStringLiteral("warning"),
+                                         qstr(p.message));
+        const QString about = qstr(session_->project().id.to_string() + p.subject.to_string());
+        const QString key = QString::fromLatin1(
+            QCryptographicHash::hash((about + QString(text).remove(count)).toUtf8(),
+                                     QCryptographicHash::Sha1)
+                .toHex());
+        out.push_back({text, key, hidden_for_now_.contains(key) || problem_hidden(key)});
+    }
+    return out;
+}
+
 QStringList Document::problems() const {
     QStringList out;
-    for (const ldoc::Problem& p : session_->problems())
-        out << QStringLiteral("%1: %2")
-                   .arg(p.severity == ldoc::Severity::Error ? QStringLiteral("error")
-                                                            : QStringLiteral("warning"),
-                        qstr(p.message));
+    for (const auto& line : problemLines())
+        if (!line.hidden)
+            out << line.text;
     return out;
+}
+
+int Document::hiddenProblems() const {
+    return static_cast<int>(std::ranges::count_if(problemLines(), &ProblemLine::hidden));
+}
+
+void Document::hideProblem(const QString& text, bool always) {
+    QStringList keys;
+    for (const auto& line : problemLines())
+        if (line.text == text)
+            keys << line.key;
+    if (!always)
+        hidden_for_now_.insert(keys.begin(), keys.end());
+    else if (!set_problems_hidden(keys, true))
+        emit notice(tr("Could not save the preferences, so the problem stays on the list"));
+    emit problemsChanged();
+}
+
+void Document::showHiddenProblems() {
+    QStringList keys;
+    for (const auto& line : problemLines())
+        if (line.hidden) {
+            keys << line.key;
+            hidden_for_now_.erase(line.key);
+        }
+    if (!set_problems_hidden(keys, false))
+        emit notice(tr("Could not save the preferences, so some problems stay hidden"));
+    emit problemsChanged();
 }
 
 QString Document::monitoringOutput() const {
