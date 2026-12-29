@@ -24,6 +24,9 @@ struct Delivery {
     std::map<std::string, ldoc::Timeline> nested;
     /// One of `delivery_formats`.
     QString format;
+    /// What encodes the picture: empty for the best there is, "software", or an encoder of
+    /// `Document::encoders` without its codec, "nvenc" or "vaapi/0000:00:02.0".
+    QString encoder;
     /// The size it is made at; zero is the timeline's own.
     int width = 0;
     int height = 0;

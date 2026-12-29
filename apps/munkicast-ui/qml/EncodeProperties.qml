@@ -62,6 +62,19 @@ Item {
     property string youtubeStream: ""
     readonly property var extra: panel.encode.extra || ({})
     readonly property string implementation: panel.encode.implementation || ""
+    /// Which of the encoders on this computer it is, or empty when it is none of them.
+    readonly property string encoderHere: {
+        Document.encoders;  // Asked again when the graphics cards have answered.
+        return panel.encode.codec
+            ? Document.encoderFor(panel.encode.codec, panel.implementation,
+                                  String(panel.extra["encoder.device"] ?? "")) : "";
+    }
+    readonly property bool encoderMissing: Document.encodersKnown && !!panel.encode.codec
+                                           && panel.encoderHere === ""
+    function useEncoder(e) {
+        if (e && e.id)
+            Document.setEncodeEncoder(panel.selectedId, e.codec, e.implementation, e.device);
+    }
 
     property size canvasSize: Qt.size(0, 0)
     property string videoCanvasId: ""
@@ -313,15 +326,38 @@ Item {
                     width: parent.width
                     label: qsTr("Video Encoder")
                     labelWidth: panel.labelWidth
-                    readonly property string title: Document.encoderTitle(panel.encode.codec || "",
-                                                                          panel.implementation)
-                    readonly property bool here: Document.encoders.some(c => c.title === title)
-                    choices: Document.encoders.map(c => c.title)
-                    value: here ? title : qsTr("%1, not on this computer").arg(title)
-                    onCommitted: value => {
-                        const codec = Document.encoders.find(c => c.title === value);
-                        if (codec) Document.setEncodeEncoder(panel.selectedId, codec.codec, codec.implementation);
+                    choices: Document.encoders.map(e => e.id)
+                    choiceLabels: {
+                        const titles = {};
+                        for (const e of Document.encoders) titles[e.id] = e.title;
+                        return titles;
                     }
+                    value: panel.encoderHere || Document.encoderTitle(panel.encode.codec || "",
+                                                                      panel.implementation)
+                    onCommitted: value => panel.useEncoder(Document.encoders.find(e => e.id === value))
+                }
+
+                // A project from another computer, or a card that has been taken out.
+                Text {
+                    objectName: "encoderMissing"
+                    x: panel.fieldX
+                    width: parent.width - x
+                    visible: panel.encoderMissing
+                    text: qsTr("This computer has no such encoder, so this output will not start.")
+                    font.pixelSize: 10
+                    color: Theme.c.error
+                    wrapMode: Text.WordWrap
+                }
+                ToolButton {
+                    objectName: "encoderInstead"
+                    readonly property var other: panel.encoderMissing
+                        ? Document.encoderInstead(panel.encode.codec || "") : ({})
+                    x: panel.fieldX
+                    width: parent.width - x
+                    height: 26
+                    visible: panel.encoderMissing && !!other.id
+                    label: qsTr("Use %1").arg(other.title || "")
+                    onClicked: panel.useEncoder(other)
                 }
 
                 ChoiceField {
@@ -470,7 +506,7 @@ Item {
                 ChoiceField {
                     width: parent.width
                     objectName: "encodePreset"
-                    visible: panel.implementation !== "videotoolbox"
+                    visible: ["x264", "nvenc", "svt-av1"].includes(panel.implementation)
                     label: panel.implementation === "x264" ? qsTr("CPU Usage Preset")
                                                            : qsTr("Preset")
                     labelWidth: panel.labelWidth
@@ -763,7 +799,9 @@ Item {
                     x: panel.fieldX
                     width: parent.width - x
                     visible: panel.destination.destinationKind === "file"
-                    text: qsTr("Recordings use MKV with a unique filename for every take.")
+                    text: Qt.platform.os === "windows"
+                          ? qsTr("Recordings use MP4 with a unique filename for every take.")
+                          : qsTr("Recordings use MKV with a unique filename for every take.")
                     font.pixelSize: 10
                     color: Theme.c.textMuted
                     wrapMode: Text.WordWrap

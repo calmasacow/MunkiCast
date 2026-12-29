@@ -32,6 +32,7 @@ enum class VideoTier {
     Vulkan,          ///< h264_vulkan on OUR VkDevice - no interop in the hot path
     Nvenc,           ///< h264_nvenc, software frames (costs an upload)
     X264,            ///< libx264 - the floor, always present
+    Vaapi,        ///< Intel and AMD on Linux, on whichever card was named
     VideoToolbox, ///< Apple hardware video encoder, with software fallback disabled
 };
 
@@ -57,6 +58,9 @@ struct RuntimeConfig {
     std::map<std::string, std::string> video_options;
     std::string custom_options;
     std::string rescale_filter = "bilinear";
+    /// Which card, as `Gpu::address`, for VAAPI and Media Foundation. Empty leaves it to them:
+    /// the first card with a VAAPI encoder, or whatever Windows picks.
+    std::string device;
     /// Non-zero: open NVENC on this CUDA device (Vulkan deviceUUID) for encoder_video_device.
     /// Ignored, with CPU input kept, when the tier is not NVENC or no CUDA device matches.
     std::array<std::uint8_t, 16> gpu_uuid{};
@@ -98,6 +102,11 @@ struct EncoderDeleter {
 };
 
 using EncoderPtr = std::unique_ptr<Encoder, EncoderDeleter>;
+
+/// Whether an encoder opens on this computer, in the document's words. `device` as in
+/// `RuntimeConfig::device`. Tried exactly as a recording would open it.
+[[nodiscard]] bool encoder_opens(const std::string& codec, const std::string& implementation,
+                                 const std::string& device = {});
 
 /// Opens the output file and brings up both streams. Walks the encoder ladder unless pinned.
 EncoderPtr encoder_open(const RuntimeConfig& cfg, std::string& error);
@@ -144,12 +153,14 @@ bool encoder_finish(Encoder& enc, std::string& error);
 const EncoderStats& encoder_stats(Encoder& enc);
 
 /// Submits a frame already in the encoder's NV12 layout from host memory, skipping colour
-/// conversion. Planes must match the encoder's output size, with positive strides.
+/// conversion. Planes must match the encoder's output size, with positive strides. With `owner`
+/// the planes are read in place and kept until the encoder is done; without, they are copied.
 bool encoder_video_nv12(Encoder& enc, const std::uint8_t* y, int y_stride, const std::uint8_t* uv,
-                        int uv_stride, std::int64_t pts_ns, std::string& error);
+                        int uv_stride, std::int64_t pts_ns, std::string& error,
+                        std::shared_ptr<const void> owner = {});
 
-/// Whether the encoder opened with NV12, which the GPU convert path requires.
-bool encoder_is_nv12(Encoder& enc);
+/// Whether the encoder takes NV12 from host memory, uploading it to its own GPU if it has one.
+bool encoder_is_nv12(const Encoder& enc);
 
 /// Whether the encoder accepts native compositor frames (CUDA/NVENC or Metal/VideoToolbox).
 bool encoder_takes_device_frames(const Encoder& enc);
@@ -170,6 +181,9 @@ bool encoder_video_apple(Encoder& enc, __CVBuffer* pixels, std::shared_ptr<const
 bool encoder_video_device(Encoder& enc, int fd, std::uint64_t size, std::uint64_t id,
                           std::uint32_t pitch, std::shared_ptr<const void> owner,
                           std::int64_t pts_ns, std::string& error);
+
+/// FFmpeg's name for what the document calls a codec and an implementation.
+[[nodiscard]] std::string ffmpeg_name(const std::string& codec, const std::string& implementation);
 
 /// What the document says, in the terms the muxer needs.
 ///

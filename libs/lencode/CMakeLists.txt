@@ -6,7 +6,7 @@
 
 if(WIN32)
     include(WindowsFFmpeg)
-    add_library(lencode STATIC src/native_recorder.cpp src/encoder.cpp src/config.cpp src/mf_d3d11.cpp)
+    add_library(lencode STATIC src/native_recorder.cpp src/encoder.cpp src/config.cpp src/hardware.cpp src/mf_d3d11.cpp)
     add_library(munkicast::lencode ALIAS lencode)
     target_include_directories(lencode PUBLIC include)
     target_link_libraries(lencode PUBLIC munkicast::lcomp PRIVATE munkicast::lcapture d3d11 dxgi
@@ -25,6 +25,7 @@ pkg_check_modules(FFNVCODEC IMPORTED_TARGET ffnvcodec)
 add_library(lencode
     src/encoder.cpp
     src/config.cpp
+    src/hardware.cpp
 )
 add_library(munkicast::lencode ALIAS lencode)
 if(APPLE)

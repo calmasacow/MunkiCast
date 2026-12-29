@@ -65,6 +65,7 @@ const std::vector<Setting>& settings() {
         {"playAroundSeconds", 2.0, 0.1, 60},
         {"exportFormat", QStringLiteral("h264")},
         {"exportHeight", 0, 0, 4320},
+        {"exportEncoder", QString{}},
         // Graphics
         {"graphicWidth", 1920, 16, 8192},
         {"graphicHeight", 1080, 16, 8192},

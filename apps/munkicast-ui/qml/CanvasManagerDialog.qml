@@ -18,9 +18,9 @@ import MunkiCast
 /// with it on screen so the operator is never told "no" after the fact.
 Item {
     id: dialog
-    StripMenu { id: canvasAddMenu; parent: dialog.Window.contentItem; z: 100 }
 
     signal closed
+    signal addRequested
 
     anchors.fill: parent
     visible: false
@@ -275,7 +275,7 @@ Item {
 
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: block.fps.toFixed(3) + qsTr(" fps · ")
+                                    text: Number(block.fps.toFixed(3)) + qsTr(" fps · ")
                                           + block.colorSpace
                                     font.pixelSize: 9
                                     color: Theme.c.textMuted
@@ -324,11 +324,7 @@ Item {
                 objectName: "addCanvasFromManager"
                 minimumWidth: 100
                 text: qsTr("+ new canvas")
-                onClicked: canvasAddMenu.popup(mapToItem(canvasAddMenu, 0, 0).x,
-                    mapToItem(canvasAddMenu, 0, 0).y, [
-                        {text: qsTr("Horizontal 16:9"), action: () => Document.addCanvas(qsTr("Canvas"), false)},
-                        {text: qsTr("Vertical 9:16"), action: () => Document.addCanvas(qsTr("Vertical"), true)}
-                    ])
+                onClicked: dialog.addRequested()
             }
 
             Text {

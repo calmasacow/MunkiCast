@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "document.hpp"
+#include "deliver.hpp"
 
 #ifdef _WIN32
 #include "credentials_win32.hpp"
@@ -40,7 +41,9 @@
 #include <lcomp/countdown.hpp>
 #include <lcomp/filters.hpp>
 #include <lcore/log.hpp>
+#include <lencode/hardware.hpp>
 #include <lcut/media.hpp>
+#include <numeric>
 #include <set>
 #include <span>
 #include <unordered_set>
@@ -76,6 +79,60 @@ QString node_display_name(const ldoc::Project& project, const ldoc::Node& node) 
             if (const auto* source = project.source(*placed->source))
                 return qstr(source->name);
     return qstr(node.name);
+}
+
+/// Recorders have not always had an arming switch. A project from before says nothing about them,
+/// and there every one records, as it did then; `arming_said` writes that down.
+constexpr const char* kRecordersArmed = "recorders.arming";
+
+bool armed(const ldoc::Project& p, const ldoc::Output& o) {
+    return o.enabled || (o.destination.kind == ldoc::DestinationKind::File &&
+                         !p.settings.extra.contains(kRecordersArmed));
+}
+
+std::vector<ldoc::Command> arming_said(const ldoc::Project& p) {
+    std::vector<ldoc::Command> steps;
+    if (p.settings.extra.contains(kRecordersArmed))
+        return steps;
+    for (ldoc::Output o : p.outputs)
+        if (o.destination.kind == ldoc::DestinationKind::File && !o.enabled) {
+            o.enabled = true;
+            steps.push_back(ldoc::SetOutput{std::move(o)});
+        }
+    auto settings = p.settings;
+    settings.extra[kRecordersArmed] = true;
+    steps.push_back(ldoc::SetProjectSettings{std::move(settings)});
+    return steps;
+}
+
+/// Where a new card goes on the Encoder Flow page: under the lowest one in its column. One that
+/// was never given a place is drawn by its number, and counts from there.
+ldoc::Vec2 below_encoders(const ldoc::Project& p) {
+    ldoc::Vec2 at{400.0, 60.0};
+    double row = 0;
+    const auto past = [&](const ldoc::Vec2& taken) {
+        const double y = taken == ldoc::Vec2{} ? 60.0 + 170.0 * row : taken.y;
+        at.y = std::max(at.y, y + 170.0);
+        ++row;
+    };
+    for (const auto& e : p.encodes) past(e.position);
+    for (const auto& e : p.audio_encodes) past(e.position);
+    if (!p.encodes.empty() && p.encodes.back().position != ldoc::Vec2{})
+        at.x = p.encodes.back().position.x;
+    return at;
+}
+
+ldoc::Vec2 below_outputs(const ldoc::Project& p) {
+    ldoc::Vec2 at{760.0, 60.0};
+    double row = 0;
+    for (const auto& o : p.outputs) {
+        const double y = o.position == ldoc::Vec2{} ? 60.0 + 170.0 * row : o.position.y;
+        at.y = std::max(at.y, y + 170.0);
+        ++row;
+    }
+    if (!p.outputs.empty() && p.outputs.back().position != ldoc::Vec2{})
+        at.x = p.outputs.back().position.x;
+    return at;
 }
 
 /// "60000/1001", as the Preferences window keeps a frame rate.
@@ -265,6 +322,14 @@ void Document::lookForMedia() const {
     });
 }
 
+namespace {
+QString encoder_device(const ldoc::Encode& e) {
+    const auto it = e.encoder.extra.find("encoder.device");
+    const auto* text = it == e.encoder.extra.end() ? nullptr : std::get_if<std::string>(&it->second);
+    return text ? qstr(*text) : QString{};
+}
+} // namespace
+
 std::vector<Document::ProblemLine> Document::problemLines() const {
     // A count in the message is not part of the key, so a scene hidden for having three sources
     // stays hidden with four. What it is about is, so another scene still gets its warning.
@@ -280,6 +345,27 @@ std::vector<Document::ProblemLine> Document::problemLines() const {
         const QString about = qstr(session_->project().id.to_string() + p.subject.to_string());
         const QString key = QString::fromLatin1(
             QCryptographicHash::hash((about + QString(text).remove(count)).toUtf8(),
+                                     QCryptographicHash::Sha1)
+                .toHex());
+        out.push_back({text, key, hidden_for_now_.contains(key) || problem_hidden(key)});
+    }
+    // A project from another computer may ask for a card that is not in this one.
+    for (const auto& e : session_->project().encodes) {
+        const QString codec = qstr(e.encoder.codec), kind = qstr(e.encoder.implementation);
+#ifdef _WIN32
+        const bool usual = kind == "mediafoundation" && encoder_device(e).isEmpty();
+#else
+        const bool usual = kind == "x264";
+#endif
+        // Asking wakes every video driver there is, so not for the one that needs none.
+        if (usual || !encoderFor(codec, kind, encoder_device(e)).isEmpty() || !encodersKnown())
+            continue;
+        const QString text =
+            tr("error: '%1' encodes with %2, which this computer does not have. Choose another "
+               "video encoder on the Encoder Flow page.")
+                .arg(qstr(e.name), encoderTitle(codec, kind));
+        const QString key = QString::fromLatin1(
+            QCryptographicHash::hash((id_str(e.id) + codec + kind).toUtf8(),
                                      QCryptographicHash::Sha1)
                 .toHex());
         out.push_back({text, key, hidden_for_now_.contains(key) || problem_hidden(key)});
@@ -1087,6 +1173,15 @@ void Document::refreshRows() { rebuild(); }
 void Document::rebuild() {
     const ldoc::Project& p = session_->project();
 
+    // The selected canvas can go the same way: undo the one just added and every scene list
+    // would be asked about a canvas that is not there.
+    if (const auto held = parse_id(current_canvas_);
+        held && !p.canvas(*held) && !p.canvases.empty()) {
+        current_canvas_ = id_str(p.canvases.front().id);
+        selected_node_.clear();
+        emit canvasChanged();
+    }
+
     // Repair the selection *before* building anything from it.
     //
     // A selected thing can be deleted by a command or brought back by an undo, so selection is
@@ -1459,9 +1554,10 @@ void Document::rebuild() {
         const ldoc::Canvas* c = p.canvas(e.canvas);
         const double w = e.rescale ? e.rescale->x : (c ? c->width : 0);
         const double h = e.rescale ? e.rescale->y : (c ? c->height : 0);
-        row.resolution = QStringLiteral("%1x%2")
-                             .arg(static_cast<long long>(w))
-                             .arg(static_cast<long long>(h));
+        row.resolution = w > 0 ? QStringLiteral("%1x%2")
+                                     .arg(static_cast<long long>(w))
+                                     .arg(static_cast<long long>(h))
+                               : tr("no canvas");
         row.codec = qstr(e.encoder.codec);
         row.implementation = qstr(e.encoder.implementation);
         row.bitrateKbps = e.encoder.bitrate_kbps;
@@ -1569,7 +1665,7 @@ void Document::rebuild() {
         // The *name* of a credential. The project format has no field for the credential
         // itself, so there is nothing here to leak (ADR-0022).
         row.credentialRef = qstr(o.destination.credential_ref);
-        row.enabled = o.enabled;
+        row.enabled = armed(p, o);
         row.misconfigured = o.enabled && o.destination.url.empty() &&
                             o.destination.kind != ldoc::DestinationKind::File &&
                             o.destination.kind != ldoc::DestinationKind::Replay;
@@ -1718,18 +1814,23 @@ ldoc::Encode Document::defaultEncode(const ldoc::Canvas& canvas) {
         static_cast<std::int32_t>(std::lround(preference("keyframeSeconds").toDouble() * 1000));
 #ifdef _WIN32
     e.encoder.implementation = "mediafoundation";
-#else
-    // "hevc/nvenc", or nothing for x264, which every machine has.
+#endif
+    // "hevc/nvenc" or "hevc/vaapi/<card>", or nothing for the one every machine has.
     if (const QString chosen = preference("encoder").toString(); chosen.contains('/')) {
         e.encoder.codec = to_std(chosen.section('/', 0, 0));
-        e.encoder.implementation = to_std(chosen.section('/', 1));
+        e.encoder.implementation = to_std(chosen.section('/', 1, 1));
+        if (const QString card = chosen.section('/', 2); !card.isEmpty())
+            e.encoder.extra["encoder.device"] = to_std(card);
     }
+#ifndef _WIN32
+    const auto card = e.encoder.extra;
     const bool nvenc = e.encoder.implementation == "nvenc";
     e.encoder.preset = e.encoder.implementation == "x264" ? "medium" : nvenc ? "p5" : "";
     e.encoder.extra = {{"x264.custom_buffer", false}, {"x264.buffer_kbps", kbps},
         {"x264.profile", std::string{"main"}}, {"x264.tune", std::string{"film"}},
         {"audio.codec", std::string{"aac"}}, {"audio.bitrate_kbps", std::int64_t{preference("audioKbps").toInt()}},
         {"audio.track", std::int64_t{1}}, {"audio.vod_track", std::int64_t{0}}};
+    e.encoder.extra.insert(card.begin(), card.end());
     if (nvenc)
         e.encoder.extra["nvenc.profile"] = std::string{e.encoder.codec == "h264" ? "high" : "main"};
     const bool vertical = canvas.height > canvas.width;
@@ -1742,21 +1843,44 @@ ldoc::Encode Document::defaultEncode(const ldoc::Canvas& canvas) {
 }
 
 void Document::addCanvas(const QString& name, bool vertical) {
+    const int across = preference("canvasWidth").toInt();
+    const int down = preference("canvasHeight").toInt();
+    addCanvas(name, vertical ? std::min(across, down) : std::max(across, down),
+              vertical ? std::max(across, down) : std::min(across, down),
+              preferred_rate("canvasRate").hz(), true);
+}
+
+void Document::addCanvas(const QString& name, int width, int height, double fps, bool connected) {
+    if (!(fps >= 1 && fps <= 240)) {
+        emit notice(tr("A canvas runs at 1 to 240 frames per second."));
+        return;
+    }
     const auto& p = session_->project();
     ldoc::Canvas c;
     c.id = ldoc::Id::generate();
     c.name = name.isEmpty() ? std::string{"Canvas"} : to_std(name);
-    const int across = preference("canvasWidth").toInt();
-    const int down = preference("canvasHeight").toInt();
-    c.width = vertical ? std::min(across, down) : std::max(across, down);
-    c.height = vertical ? std::max(across, down) : std::min(across, down);
-    c.fps = preferred_rate("canvasRate");
+    c.width = width & ~1; // 4:2:0 video has no odd sizes.
+    c.height = height & ~1;
+    // 29.97 stands for 30000/1001, and any other rate is what was typed, to a thousandth.
+    if (const double whole = std::round(fps * 1.001); std::abs(fps * 1.001 - whole) < 0.002)
+        c.fps = ldoc::Fps::ntsc(static_cast<int>(whole));
+    else {
+        const int num = static_cast<int>(std::lround(fps * 1000)), shared = std::gcd(num, 1000);
+        c.fps = {num / shared, 1000 / shared};
+    }
+    const auto id = id_str(c.id);
+    if (!connected) {
+        run(ldoc::AddCanvas{c, p.canvases.size()});
+        selectCanvas(id);
+        return;
+    }
     auto e = defaultEncode(c);
     ldoc::Output o;
     o.id = ldoc::Id::generate();
     o.name = c.name;
     o.encode = e.id;
-    const auto id = id_str(c.id);
+    e.position = below_encoders(p);
+    o.position = below_outputs(p);
     run(ldoc::make_batch({ldoc::AddCanvas{c, p.canvases.size()},
         ldoc::AddEncode{e, p.encodes.size()}, ldoc::AddOutput{o, p.outputs.size()}}, "Add canvas"));
     selectCanvas(id);
@@ -4097,18 +4221,20 @@ QVariantList Document::codecs() const {
 
     static constexpr Entry kCodecs[] = {
 #ifdef _WIN32
-        {"h264", "mediafoundation", "H.264 (Windows Media Foundation; checked at start)"},
+        {"h264", "mediafoundation", "H.264 (Windows)"},
+        {"hevc", "mediafoundation", "HEVC (Windows)"},
 #else
 #ifdef __APPLE__
         {"h264", "videotoolbox", "H.264 (Apple Hardware)"},
         {"hevc", "videotoolbox", "HEVC (Apple Hardware)"},
 #endif
+#endif
         {"h264", "nvenc", "H.264 (NVENC)"}, {"h264", "qsv", "H.264 (QuickSync)"},
         {"h264", "vaapi", "H.264 (VAAPI)"}, {"h264", "x264", "H.264 (x264)"},
         {"hevc", "nvenc", "HEVC (NVENC)"},  {"hevc", "qsv", "HEVC (QuickSync)"},
         {"av1", "nvenc", "AV1 (NVENC)"},    {"av1", "qsv", "AV1 (QuickSync)"},
+        {"hevc", "vaapi", "HEVC (VAAPI)"},  {"av1", "vaapi", "AV1 (VAAPI)"},
         {"av1", "svt-av1", "AV1 (SVT)"},
-#endif
     };
     QVariantList out;
     for (const Entry& e : kCodecs) {
@@ -4122,46 +4248,120 @@ QVariantList Document::codecs() const {
 }
 
 namespace {
-/// What FFmpeg calls it. The same names `lencode` opens.
-QString ffmpeg_encoder(const QVariantMap& entry) {
-    const QString codec = entry.value("codec").toString();
-    const QString implementation = entry.value("implementation").toString();
-    return implementation == "x264"              ? QStringLiteral("libx264")
-           : implementation == "svt-av1"         ? QStringLiteral("libsvtav1")
-           : implementation == "mediafoundation" ? QStringLiteral("h264_mf")
-                                                 : codec + '_' + implementation;
+QString encoder_id(const QString& codec, const QString& implementation, const QString& device) {
+    return codec + '/' + implementation + (device.isEmpty() ? QString{} : '/' + device);
 }
+
+QVariantMap encoder_entry(const encode::AvailableEncoder& e) {
+    const QString codec = qstr(e.codec), implementation = qstr(e.implementation);
+    const QString name = codec == "h264" ? QStringLiteral("H.264") : codec.toUpper();
+    const QString runs_on = !e.gpu.empty()                      ? qstr(e.gpu)
+                            : implementation == "mediafoundation" ? Document::tr("chosen by Windows")
+                                                                  : Document::tr("processor (%1)")
+                                                                        .arg(implementation);
+    return {{"id", encoder_id(codec, implementation, qstr(e.device))},
+            {"codec", codec},
+            {"implementation", implementation},
+            {"device", qstr(e.device)},
+            {"title", QStringLiteral("%1: %2").arg(name, runs_on)}};
+}
+
+QVariantList g_encoders;
+/// Windows only: what the ffmpeg that exports finds, which is not the library that records.
+QVariantList g_export_encoders;
+bool g_encoders_known = false;
 } // namespace
 
 QVariantList Document::encoders() const {
-    static QVariantList works;
     static bool asked = false;
     if (asked)
-        return works;
+        return g_encoders;
     asked = true;
     // Opening each takes a moment, and longer the first time a driver is loaded, so the page
     // starts with the one that needs no hardware and the rest arrive.
-    for (const QVariant& entry : codecs())
-        if (const auto kind = entry.toMap().value("implementation").toString();
-            kind == "x264" || kind == "mediafoundation")
-            works.append(entry);
-#ifndef _WIN32
-    QThreadPool::globalInstance()->start([all = codecs(), self = QPointer(this)] {
+#ifdef _WIN32
+    g_encoders.append(encoder_entry({"h264", "mediafoundation", {}, {}}));
+#else
+    g_encoders.append(encoder_entry({"h264", "x264", {}, {}}));
+#endif
+    QThreadPool::globalInstance()->start([self = QPointer(this)] {
         QVariantList found;
-        for (const QVariant& entry : all)
-            if (lcut::encodes(ffmpeg_encoder(entry.toMap()).toStdString()))
-                found.append(entry);
+        for (const auto& e : encode::available_encoders())
+            found.append(encoder_entry(e));
+        QVariantList exports;
+#ifdef _WIN32
+        const auto cards = encode::gpus();
+        for (const auto& [kind, vendor] : {std::pair{"nvenc", 0x10deu}, {"qsv", 0x8086u}, {"amf", 0x1002u}})
+            if (const auto card = std::ranges::find(cards, vendor, &encode::Gpu::vendor); card != cards.end())
+                for (const char* codec : {"h264", "hevc"})
+                    if (gpu_encodes(QStringLiteral("%1_%2").arg(codec, kind)))
+                        exports.append(encoder_entry({codec, kind, {}, card->name}));
+#endif
         QMetaObject::invokeMethod(
             qApp,
-            [found, self] {
-                works = found;
-                if (self)
+            [found, exports, self] {
+                g_encoders = found;
+                g_export_encoders = exports;
+                g_encoders_known = true;
+                if (self) {
                     emit const_cast<Document*>(self.data())->encodersChanged();
+                    emit const_cast<Document*>(self.data())->problemsChanged();
+                }
             },
             Qt::QueuedConnection);
     });
+    return g_encoders;
+}
+
+bool Document::encodersKnown() const { return g_encoders_known; }
+
+QString Document::encoderFor(const QString& codec, const QString& implementation,
+                             const QString& device) const {
+    QString wanted = implementation;
+#ifdef __linux__
+    if (wanted == "qsv") // The same hardware, by the driver used for it here.
+        wanted = QStringLiteral("vaapi");
 #endif
-    return works;
+    for (const QVariant& entry : encoders()) {
+        const auto e = entry.toMap();
+        if (e["codec"] == codec && e["implementation"] == wanted &&
+            (device.isEmpty() || e["device"] == device))
+            return e["id"].toString();
+    }
+    return {};
+}
+
+QVariantList Document::exportEncoders(const QString& format) const {
+    if (format != "h264" && format != "h265")
+        return {};
+    const QString codec = format == "h264" ? QStringLiteral("h264") : QStringLiteral("hevc");
+    QVariantList out{QVariantMap{{"id", QString{}}, {"title", tr("Automatic")}}};
+    (void)encoders(); // Asks the cards, the first time.
+#ifdef _WIN32
+    const QVariantList& all = g_export_encoders;
+#else
+    const QVariantList& all = g_encoders;
+#endif
+    for (const QVariant& entry : all) {
+        const auto e = entry.toMap();
+        // The ones that exist to be streamed with have no place in an export.
+        if (const auto kind = e["implementation"].toString();
+            e["codec"] == codec && kind != "x264" && kind != "mediafoundation")
+            out.append(QVariantMap{{"id", e["id"].toString().section('/', 1)},
+                                   {"title", e["title"].toString().section(": ", 1)}});
+    }
+    out.append(QVariantMap{{"id", "software"}, {"title", tr("Processor (slowest, smallest)")}});
+    return out;
+}
+
+QVariantMap Document::encoderInstead(const QString& codec) const {
+    // The list has the graphics cards first. Another codec only when nothing makes this one, and
+    // H.264 then, which everything plays and streaming needs.
+    for (const QString& wanted : {codec, QStringLiteral("h264")})
+        for (const QVariant& entry : encoders())
+            if (entry.toMap()["codec"] == wanted)
+                return entry.toMap();
+    return {};
 }
 
 QString Document::encoderTitle(const QString& codec, const QString& implementation) const {
@@ -4417,6 +4617,8 @@ void Document::addOutput(const QString& name) {
     o.id = ldoc::Id::generate();
     o.name = name.isEmpty() ? std::string{"Output"} : to_std(name);
     o.encode = e.id;
+    e.position = below_encoders(p);
+    o.position = below_outputs(p);
     // Disabled, with nowhere to send to. An output that arrived enabled and pointed at a URL
     // would be one keystroke from going somewhere the operator did not choose.
     o.enabled = false;
@@ -4428,14 +4630,87 @@ void Document::addOutput(const QString& name) {
                          "Add output"));
 }
 
+namespace {
+/// "Recording", then "Recording 2": the first that nothing in `named` is called.
+std::string numbered(const std::string& word, const auto& named) {
+    for (int n = 1;; ++n)
+        if (const auto name = n == 1 ? word : std::format("{} {}", word, n);
+            std::ranges::none_of(named, [&](const auto& it) { return it.name == name; }))
+            return name;
+}
+
+/// Whether a destination is an armed recorder with everything it needs connected.
+bool records(const ldoc::Project& p, const ldoc::Output& o) {
+    const auto* video = p.encode(o.encode);
+    if (o.destination.kind != ldoc::DestinationKind::File || !armed(p, o) || !video ||
+        !p.canvas(video->canvas))
+        return false;
+    const auto* audio = o.audio_encode ? p.audio_encode(*o.audio_encode) : nullptr;
+#ifdef _WIN32
+    return !o.audio_encode || (audio && audio->codec == "aac" && p.bus(audio->bus));
+#else
+    return audio && p.bus(audio->bus);
+#endif
+}
+} // namespace
+
 void Document::removeOutput(const QString& id) {
     const auto parsed = parse_id(id);
     if (!parsed) return;
-    for (const auto& o : session_->project().outputs)
-        if (o.id == *parsed && (o.destination.kind == ldoc::DestinationKind::File ||
-                               o.destination.kind == ldoc::DestinationKind::Replay))
-            return;
-    run(ldoc::RemoveOutput{*parsed});
+    if (canRemoveOutput(id))
+        run(ldoc::RemoveOutput{*parsed});
+}
+
+bool Document::canRemoveOutput(const QString& id) const {
+    const auto parsed = parse_id(id);
+    const auto& outputs = session_->project().outputs;
+    const auto it = std::ranges::find_if(outputs, [&](const auto& o) { return parsed && o.id == *parsed; });
+    if (it == outputs.end() || it->destination.kind == ldoc::DestinationKind::Replay)
+        return false;
+    // One recorder always stays: it is what the Record button is for.
+    return it->destination.kind != ldoc::DestinationKind::File ||
+           std::ranges::count_if(outputs, [](const auto& o) {
+               return o.destination.kind == ldoc::DestinationKind::File;
+           }) > 1;
+}
+
+void Document::addRecorder() {
+    const auto& p = session_->project();
+    auto steps = arming_said(p);
+    ldoc::Output o;
+    o.id = ldoc::Id::generate();
+    o.name = numbered("Recording", p.outputs);
+    o.destination.kind = ldoc::DestinationKind::File;
+    o.position = below_outputs(p);
+    steps.push_back(ldoc::AddOutput{std::move(o), p.outputs.size()});
+    run(ldoc::make_batch(std::move(steps), "Add recorder"));
+}
+
+void Document::addDestination() {
+    const auto& p = session_->project();
+    ldoc::Output o;
+    o.id = ldoc::Id::generate();
+    o.name = numbered("Destination", p.outputs);
+    o.position = below_outputs(p);
+    run(ldoc::AddOutput{std::move(o), p.outputs.size()});
+}
+
+QVariantList Document::recordingTargets() {
+    const auto& p = session_->project();
+    QVariantList all;
+    QStringList loose;
+    for (const auto& o : p.outputs)
+        if (!records(p, o)) {
+            if (o.destination.kind == ldoc::DestinationKind::File && armed(p, o))
+                loose << qstr(o.name);
+        } else
+            all.append(QVariantMap{{"output", id_str(o.id)},
+                                   {"encode", id_str(o.encode)},
+                                   {"path", recordingPathFor(id_str(o.encode), id_str(o.id))}});
+    if (!loose.isEmpty())
+        emit notice(tr("Not recording %1: connect a video and an audio encoder to it first.")
+                        .arg(loose.join(QStringLiteral(", "))));
+    return all;
 }
 
 void Document::initializeEncodeGraph() {
@@ -4490,6 +4765,7 @@ void Document::initializeEncodeGraph() {
         ldoc::Output o;
         o.id = ldoc::Id::generate();
         o.name = kind == ldoc::DestinationKind::File ? "Recording" : "Backtrack";
+        o.enabled = kind == ldoc::DestinationKind::File; // Record works from the start.
         if (!encodes.empty())
             o.encode = encodes.front().id;
         if (!audio.empty())
@@ -4549,21 +4825,9 @@ QVariantMap Document::streamingTarget() const {
 
 QString Document::recordingEncodeId() const {
     const auto& p = session_->project();
-    for (const auto& o : p.outputs) {
-        if (o.destination.kind != ldoc::DestinationKind::File)
-            continue;
-        const auto* video = p.encode(o.encode);
-#ifdef _WIN32
-        const auto* audio = o.audio_encode ? p.audio_encode(*o.audio_encode) : nullptr;
-        if (video && p.canvas(video->canvas) &&
-            (!o.audio_encode || (audio && audio->codec == "aac" && p.bus(audio->bus))))
-#else
-        const auto* audio = o.audio_encode ? p.audio_encode(*o.audio_encode) : nullptr;
-        if (video && p.canvas(video->canvas) && audio && p.bus(audio->bus))
-#endif
+    for (const auto& o : p.outputs)
+        if (records(p, o))
             return id_str(o.encode);
-        return {};
-    }
     return {};
 }
 
@@ -4699,7 +4963,18 @@ void Document::renameOutput(const QString& id, const QString& name) {
 }
 
 void Document::setOutputEnabled(const QString& id, bool enabled) {
-    edit_output(id, [enabled](ldoc::Output& o) { o.enabled = enabled; });
+    const auto parsed = parse_id(id);
+    const auto& p = session_->project();
+    const auto it = std::ranges::find_if(p.outputs, [&](const auto& o) { return parsed && o.id == *parsed; });
+    if (it == p.outputs.end() || armed(p, *it) == enabled)
+        return;
+    std::vector<ldoc::Command> steps;
+    if (it->destination.kind == ldoc::DestinationKind::File)
+        steps = arming_said(p);
+    auto next = *it;
+    next.enabled = enabled;
+    steps.push_back(ldoc::SetOutput{std::move(next)});
+    run(ldoc::make_batch(std::move(steps), enabled ? "Arm output" : "Disarm output"));
 }
 
 void Document::setAllOutputsEnabled(bool enabled) {
@@ -4721,18 +4996,13 @@ void Document::setAllOutputsEnabled(bool enabled) {
 
 void Document::addEncode() {
     const ldoc::Project& p = session_->project();
-    const ldoc::Canvas* c = current_canvas();
-    if (!c) {
-        emit notice(QStringLiteral("An encode needs a canvas to encode."));
-        return;
-    }
-    auto e = defaultEncode(*c);
-    ldoc::Output o;
-    o.id = ldoc::Id::generate();
-    o.name = "Destination";
-    o.encode = e.id;
-    run(ldoc::make_batch({ldoc::AddEncode{e, p.encodes.size()},
-                         ldoc::AddOutput{o, p.outputs.size()}}, "Add output group"));
+    // Not connected to anything, so at whatever size the canvas it is given turns out to have.
+    auto e = defaultEncode(p.canvases.empty() ? ldoc::Canvas{} : p.canvases.front());
+    e.canvas = ldoc::Id::nil();
+    e.rescale.reset();
+    e.name = numbered("Encoder", p.encodes);
+    e.position = below_encoders(p);
+    run(ldoc::AddEncode{std::move(e), p.encodes.size()});
 }
 
 void Document::setEncodeCanvas(const QString& id, const QString& canvasId) {
@@ -4838,6 +5108,7 @@ void Document::addOutputOnEncode(const QString& encode_id, const QString& name) 
     o.id = ldoc::Id::generate();
     o.name = name.isEmpty() ? std::string{"Output"} : to_std(name);
     o.encode = *parsed;
+    o.position = below_outputs(p);
     // Disabled and pointed nowhere, exactly as addOutput makes one. Sharing an encode does not
     // make a destination any less of a thing that could go live by accident.
     o.enabled = false;
@@ -4889,32 +5160,12 @@ void Document::edit_audio_encode(const QString& id,
 
 void Document::addAudioEncode() {
     const ldoc::Project& p = session_->project();
-    // The program bus, because that is what a new audio encode almost always wants and the
-    // alternative -- refusing until one is picked -- makes the button lie about what it does.
-    const ldoc::Bus* bus = nullptr;
-    for (const ldoc::Bus& b : p.buses) {
-        if (b.kind == ldoc::BusKind::Program)
-            bus = &b;
-    }
-    if (!bus) {
-        for (const ldoc::Bus& b : p.buses) {
-            if (b.kind == ldoc::BusKind::Vod || b.kind == ldoc::BusKind::Track) {
-                bus = &b;
-                break;
-            }
-        }
-    }
-    if (!bus) {
-        emit notice(QStringLiteral("An audio encode needs a bus to encode."));
-        return;
-    }
     ldoc::AudioEncode e;
     e.id = ldoc::Id::generate();
-    e.bus = bus->id;
     e.codec = "aac";
     e.bitrate_kbps = preference("audioKbps").toInt();
-    // Named for what it is, never for a destination -- the same rule as an encode.
-    e.name = std::format("AAC {}", e.bitrate_kbps);
+    e.name = numbered("Audio Encoder", p.audio_encodes);
+    e.position = below_encoders(p);
     run(ldoc::AddAudioEncode{std::move(e), p.audio_encodes.size()});
 }
 
@@ -5090,14 +5341,20 @@ QString Document::replayPath() const {
     return {};
 }
 
-QString Document::recordingPathFor(const QString& encodeId) const {
+QString Document::recordingPathFor(const QString& encodeId, const QString& outputId) const {
     const auto parsed = parse_id(encodeId);
     if (!parsed)
         return {};
     const ldoc::Encode* e = session_->project().encode(*parsed);
     if (!e)
         return {};
-    const auto base = std::filesystem::path{recordingDirectory().toStdString()};
+    QString folder;
+    if (const auto wanted = parse_id(outputId))
+        for (const auto& o : session_->project().outputs)
+            if (o.id == *wanted)
+                folder = qstr(o.destination.url);
+    const auto base =
+        std::filesystem::path{to_std(folder.isEmpty() ? recordingDirectory() : folder)};
     const QDateTime now = QDateTime::currentDateTime();
     QString name = qstr(e->name).simplified();
     name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("-"));
@@ -5229,7 +5486,7 @@ void Document::setOutputEncoder(const QString& id, const QString& codec, const Q
 }
 
 void Document::setEncodeEncoder(const QString& id, const QString& codec,
-                                const QString& implementation) {
+                                const QString& implementation, const QString& device) {
     bool supported = false;
     for (const auto& entry : codecs()) {
         const auto choice = entry.toMap();
@@ -5249,6 +5506,10 @@ void Document::setEncodeEncoder(const QString& id, const QString& codec,
         }
         e.encoder.codec = to_std(codec);
         e.encoder.implementation = to_std(implementation);
+        if (device.isEmpty())
+            e.encoder.extra.erase("encoder.device");
+        else
+            e.encoder.extra["encoder.device"] = to_std(device);
         if (implementation == "nvenc") {
             auto& profile = e.encoder.extra["nvenc.profile"];
             const auto* text = std::get_if<std::string>(&profile);
@@ -5334,7 +5595,7 @@ QVariantMap Document::outputEncoderSettings(const QString& id) const {
             settings["destinationKind"] = QString::fromUtf8(kind.data(), static_cast<qsizetype>(kind.size()));
             settings["url"] = qstr(o.destination.url);
             settings["credentialRef"] = qstr(o.destination.credential_ref);
-            settings["enabled"] = o.enabled;
+            settings["enabled"] = armed(session_->project(), o);
             settings["replaySeconds"] = o.destination.replay_seconds;
             settings["replayMemoryMB"] = o.destination.replay_memory_mb;
             const auto fallback = o.destination.kind == ldoc::DestinationKind::Rtmps
@@ -5457,6 +5718,11 @@ std::optional<ldoc::ParamValue> Document::encoderExtraValue(
     } else if (flags.contains(key)) {
         valid = value.metaType().id() == QMetaType::Bool;
         stored = value.toBool();
+    } else if (key == "encoder.device") {
+        static const QRegularExpression address(
+            QStringLiteral("^(?:[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]|[0-9a-f]{4}:[0-9a-f]{4}(?:#\\d)?)?$"));
+        valid = address.match(value.toString()).hasMatch();
+        stored = to_std(value.toString());
     } else if (key == "nvenc.options" || key == "x264.options") {
         const auto text = value.toString();
         valid = value.metaType().id() == QMetaType::QString && text.size() <= 4096 &&

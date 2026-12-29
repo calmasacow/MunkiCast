@@ -36,6 +36,7 @@ Item {
     property var picked: ({})
     property string format: "h264"
     property int tall: 0
+    property string encoder: ""
     property bool range: false
 
     readonly property var titles: ({
@@ -89,6 +90,7 @@ Item {
             dialog.name = Edit.timelineSummary.name || "";
             dialog.format = Preferences.values.exportFormat;
             dialog.tall = Preferences.values.exportHeight;
+            dialog.encoder = Preferences.values.exportEncoder;
             dialog.range = Edit.timelineSummary.inPoint >= 0 || Edit.timelineSummary.outPoint >= 0;
         }
         dialog.visible = true;
@@ -122,6 +124,7 @@ Item {
                 break;
             case "deliver":
                 Edit.deliver({name: dialog.name, format: dialog.format, height: dialog.tall,
+                              encoder: deliverEncoder.value,
                               range: dialog.range});
                 break;
             case "attributes":
@@ -323,6 +326,26 @@ Item {
                         MouseArea { anchors.fill: parent; onClicked: dialog.tall = size.modelData }
                     }
                 }
+            }
+            ChoiceField {
+                id: deliverEncoder
+                objectName: "deliverEncoder"
+                width: parent.width; labelWidth: 90
+                readonly property var rows: {
+                    Document.encoders;  // Asked again when the graphics cards have answered.
+                    return dialog.what === "deliver" ? Document.exportEncoders(dialog.format) : [];
+                }
+                visible: rows.length > 0
+                label: qsTr("Encoder")
+                choices: rows.map(row => row.id)
+                choiceLabels: {
+                    const titles = {};
+                    for (const row of deliverEncoder.rows) titles[row.id] = row.title;
+                    return titles;
+                }
+                // One this format or this computer does not have is as good as not choosing.
+                value: choices.includes(dialog.encoder) ? dialog.encoder : ""
+                onCommitted: value => dialog.encoder = value
             }
             CheckLabel {
                 x: 94

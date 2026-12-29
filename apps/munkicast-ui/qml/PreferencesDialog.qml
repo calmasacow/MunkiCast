@@ -340,6 +340,17 @@ Window {
                 choiceLabels: dialog.labels(exports.formats, row => row.id, row => row.title)
             }
             Choice {
+                readonly property var rows: {
+                    Document.encoders;
+                    return Document.exportEncoders(dialog.values.exportFormat);
+                }
+                key: "exportEncoder"
+                label: qsTr("Encoder")
+                visible: rows.length > 0
+                choices: rows.map(row => row.id)
+                choiceLabels: dialog.labels(rows, row => row.id, row => row.title)
+            }
+            Choice {
                 key: "exportHeight"
                 label: qsTr("Resolution")
                 choices: ["0", "2160", "1080", "720"]
@@ -396,8 +407,8 @@ Window {
                 // The one that needs no hardware, until another is chosen.
                 readonly property string kept: dialog.values.encoder
                     || choices.find(id => /x264|mediafoundation/.test(id)) || ""
-                choices: here.map(e => e.codec + "/" + e.implementation)
-                choiceLabels: dialog.labels(here, e => e.codec + "/" + e.implementation, e => e.title)
+                choices: here.map(e => e.id)
+                choiceLabels: dialog.labels(here, e => e.id, e => e.title)
                 value: choices.includes(kept) ? kept : qsTr("%1, not on this computer").arg(kept)
                 onCommitted: value => dialog.put("encoder", value)
             }

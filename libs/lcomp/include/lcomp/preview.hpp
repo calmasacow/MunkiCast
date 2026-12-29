@@ -117,14 +117,20 @@ struct RecordState {
     bool replay = false, replay_saving = false;
     std::uint64_t replay_bytes = 0, replay_duration_ms = 0;
     std::string clip_path = {};
-    /// Which destination these counters belong to, or nil when nothing is running. One encoder
-    /// runs at a time (ADR-0029), so this names that one rather than keying a map: a panel can
-    /// then show real figures on the active row and "Off" on the others, instead of showing one
-    /// set of numbers against every row as if they all applied.
+    /// Which destination the counters above belong to, or nil when nothing is running: the
+    /// stream if there is one, because that is the one being watched.
     ldoc::Id output = ldoc::Id::nil();
     /// Video and audio bytes written or sent so far. Bitrate is this over elapsed time, which
     /// the asker is better placed to measure than the renderer is.
     std::uint64_t bytes = 0;
+
+    /// Every destination that is running, each with its own encoder's counters. Destinations
+    /// that share an encoder have the same ones.
+    struct Running {
+        ldoc::Id output = ldoc::Id::nil();
+        std::uint64_t frames = 0, missed = 0, encode_lag = 0, bytes = 0;
+    };
+    std::vector<Running> outputs = {};
 };
 
 /// One frame: owned pixels, or a retained read-only immutable mapping.

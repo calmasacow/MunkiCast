@@ -562,11 +562,10 @@ class ReplayWebsocket : public QObject {
                       wanted ? "Output already active." : "Output not active.");
                 return;
             }
-            QString encode, path, output;
+            QString encode, output;
             if (family == "Record") {
                 encode = document_.recordingEncodeId();
-                path = document_.recordingPathFor(encode);
-                if (encode.isEmpty() || (wanted && path.isEmpty())) {
+                if (encode.isEmpty()) {
                     reply(connection, request, 604,
                           "Connect a recording destination and encoder first.");
                     return;
@@ -592,7 +591,7 @@ class ReplayWebsocket : public QObject {
             client.deadline = QDateTime::currentMSecsSinceEpoch() + 30000;
             if (family == "Record") {
                 if (wanted)
-                    preview_.startRecording(encode, path);
+                    preview_.startRecordings(document_.recordingTargets());
                 else
                     preview_.stopRecording(encode);
             } else if (family == "Stream") {

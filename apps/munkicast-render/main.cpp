@@ -176,8 +176,8 @@ class Renderer {
         const auto t_plan = std::chrono::steady_clock::now();
         auto plan = lcomp::plan_canvas(project, canvas, frames);
         next_animated_ = next_animated_ || lcomp::animated_plan(plan);
-        const auto device_size = full_output && device_output ? device_output() :
-            std::array<std::uint32_t, 2>{};
+        if (full_output && encoder_inputs)
+            full_output->encoder_inputs = encoder_inputs(canvas, original);
 #ifndef __APPLE__
         if (gpu_) {
             std::string error;
@@ -187,8 +187,7 @@ class Renderer {
             const auto t_render = std::chrono::steady_clock::now();
             const bool want_preview = max_edge != lcomp::kNoPreviewEdge;
             auto result = gpu_->render(plan, want_preview ? max_edge : 0u, error, full_output,
-                                       displays, device_size[0] != 0,
-                                       false, false, false, nullptr, want_preview, true);
+                                       displays, false, nullptr, want_preview, true);
             const auto t_present = std::chrono::steady_clock::now();
             projectors_.present(canvas, result && result->status != lcomp::PictureStatus::Unsupported);
             if (static const bool bench = std::getenv("MUNKICAST_BENCHMARK") != nullptr; bench) {
@@ -224,6 +223,14 @@ class Renderer {
         if (gpu) {
             if (lcomp::MetalCompositor::supports(plan)) {
                 std::string error;
+                // ponytail: Metal makes one native frame per composition, so encoders of
+                // different sizes, or one that cannot take it, all read RGBA. Fill
+                // `encoder_inputs` in MetalCompositor when two encoders at once matter on a Mac.
+                std::array<std::uint32_t, 2> device_size{};
+                if (full_output && full_output->encoder_inputs.size() == 1 &&
+                    full_output->encoder_inputs[0].kind == lcomp::EncoderInput::Kind::Device)
+                    device_size = {static_cast<std::uint32_t>(full_output->encoder_inputs[0].width),
+                                   static_cast<std::uint32_t>(full_output->encoder_inputs[0].height)};
                 // Metal has no "skip the preview" path; one pixel is the cheapest it can do.
                 auto result = gpu->render(plan, max_edge == lcomp::kNoPreviewEdge ? 1u : max_edge,
                                           error, full_output, device_size);
@@ -251,8 +258,9 @@ class Renderer {
     Projectors& projectors() { return projectors_; }
 #endif
 
-    /// Native NV12 encoder size, or zero when the output needs host frames.
-    std::function<std::array<std::uint32_t, 2>()> device_output;
+    /// What the encoders on a canvas want their frames as.
+    std::function<std::vector<lcomp::EncoderInput>(const ldoc::Id&, const ldoc::Project&)>
+        encoder_inputs;
     /// Whether an output encode is currently active (protects capture phase from secondary displays).
     std::function<bool()> output_active;
 
@@ -889,14 +897,16 @@ int main() {
     Renderer renderer(audio);
     Recorder recorder(audio);
     recorder.gpu_uuid = [&renderer] { return renderer.gpu_uuid(); };
-    renderer.device_output = [&recorder] { return recorder.device_output_size(); };
+    renderer.encoder_inputs = [&recorder](const ldoc::Id& id, const ldoc::Project& p) {
+        return recorder.inputs(id, p);
+    };
     renderer.output_active = [&recorder] { return recorder.running(); };
     lcomp::RecordHooks record;
     record.control = [&recorder](const lcomp::RecordRequest& request, const ldoc::Project& p) {
         return recorder.control(request, p);
     };
     record.wants = [&recorder](const ldoc::Id& canvas) {
-        return recorder.running() && recorder.canvas() == canvas;
+        return recorder.wants(canvas);
     };
     record.frame = [&recorder](const ldoc::Id& canvas, const lcomp::Picture& picture,
                                std::chrono::steady_clock::time_point frame_time) {

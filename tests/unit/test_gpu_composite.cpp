@@ -831,8 +831,10 @@ void check_gpu_nv12_encode(const char* tier, AVCodecID codec) {
         lcomp::Picture full;
         // Every fifth frame takes the host fallback, as when NVENC still holds every GPU slot.
         const bool host = i % 5 == 4;
-        REQUIRE_MSG(gpu->render(plan, 32, error, &full, {}, !host), "{}", error);
-        REQUIRE_MSG(bool(full.nv12) != host, "frame {} took the wrong path", i);
+        if (!host)
+            full.encoder_inputs = {{lcomp::EncoderInput::Kind::Device, w, h}};
+        REQUIRE_MSG(gpu->render(plan, 32, error, &full), "{}", error);
+        REQUIRE_MSG((!full.encoder_inputs.empty() && full.encoder_inputs[0].device) != host, "frame {} took the wrong path", i);
         const auto cpu = lcomp::execute_cpu(plan);
         std::vector<std::uint8_t> luma(std::size_t(w) * h);
         for (std::size_t p = 0; p < luma.size(); ++p) {
@@ -841,7 +843,7 @@ void check_gpu_nv12_encode(const char* tier, AVCodecID codec) {
                 std::lround(16 + 219 * (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255));
         }
         expected_luma.push_back(std::move(luma));
-        const auto& frame = full.nv12;
+        const auto frame = host ? nullptr : full.encoder_inputs[0].device;
         const auto pts = i * 1'000'000'000LL / 60;
         REQUIRE_MSG(host ? munkicast::encode::encoder_video(*encoder, full.pixels.data(),
                                                             full.stride, pts, error)
@@ -1021,7 +1023,7 @@ LTEST_CASE(shared_compositor_reuses_yuv_uploads_and_supports_borrowed_or_skipped
     const auto plan2 = lcomp::plan_canvas(p2, p2.canvases[0].id, make_frame(planes));
     const auto owned1 = gpu->render(plan1, 32, error);
     REQUIRE_MSG(owned1, "{}", error);
-    const auto borrowed1 = gpu->render(plan1, 32, error, nullptr, {}, false, false, false, false, nullptr,
+    const auto borrowed1 = gpu->render(plan1, 32, error, nullptr, {}, false, nullptr,
                                        true, true);
     REQUIRE_MSG(borrowed1, "{}", error);
     REQUIRE(borrowed1->borrowed != nullptr);
@@ -1033,7 +1035,7 @@ LTEST_CASE(shared_compositor_reuses_yuv_uploads_and_supports_borrowed_or_skipped
     CHECK(owned2->pixels[0] > 180);
     // Output-only tick skips preview readback cleanly.
     lcomp::Picture full;
-    const auto no_preview = gpu->render(plan1, 0, error, &full, {}, false, false, false, false, nullptr, false);
+    const auto no_preview = gpu->render(plan1, 0, error, &full, {}, false, nullptr, false);
     REQUIRE_MSG(no_preview, "{}", error);
     CHECK(no_preview->pixels.empty());
     CHECK(no_preview->borrowed == nullptr);

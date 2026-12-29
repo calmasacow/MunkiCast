@@ -987,28 +987,6 @@ bool MediaReader::sound(const std::string& path, double from, double step, std::
     return true;
 }
 
-bool encodes(const std::string& encoder) {
-    const AVCodec* codec = avcodec_find_encoder_by_name(encoder.c_str());
-    AVCodecContext* c = codec ? avcodec_alloc_context3(codec) : nullptr;
-    if (!c)
-        return false;
-    c->width = 640; // Above the smallest picture any of the cards take.
-    c->height = 360;
-    c->time_base = {1, 30};
-    c->framerate = {30, 1};
-    c->bit_rate = 2'000'000;
-    c->pix_fmt = AV_PIX_FMT_NV12;
-    const AVPixelFormat* takes = nullptr;
-    int n = 0;
-    if (avcodec_get_supported_config(c, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0,
-                                     reinterpret_cast<const void**>(&takes), &n) >= 0 &&
-        takes && std::find(takes, takes + n, AV_PIX_FMT_NV12) == takes + n)
-        c->pix_fmt = AV_PIX_FMT_YUV420P;
-    const bool opened = avcodec_open2(c, codec, nullptr) >= 0;
-    avcodec_free_context(&c);
-    return opened;
-}
-
 ProbeInfo probe(const std::string& path) {
     ProbeInfo info;
     if (path.empty())

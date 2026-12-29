@@ -482,6 +482,21 @@ std::expected<PreviewEvent, std::string> PreviewLink::decode(lipc::Message messa
             return std::unexpected(std::string{"a recording state carried an invalid destination"});
         if (!take_u64(payload, at, event.record.bytes))
             return std::unexpected(std::string{"a recording state carried no byte count"});
+        if (at >= payload.size())
+            return std::unexpected(std::string{"a recording state carried no destination count"});
+        for (auto left = std::to_integer<unsigned>(payload[at++]); left; --left) {
+            RecordState::Running running;
+            if (payload.size() - at < lc::kUlidLength)
+                return std::unexpected(std::string{"a recording state cut a destination short"});
+            if (const auto parsed = ldoc::Id::parse(std::string_view(
+                    reinterpret_cast<const char*>(payload.data() + at), lc::kUlidLength)))
+                running.output = *parsed;
+            at += lc::kUlidLength;
+            for (auto* value : {&running.frames, &running.missed, &running.encode_lag, &running.bytes})
+                if (!take_u64(payload, at, *value))
+                    return std::unexpected(std::string{"a recording state cut a destination short"});
+            event.record.outputs.push_back(running);
+        }
         event.record.error.assign(reinterpret_cast<const char*>(payload.data() + at),
                                   payload.size() - at);
         return event;
@@ -766,6 +781,13 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
         for (char c : state.clip_path) reply.push_back(static_cast<std::byte>(c));
         for (char c : state.output.to_string()) reply.push_back(static_cast<std::byte>(c));
         append_u64(reply, state.bytes);
+        const auto outputs = std::min<std::size_t>(state.outputs.size(), 255);
+        reply.push_back(static_cast<std::byte>(outputs));
+        for (const auto& o : std::span(state.outputs).first(outputs)) {
+            for (char c : o.output.to_string()) reply.push_back(static_cast<std::byte>(c));
+            for (const auto value : {o.frames, o.missed, o.encode_lag, o.bytes})
+                append_u64(reply, value);
+        }
         for (char c : state.error)
             reply.push_back(static_cast<std::byte>(c));
         return channel.send(reply);
@@ -950,14 +972,15 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
                 if (const auto state =
                         record.frame(canvas.id, full_output ? *full_output : picture, frame_time)) {
                     latest_record = *state;
-                    if (!state->clip_path.empty()) {
+                    // One output's trouble must not be written over by the next one's counters.
+                    if (!state->clip_path.empty() || !state->error.empty()) {
                         if (auto sent = send_record_state(*state); !sent)
                             return sent;
                         latest_record.reset();
                     }
                     if (!state->running) {
                         output_clock.reset();
-                        if (!publish) {
+                        if (!publish && latest_record) {
                             if (auto sent = send_record_state(*state); !sent)
                                 return sent;
                             latest_record.reset();
@@ -1126,13 +1149,19 @@ std::expected<void, std::string> serve_preview(lipc::Channel channel, FrameSourc
             latest_record.reset();
             if (!state.running) {
                 output_clock.reset();
-            } else if (!output_clock && project && record.wants) {
-                const auto canvas = std::ranges::find_if(
-                    project->canvases, [&](const auto& c) { return record.wants(c.id); });
-                if (canvas != project->canvases.end() && canvas->fps.valid()) {
-                    output_clock = RationalClock{canvas->fps.num, canvas->fps.den,
+            } else if (project && record.wants) {
+                // The fastest canvas being encoded sets the pace; encoders of slower ones take
+                // only the frames that fall on their own rate.
+                const ldoc::Canvas* fastest = nullptr;
+                for (const auto& c : project->canvases)
+                    if (record.wants(c.id) && c.fps.valid() &&
+                        (!fastest || c.fps.hz() > fastest->fps.hz()))
+                        fastest = &c;
+                if (fastest &&
+                    (!output_clock || output_clock->num * fastest->fps.den !=
+                                          std::int64_t{fastest->fps.num} * output_clock->den))
+                    output_clock = RationalClock{fastest->fps.num, fastest->fps.den,
                                                  std::chrono::steady_clock::now(), 0};
-                }
             }
             if (auto sent = send_record_state(state); !sent)
                 return sent;

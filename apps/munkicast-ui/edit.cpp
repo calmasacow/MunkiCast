@@ -1601,6 +1601,7 @@ QString Edit::deliver(const QVariantMap& options) {
     for (const auto& [path, timeline] : inside(*t))
         plan.nested.emplace(path, *timeline);
     plan.format = options.value(QStringLiteral("format"), QStringLiteral("h264")).toString();
+    plan.encoder = options.value(QStringLiteral("encoder")).toString();
     if (const int tall = options.value(QStringLiteral("height")).toInt(); tall > 0) {
         plan.height = tall;
         plan.width = int(std::lround(double(tall) * t->width / std::max(1, t->height)));

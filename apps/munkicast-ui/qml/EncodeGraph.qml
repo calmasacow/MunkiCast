@@ -47,6 +47,21 @@ Item {
     }
 
     /// Graph-space offset of the view. Pan moves this; nodes are drawn at position + offset.
+    /// Bring the newest card of a kind into sight, moving the page no further than that takes.
+    function showNewest(kind) {
+        const cards = kind === "encode" ? encodeRepeater
+                    : kind === "audio-encode" ? audioRepeater : outputRepeater;
+        const card = cards.itemAt(cards.count - 1);
+        if (!card)
+            return;
+        const edge = 24;
+        graph.panX += Math.max(0, edge - card.x)
+                    + Math.min(0, graph.width - edge - card.x - card.width);
+        graph.panY += Math.max(0, edge - card.y)
+                    + Math.min(0, graph.height - edge - card.y - card.height);
+        graph.nodeSelected(kind, card.nodeId);
+    }
+
     property real panX: 0
     property real panY: 0
 
@@ -200,6 +215,7 @@ Item {
     }
 
     function refreshLinks() {
+        if (!graph.isSelected) return;  // Called late, after the page has been taken down.
         const out = [];
         const add = (a, b, lit) => {
             const s = graph.ports[a];
@@ -716,7 +732,7 @@ Item {
             onDisconnectRequested: port => Document.disconnectGraphPort("output", outputCard.outputId, port)
             selected: graph.isSelected("output", outputCard.outputId)
             onContextRequested: (mx, my) => {
-                if (outputCard.destinationKind !== "file" && outputCard.destinationKind !== "replay")
+                if (Document.canRemoveOutput(outputCard.outputId))
                     graph.nodeMenu(outputCard, "output", outputCard.outputId, outputCard.name, mx, my);
             }
 
@@ -745,7 +761,7 @@ Item {
 
             status: ArmSwitch {
                 objectName: "encodeArmingSwitch"
-                visible: outputCard.destinationKind !== "file" && outputCard.destinationKind !== "replay"
+                visible: outputCard.destinationKind !== "replay"
                 checked: outputCard.isEnabled
                 name: outputCard.name
                 onToggled: Document.setOutputEnabled(outputCard.outputId, !outputCard.isEnabled)

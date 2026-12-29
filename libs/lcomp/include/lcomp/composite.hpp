@@ -110,6 +110,29 @@ struct DeviceNv12 {
     std::uint32_t pitch = 0;
 };
 
+/// One encoder's share of a composition: asked for by the recorder, filled by the compositor.
+/// Each is resized on the GPU to what its encoder takes, so encoders of different sizes can run
+/// off one canvas. Whatever comes back unfilled is made from `Picture::pixels` instead.
+struct EncoderInput {
+    enum class Kind : std::uint8_t {
+        Rgba,   ///< Canvas-sized RGBA in `Picture::pixels`.
+        Host,   ///< NV12 in system memory.
+        Device, ///< NV12 the encoder reads on the GPU; Host when that is not to be had.
+    };
+    Kind kind = Kind::Rgba;
+    std::int32_t width = 0, height = 0;
+    std::uint8_t filter = 2; ///< 1 bilinear, 2 bicubic, 3 Lanczos.
+
+    std::shared_ptr<const DeviceNv12> device{};
+    /// Luma at 0, interleaved chroma at `stride * height`.
+    std::shared_ptr<const std::vector<std::uint8_t>> host{};
+    std::uint32_t stride = 0;
+
+    [[nodiscard]] bool same_request(const EncoderInput& o) const {
+        return kind == o.kind && width == o.width && height == o.height && filter == o.filter;
+    }
+};
+
 /// One canvas, straight sRGB8, tightly packed, top-left origin.
 ///
 /// Not the encode target. ADR-0006 still composites in scene-linear RGBA16F on a VkDevice;
@@ -120,9 +143,9 @@ struct Picture {
     std::int32_t height = 0;
     /// What `pixels` holds. Every compositor path writes `Rgba8` today.
     PixelFormat format = PixelFormat::Rgba8;
-    /// Bytes from one row to the next. Width times 4 for RGBA; plane pitch for host NV12.
+    /// Bytes from one row to the next. Width times 4 for RGBA.
     std::uint32_t stride = 0;
-    /// RGBA rows, or NV12 planes when `host_nv12` is set. Empty when `status` is Unsupported.
+    /// RGBA rows. Empty when `status` is Unsupported, or when no encoder asked for them.
     std::vector<std::uint8_t> pixels;
     /// When set, the pixels to read are these rather than `pixels` -- a buffer owned by someone
     /// else for the length of one call. Used for a captured frame, which is 33 MB at 4K and must
@@ -133,11 +156,8 @@ struct Picture {
     /// Workers seal retained borrowed frames. UI-only previews may reuse transport mappings;
     /// their receivers copy pixels before acknowledging the message.
     bool seal_transport = true;
-    /// Set instead of `pixels` when the frame never left the GPU.
-    std::shared_ptr<const DeviceNv12> nv12{};
-    /// Host NV12 encoder output: luma at 0, interleaved chroma at `stride * height`,
-    /// both with `stride` bytes per row. Preview pictures remain RGBA.
-    bool host_nv12 = false;
+    /// On a full-size output: what each encoder wants, set by the caller and filled in here.
+    std::vector<EncoderInput> encoder_inputs{};
     /// Worker-only packed YUV (1 YUYV, 2 I420, 3 NV12); matrix bits: 1 BT.709, 2 full range.
     std::uint8_t yuv = 0, yuv_matrix = 0;
 #ifdef _WIN32

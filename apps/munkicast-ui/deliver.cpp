@@ -15,6 +15,7 @@
 #include <csignal>
 #include <cstdio>
 #include <lcut/gpu.hpp>
+#include <lencode/hardware.hpp>
 #include <lcut/media.hpp>
 #include <lcut/mix.hpp>
 #include <lcut/render.hpp>
@@ -49,17 +50,83 @@ bool stopping() {
     return g_stop != 0;
 }
 
-QStringList encoder_args(const QString& format, const QString& destination) {
+/// What ffmpeg is to encode the picture with.
+struct Picture {
+    QString encoder; ///< "h264_nvenc". Empty for the processor.
+    /// VAAPI only: the card, and what this chip's encoder has to be asked for with.
+    QStringList device, options;
+};
+
+QStringList vaapi_device(const encode::Gpu& card) {
+    return {"-init_hw_device",
+            QStringLiteral("vaapi=va:%1,driver=%2")
+                .arg(QString::fromStdString(card.node), QString::fromStdString(card.driver)),
+            "-filter_hw_device", "va"};
+}
+
+bool encodes_a_frame(const QStringList& before, const QStringList& after) {
+    QProcess probe;
+    probe.start(QStringLiteral("ffmpeg"),
+                QStringList{"-v", "quiet"} + before +
+                    QStringList{"-f", "lavfi", "-i", "color=s=640x360:d=0.1:r=30"} + after +
+                    QStringList{"-f", "null", "-"});
+    return probe.waitForFinished(8000) && probe.exitStatus() == QProcess::NormalExit &&
+           probe.exitCode() == 0;
+}
+
+/// The Intel or AMD card at `address`, or the first that works.
+std::optional<Picture> on_vaapi(const QString& codec, const QString& address) {
+    for (const auto& card : encode::gpus()) {
+        if (card.driver.empty() ||
+            (!address.isEmpty() && address != QString::fromStdString(card.address)))
+            continue;
+        const QString encoder = codec + QStringLiteral("_vaapi");
+        // Newer Intel chips only have the fixed-function encoder, and it has to be asked for.
+        for (const QStringList& options : {QStringList{}, QStringList{"-low_power", "1"}})
+            if (encodes_a_frame(vaapi_device(card), QStringList{"-vf", "format=nv12,hwupload",
+                                                                "-c:v", encoder} + options))
+                return Picture{encoder, vaapi_device(card), options};
+    }
+    return std::nullopt;
+}
+
+/// Nothing when the one that was asked for is not to be had.
+std::optional<Picture> picture_encoder(const QString& format, const QString& wanted) {
+    if (format == QLatin1String("prores"))
+        return Picture{card_encoder(QStringLiteral("prores")), {}, {}};
+    if (format == QLatin1String("audio") || wanted == QLatin1String("software"))
+        return Picture{};
+    const QString codec = format == QLatin1String("h264") ? QStringLiteral("h264")
+                                                          : QStringLiteral("hevc");
+    if (wanted.startsWith(QLatin1String("vaapi")))
+        return on_vaapi(codec, wanted.section(QLatin1Char('/'), 1));
+    if (!wanted.isEmpty()) {
+        const QString encoder = codec + QLatin1Char('_') + wanted;
+        return gpu_encodes(encoder) ? std::optional<Picture>{{encoder, {}, {}}} : std::nullopt;
+    }
+    if (const QString best = card_encoder(codec); !best.isEmpty())
+        return Picture{best, {}, {}};
+    return on_vaapi(codec, {}).value_or(Picture{});
+}
+
+QStringList encoder_args(const QString& format, const Picture& picture, const QString& destination) {
     const bool h264 = format == QLatin1String("h264");
     const bool h265 = format == QLatin1String("h265");
+    const QString& gpu = picture.encoder;
     QStringList args;
     if (h264 || h265) {
-        const QString gpu = card_encoder(h264 ? QStringLiteral("h264") : QStringLiteral("hevc"));
         if (gpu.endsWith(QLatin1String("_videotoolbox")))
             args << "-c:v" << gpu << "-q:v" << "70";
         else if (gpu.endsWith(QLatin1String("_qsv")))
             // Finer than NVIDIA's numbers: here is where it measured as good as x264 at 18.
-            args << "-c:v" << gpu << "-global_quality" << (h264 ? "16" : "18");
+            args << "-c:v" << gpu << "-global_quality:v" << (h264 ? "16" : "18");
+        else if (gpu.endsWith(QLatin1String("_vaapi")))
+            // Measured the same way on a UHD 630: as good as x264 at 18 and x265 at 20.
+            args << QStringList{"-c:v", gpu} << picture.options << "-rc_mode" << "CQP"
+                 << "-global_quality:v" << "18";
+        else if (gpu.endsWith(QLatin1String("_amf")))
+            args << "-c:v" << gpu << "-quality" << "quality" << "-rc" << "cqp" << "-qp_i" << "18"
+                 << "-qp_p" << "20";
         else if (!gpu.isEmpty())
             args << "-c:v" << gpu << "-preset" << "p6" << "-rc" << "vbr" << "-cq"
                  << (h264 ? "19" : "21") << "-b:v" << "0";
@@ -70,7 +137,6 @@ QStringList encoder_args(const QString& format, const QString& destination) {
             args << "-tag:v" << "hvc1";
         args << "-c:a" << "aac" << "-b:a" << "320k" << "-movflags" << "+faststart" << "-f" << "mp4";
     } else if (format == QLatin1String("prores")) {
-        const QString gpu = card_encoder(QStringLiteral("prores"));
         args << "-c:v" << (gpu.isEmpty() ? QStringLiteral("prores_ks") : gpu) << "-profile:v" << "3";
         if (gpu.isEmpty())
             args << "-vendor" << "apl0";
@@ -89,18 +155,13 @@ int fail(const QString& why) {
 } // namespace
 
 bool gpu_encodes(const QString& encoder) {
-    QProcess probe;
-    probe.start(QStringLiteral("ffmpeg"),
-                QStringList{"-v", "quiet", "-f", "lavfi", "-i", "color=s=640x360:d=0.1:r=30", "-c:v",
-                            encoder} +
-                    // Quality by number is how it will be asked, which Intel Macs refuse.
-                    (encoder.endsWith(QLatin1String("_videotoolbox")) &&
-                             !encoder.startsWith(QLatin1String("prores"))
-                         ? QStringList{"-q:v", "60"}
-                         : QStringList{}) +
-                    QStringList{"-f", "null", "-"});
-    return probe.waitForFinished(8000) && probe.exitStatus() == QProcess::NormalExit &&
-           probe.exitCode() == 0;
+    return encodes_a_frame(
+        {}, QStringList{"-c:v", encoder} +
+                // Quality by number is how it will be asked, which Intel Macs refuse.
+                (encoder.endsWith(QLatin1String("_videotoolbox")) &&
+                         !encoder.startsWith(QLatin1String("prores"))
+                     ? QStringList{"-q:v", "60"}
+                     : QStringList{}));
 }
 
 QString card_encoder(const QString& codec) {
@@ -110,9 +171,11 @@ QString card_encoder(const QString& codec) {
 #ifdef __APPLE__
     const QStringList kinds{"_videotoolbox"};
 #else
-    // Neither has ProRes. Intel's comes second, and is what is left when NVIDIA's driver is older
+    // None has ProRes. The others come after, and are what is left when NVIDIA's driver is older
     // than the FFmpeg asking it.
-    const QStringList kinds{"_nvenc", "_qsv"};
+    // ponytail: VAAPI needs a device named, so exports ask for it themselves and proxies go to
+    // the processor on a Linux machine without NVIDIA. Give `on_card` a device to change that.
+    const QStringList kinds{"_nvenc", "_qsv", "_amf"};
 #endif
     for (const QString& kind : kinds)
         if (gpu_encodes(codec + kind))
@@ -144,6 +207,7 @@ QByteArray Delivery::json() const {
                                       QString::fromStdString(ldoc::timeline_to_json(timeline))},
                                      {QStringLiteral("nested"), inside},
                                      {QStringLiteral("format"), format},
+                                     {QStringLiteral("encoder"), encoder},
                                      {QStringLiteral("width"), width},
                                      {QStringLiteral("height"), height},
                                      {QStringLiteral("in"), qint64(in)},
@@ -166,6 +230,7 @@ std::unique_ptr<Delivery> Delivery::from(const QByteArray& json, QString* error)
         if (auto t = ldoc::timeline_from_json(it.value().toString().toStdString()))
             made->nested.emplace(it.key().toStdString(), std::move(t->document));
     made->format = plan[QStringLiteral("format")].toString();
+    made->encoder = plan[QStringLiteral("encoder")].toString();
     made->width = plan[QStringLiteral("width")].toInt();
     made->height = plan[QStringLiteral("height")].toInt();
     made->in = plan[QStringLiteral("in")].toInteger();
@@ -271,13 +336,16 @@ int run_delivery(int argc, char** argv) {
     }
 
     const bool prores = plan->format == QLatin1String("prores");
+    const auto with = picture_encoder(plan->format, plan->encoder);
+    if (!with)
+        return tidy(fail(QStringLiteral("the chosen video encoder does not open on this computer")));
     // What to leave with, or nothing when the card gave up part way.
     const auto encode = [&](const std::shared_ptr<lcut::Gpu>& gpu) -> std::optional<int> {
         lcut::MediaReader reader(gpu);
         sources.media = [&](const std::string& path, double seconds, int bw, int bh) {
             return reader.frame(path, seconds, bw, bh);
         };
-        QStringList args{"-hide_banner", "-v", "error", "-y"};
+        QStringList args = QStringList{"-hide_banner", "-v", "error", "-y"} + with->device;
         if (picture)
             args << "-f" << "rawvideo" << "-pix_fmt"
                  << (!gpu     ? "rgba"
@@ -290,17 +358,19 @@ int run_delivery(int argc, char** argv) {
             // Said in full. Left to itself ffmpeg makes the colours the way standard definition
             // did, and labels them with nothing.
             args << "-vf"
-                 << (gpu ? QStringLiteral(
+                 << QString(gpu ? QStringLiteral(
                                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:"
                                "colorspace=bt709")
                          : QStringLiteral("scale=in_range=pc:out_range=tv:out_color_matrix=bt709,"
                                           "format=%1")
                                .arg(prores ? QStringLiteral("yuv422p10le")
-                                           : QStringLiteral("yuv420p")))
+                                    : with->device.isEmpty() ? QStringLiteral("yuv420p")
+                                                             : QStringLiteral("nv12"))) +
+                        (with->device.isEmpty() ? QString{} : QStringLiteral(",hwupload"))
                  << "-color_primaries" << "bt709" << "-color_trc" << "bt709" << "-colorspace"
                  << "bt709"
                  << "-color_range" << "tv";
-        args << encoder_args(plan->format, plan->destination);
+        args << encoder_args(plan->format, *with, plan->destination);
 
         QProcess encoder;
         encoder.setProcessChannelMode(QProcess::ForwardedErrorChannel);

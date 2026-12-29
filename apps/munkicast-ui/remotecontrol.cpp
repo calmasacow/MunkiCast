@@ -1487,15 +1487,19 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
             return fail(600, "Output not found.");
         auto value = *it;
         const auto settings = data["outputSettings"].toObject();
+        bool arm = false;
         for (auto field = settings.begin(); field != settings.end(); ++field) {
             if (field.key() == "enabled" && field.value().isBool())
-                value.enabled = field.value().toBool();
+                value.enabled = field.value().toBool(), arm = true;
             else if (field.key() == "url" && field.value().isString())
                 value.destination.url = field.value().toString().toStdString();
             else
                 return fail(402,
                             "Output settings support url (string) and enabled (boolean) only.");
         }
+        // A recorder's switch may never have been written down; the document knows how.
+        if (arm && value.destination.kind == ldoc::DestinationKind::File)
+            document_.setOutputEnabled(id(value.id), value.enabled);
         return execute(ldoc::SetOutput{value});
     }
     if (type == "GetOutputList" || type == "GetOutputSettings") {
@@ -1503,7 +1507,8 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
         for (const auto& o : p.outputs) {
             const auto kind = o.destination.kind;
             const bool active = kind == ldoc::DestinationKind::Replay ? preview_.replayActive()
-                                : kind == ldoc::DestinationKind::File ? preview_.recording()
+                                : kind == ldoc::DestinationKind::File
+                                    ? !preview_.outputStatsFor(id(o.id)).isEmpty()
                                                                       : preview_.streaming();
             outputs.append(
                 QJsonObject{{"outputName", text(o.name)},
@@ -1520,7 +1525,7 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
                                                          kind != ldoc::DestinationKind::Replay}}}});
             if (type == "GetOutputSettings" && data["outputName"].toString() == text(o.name))
                 return ok({{"outputSettings", QJsonObject{{"url", text(o.destination.url)},
-                                                          {"enabled", o.enabled}}}});
+                                                          {"enabled", document_.outputEncoderSettings(id(o.id))["enabled"].toBool()}}}});
         }
         return type == "GetOutputSettings" ? fail(600, "Output not found.")
                                            : ok({{"outputs", outputs}});

@@ -112,19 +112,21 @@ LTEST_CASE(native_gpu_converts_encoder_nv12_without_changing_rgba_previews) {
         });
         const auto expected = lcomp::execute_cpu(plan);
         lcomp::Picture full;
-        const auto preview = gpu->render(plan, 16, error, &full, {}, false, true);
+        full.encoder_inputs = {{lcomp::EncoderInput::Kind::Host, width, height}};
+        const auto preview = gpu->render(plan, 16, error, &full);
         REQUIRE_MSG(preview, "{}", error);
-        CHECK(!preview->host_nv12 && !preview->nv12);
+        CHECK(preview->encoder_inputs.empty());
+        const auto& made = full.encoder_inputs[0];
         CHECK(preview->width == 16 && preview->stride == 64);
         CHECK(preview->pixels.size() == preview->stride * preview->height);
         if (width % 2 || height % 2) {
-            CHECK(!full.host_nv12);
+            CHECK(!made.host);
             CHECK(full.stride == static_cast<std::uint32_t>(width * 4));
             continue;
         }
-        REQUIRE(full.host_nv12 && !full.nv12);
-        CHECK(full.stride == static_cast<std::uint32_t>((width + 3) & ~3));
-        REQUIRE(full.pixels.size() == full.stride * height * 3 / 2);
+        REQUIRE(made.host && !made.device);
+        CHECK(made.stride == static_cast<std::uint32_t>((width + 3) & ~3));
+        REQUIRE(made.host->size() == made.stride * height * 3 / 2);
         const auto rgb = [&](int x, int y, int channel) {
             return double(
                        expected.pixels[(static_cast<std::size_t>(y) * width + x) * 4 + channel]) /
@@ -132,13 +134,13 @@ LTEST_CASE(native_gpu_converts_encoder_nv12_without_changing_rgba_previews) {
         };
         int maximum = 0;
         const auto check = [&](std::size_t at, double value) {
-            maximum = std::max(maximum, std::abs(int(full.pixels[at]) - int(std::lround(value))));
+            maximum = std::max(maximum, std::abs(int((*made.host)[at]) - int(std::lround(value))));
         };
         for (int y = 0; y < height; ++y)
             for (int x = 0; x < width; ++x) {
                 const double luma =
                     .2126 * rgb(x, y, 0) + .7152 * rgb(x, y, 1) + .0722 * rgb(x, y, 2);
-                check(static_cast<std::size_t>(y) * full.stride + x, 16 + 219 * luma);
+                check(static_cast<std::size_t>(y) * made.stride + x, 16 + 219 * luma);
             }
         for (int y = 0; y < height; y += 2)
             for (int x = 0; x < width; x += 2) {
@@ -148,7 +150,7 @@ LTEST_CASE(native_gpu_converts_encoder_nv12_without_changing_rgba_previews) {
                         for (int c = 0; c < 3; ++c)
                             average[c] += rgb(x + dx, y + dy, c) / 4;
                 const double luma = .2126 * average[0] + .7152 * average[1] + .0722 * average[2];
-                const auto at = static_cast<std::size_t>(height + y / 2) * full.stride + x;
+                const auto at = static_cast<std::size_t>(height + y / 2) * made.stride + x;
                 check(at, 128 + 224 * (average[2] - luma) / (2 * (1 - .0722)));
                 check(at + 1, 128 + 224 * (average[0] - luma) / (2 * (1 - .2126)));
             }
@@ -203,7 +205,8 @@ LTEST_CASE(native_shared_textures_keep_gpu_pixels_and_frame_leases) {
             return frame;
         });
         lcomp::Picture output;
-        const auto preview = gpu->render(plan, 16, error, &output, {}, false, true, true);
+        output.encoder_inputs = {{lcomp::EncoderInput::Kind::Device, 66, 34}};
+        const auto preview = gpu->render(plan, 16, error, &output);
         REQUIRE_MSG(preview, "{}", error);
         REQUIRE(output.windows_frame);
         CHECK(output.pixels.empty() && output.stride == 0);
@@ -350,7 +353,8 @@ LTEST_CASE(deferred_native_previews_keep_capture_leases_and_current_encoder_fram
             return picture;
         });
         lcomp::Picture output;
-        auto preview = gpu->render(plan, 16, error, &output, {}, false, false, true, true);
+        output.encoder_inputs = {{lcomp::EncoderInput::Kind::Device, 66, 34}};
+        auto preview = gpu->render(plan, 16, error, &output, {}, true);
         REQUIRE_MSG(preview, "{}", error);
         REQUIRE(output.windows_frame);
         REQUIRE(preview->read_from());

@@ -249,7 +249,7 @@ Item {
                             objectName: "canvasTargetFps"
                             width: parent.width
                             label: qsTr("Canvas target FPS")
-                            value: canvasStats.fps.toFixed(1)
+                            value: Number(canvasStats.fps.toFixed(3))
                         }
                         StatRow {
                             objectName: "canvasRenderTime"
@@ -370,9 +370,8 @@ Item {
                     required property bool isEnabled
                     required property string outputId
 
-                    /// Figures for this row, or empty when this is not the destination that is
-                    /// running. One encoder runs at a time (ADR-0029), so at most one row has
-                    /// numbers; the others are not at zero, they are unknown.
+                    /// Figures for this row, or empty when it is not running: that is not at zero,
+                    /// it is unknown.
                     readonly property var stats: panel.output && panel.output.owner !== undefined
                                                  ? Preview.outputStatsFor(row.outputId) : ({})
                     readonly property bool live: row.stats.available === true
@@ -503,7 +502,7 @@ Item {
                     StatRow {
                         width: parent.width
                         label: qsTr("Device negotiated FPS")
-                        value: modelData.negotiated > 0 ? modelData.negotiated.toFixed(3) : panel.unavailable
+                        value: modelData.negotiated > 0 ? Number(modelData.negotiated.toFixed(3)) : panel.unavailable
                     }
                     StatRow {
                         width: parent.width

@@ -68,10 +68,10 @@ Item {
         dialog.frameWidth = usual.timelineWidth;
         dialog.frameHeight = usual.timelineHeight;
         dialog.vertical = dialog.frameHeight > dialog.frameWidth;
-        const long = Math.max(dialog.frameWidth, dialog.frameHeight);
-        const short = Math.min(dialog.frameWidth, dialog.frameHeight);
+        const longEdge = Math.max(dialog.frameWidth, dialog.frameHeight);
+        const shortEdge = Math.min(dialog.frameWidth, dialog.frameHeight);
         dialog.preset = Object.keys(dialog.sizes).find(
-            name => dialog.sizes[name][0] === long && dialog.sizes[name][1] === short) || "Custom";
+            name => dialog.sizes[name][0] === longEdge && dialog.sizes[name][1] === shortEdge) || "Custom";
         dialog.rate = dialog.rateNames.find(
             name => dialog.rates[name].join("/") === usual.timelineRate) || "30";
         dialog.videoTracks = usual.timelineVideoTracks;

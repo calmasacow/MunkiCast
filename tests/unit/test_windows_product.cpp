@@ -7,6 +7,7 @@
 #include "lcomp/preview.hpp"
 #include "ldoc/project_io.hpp"
 #include "lencode/encoder.hpp"
+#include "lencode/hardware.hpp"
 #include "lrhi/vulkan.hpp"
 #include "lencode/native_recorder.hpp"
 #include "ltest.hpp"
@@ -19,6 +20,7 @@
 #include <QTemporaryDir>
 #include <future>
 extern "C" {
+#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 }
 #include <cmath>
@@ -1150,6 +1152,160 @@ LTEST_CASE(shared_windows_encoder_writes_recoverable_mp4_and_replay) {
     }
     // Existing takes remain untouched even through the shared Windows file writer.
     CHECK(!encoder_open(config, error));
+}
+
+LTEST_CASE(every_listed_card_writes_the_codec_it_is_listed_for) {
+    using namespace munkicast::encode;
+    QTemporaryDir temporary;
+    REQUIRE(temporary.isValid());
+    int at = 0;
+    for (const auto& found : available_encoders()) {
+        std::printf("  %s on %s [%s]\n", found.codec.c_str(),
+                    found.gpu.empty() ? "whichever Windows picks" : found.gpu.c_str(), found.device.c_str());
+        for (const char* suffix : {".mp4", ".mkv"}) {
+            RuntimeConfig config;
+            if (native_device)
+                config.d3d11_device = munkicast::rhi::vk_d3d11_device(*native_device, true);
+            config.path = (temporary.path() + QStringLiteral("/%1").arg(at++)).toUtf8().toStdString() + suffix;
+            config.width = config.height = 256;
+            config.source_rgba = true;
+            config.fps_num = 30;
+            config.audio_channels = 0;
+            config.force_tier = ffmpeg_name(found.codec, found.implementation);
+            config.device = found.device;
+            config.video_options["rate_control"] = "cbr";
+            std::string error;
+            auto encoder = encoder_open(config, error);
+            CHECK_MSG(encoder, "{} {}: {}", found.codec, found.gpu, error);
+            if (!encoder)
+                continue;
+            std::vector<std::uint8_t> pixels(256 * 256 * 4, 255);
+            for (std::size_t i = 0; i < pixels.size(); i += 4)
+                pixels[i + 1] = pixels[i + 2] = 0;
+            for (int i = 0; i < 60; ++i)
+                REQUIRE_MSG(encoder_video(*encoder, pixels.data(), 1024, 1000000000ll * i / 30, error),
+                            "{}", error);
+            REQUIRE_MSG(encoder_finish(*encoder, error), "{}", error);
+            encoder.reset();
+            AVFormatContext* file = nullptr;
+            REQUIRE(avformat_open_input(&file, config.path.c_str(), nullptr, nullptr) >= 0);
+            REQUIRE(avformat_find_stream_info(file, nullptr) >= 0);
+            const int video = av_find_best_stream(file, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+            REQUIRE(video >= 0);
+            const auto* par = file->streams[video]->codecpar;
+            CHECK_EQ(par->codec_id == AV_CODEC_ID_HEVC, found.codec == "hevc");
+            CHECK(par->width == 256 && par->height == 256);
+            // Decoded, because a file can hold packets nobody can play: red has to come back red.
+            auto* decoder = avcodec_alloc_context3(avcodec_find_decoder(par->codec_id));
+            REQUIRE(avcodec_parameters_to_context(decoder, par) >= 0);
+            REQUIRE(avcodec_open2(decoder, nullptr, nullptr) >= 0);
+            auto* packet = av_packet_alloc();
+            auto* frame = av_frame_alloc();
+            int frames = 0, red = 0;
+            const auto take = [&] {
+                while (avcodec_receive_frame(decoder, frame) >= 0) {
+                    ++frames;
+                    red = frame->format == AV_PIX_FMT_NV12 ? frame->data[1][frame->linesize[1] * 64 + 129]
+                                                           : frame->data[2][frame->linesize[2] * 64 + 64];
+                }
+            };
+            while (av_read_frame(file, packet) >= 0) {
+                if (packet->stream_index == video && avcodec_send_packet(decoder, packet) >= 0)
+                    take();
+                av_packet_unref(packet);
+            }
+            avcodec_send_packet(decoder, nullptr);
+            take();
+            CHECK_MSG(frames >= 59, "{} on {}{}: {} of 60 frames", found.codec, found.gpu, suffix, frames);
+            CHECK_MSG(red > 200, "{} on {}{}: red came back as {}", found.codec, found.gpu, suffix, red);
+            av_frame_free(&frame);
+            av_packet_free(&packet);
+            avcodec_free_context(&decoder);
+            avformat_close_input(&file);
+        }
+    }
+}
+
+LTEST_CASE(renderer_records_on_every_graphics_card_at_once) {
+    std::vector<munkicast::encode::AvailableEncoder> cards;
+    for (auto& e : munkicast::encode::available_encoders())
+        if (!e.device.empty() && e.codec == "h264")
+            cards.push_back(std::move(e));
+    std::printf("  recording on %zu graphics cards together\n", cards.size());
+    if (cards.empty())
+        return;
+    QTemporaryDir temporary;
+    REQUIRE(temporary.isValid());
+    auto project = ldoc::make_default_project("Every card");
+    auto& canvas = project.canvases.front();
+    canvas.width = 640;
+    canvas.height = 360;
+    canvas.fps = {30, 1};
+    ldoc::Source source;
+    source.id = ldoc::Id::generate();
+    source.type = "source.color";
+    source.settings["color"] = ldoc::Rgba::from_srgb8(255, 0, 0);
+    source.settings["width"] = source.settings["height"] = std::int64_t{64};
+    project.sources.push_back(source);
+    auto node = ldoc::make_node(ldoc::NodeKind::Source, "Red");
+    std::get<ldoc::SourceData>(node.data).source = source.id;
+    project.scenes.front().roots.push_back(node);
+    for (const auto& card : cards) {
+        ldoc::Encode encode;
+        encode.id = ldoc::Id::generate();
+        encode.name = card.gpu;
+        encode.canvas = canvas.id;
+        encode.encoder.implementation = card.implementation;
+        encode.encoder.extra["encoder.device"] = card.device;
+        ldoc::Output output;
+        output.id = ldoc::Id::generate();
+        output.encode = encode.id;
+        output.destination.kind = ldoc::DestinationKind::File;
+        project.encodes.push_back(encode);
+        project.outputs.push_back(output);
+    }
+    auto ends = lipc::Channel::pair();
+    REQUIRE(ends);
+    auto child = lcomp::spawn_renderer(renderer, std::move(ends->second).take_socket());
+    REQUIRE(child);
+    ends->first.set_peer_process(child->id);
+    lcomp::PreviewLink link(std::move(ends->first));
+    REQUIRE(link.take_hello(5000));
+    REQUIRE(link.send_project(project));
+    until(link, lcomp::PreviewEvent::Kind::Ack);
+    const auto ask = [&](const lcomp::RecordRequest& request) {
+        REQUIRE(link.send_record(request));
+        for (;;) {
+            const auto state = until(link, lcomp::PreviewEvent::Kind::Record).record;
+            CHECK_MSG(state.error.empty(), "{}", state.error);
+            if (state.control_reply)
+                return state;
+        }
+    };
+    const auto file = [&](std::size_t i) { return temporary.path() + QStringLiteral("/Card %1.mp4").arg(i); };
+    for (std::size_t i = 0; i < cards.size(); ++i)
+        CHECK_EQ(ask({true, project.encodes[i].id, file(i).toUtf8().toStdString(), project.outputs[i].id})
+                     .outputs.size(), i + 1);
+    ::Sleep(2500);
+    for (std::size_t i = 0; i < cards.size(); ++i)
+        (void)ask({false, project.encodes[i].id, {}, project.outputs[i].id});
+    link.quit();
+    link.close();
+    REQUIRE(child->wait(5000));
+    for (std::size_t i = 0; i < cards.size(); ++i) {
+        AVFormatContext* recording = nullptr;
+        REQUIRE(avformat_open_input(&recording, file(i).toUtf8().constData(), nullptr, nullptr) >= 0);
+        REQUIRE(avformat_find_stream_info(recording, nullptr) >= 0);
+        int frames = 0;
+        AVPacket* packet = av_packet_alloc();
+        while (av_read_frame(recording, packet) >= 0) {
+            ++frames;
+            av_packet_unref(packet);
+        }
+        av_packet_free(&packet);
+        avformat_close_input(&recording);
+        CHECK_MSG(frames > 45, "{} wrote only {} frames", cards[i].gpu, frames);
+    }
 }
 
 LTEST_CASE(renderer_replay_and_recording_survive_forced_process_termination) {

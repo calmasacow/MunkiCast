@@ -13,6 +13,7 @@
 #include "lcomp/countdown.hpp"
 #include "lcomp/preview.hpp"
 
+#include <QFileInfo>
 #include <QDateTime>
 #include <QImage>
 #include <QGuiApplication>
@@ -280,9 +281,9 @@ Preview::Preview(QObject* parent)
                          "SESSION_MONITOR %s elapsed=%.3f streaming=%d pending=%d frames=%llu "
                          "missed=%llu encode_lag=%llu\n",
                          event, elapsed, streaming(), streamingPending(),
-                         static_cast<unsigned long long>(output_frames_),
-                         static_cast<unsigned long long>(output_missed_),
-                         static_cast<unsigned long long>(output_lag_));
+                         static_cast<unsigned long long>(output_meter_.frames),
+                         static_cast<unsigned long long>(output_meter_.missed),
+                         static_cast<unsigned long long>(output_meter_.lag));
             std::fflush(stderr);
         };
         sample("begin");
@@ -386,39 +387,59 @@ QVariantList Preview::captureStats() const {
     return result;
 }
 
-QVariantMap Preview::outputStats() const {
-    const auto bytes = output_bytes_ - base_output_bytes_;
+QVariantMap Preview::Meter::read(const QString& owner, bool available) const {
+    const auto sent = bytes - base_bytes;
     // Averaged over the whole run rather than since the last report: a per-report rate would
     // swing with however often the renderer happened to speak, which is not a property of the
     // stream. Bytes over milliseconds times eight is kilobits per second exactly.
-    const auto elapsed = output_since_.time_since_epoch().count() == 0
+    const auto elapsed = since.time_since_epoch().count() == 0
                              ? 0
                              : std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   std::chrono::steady_clock::now() - output_since_)
+                                   std::chrono::steady_clock::now() - since)
                                    .count();
-    return {{"available", output_stats_available_},
-            {"frames", QVariant::fromValue<qulonglong>(output_frames_ - base_output_frames_)},
-            {"missed", QVariant::fromValue<qulonglong>(output_missed_ - base_output_missed_)},
-            {"bytes", QVariant::fromValue<qulonglong>(bytes)},
-            {"owner", output_owner_},
-            {"bitrateKbps", elapsed > 0 && output_stats_available_
-                                ? QVariant::fromValue(double(bytes) * 8.0 / double(elapsed))
+    return {{"available", available},
+            {"frames", QVariant::fromValue<qulonglong>(frames - base_frames)},
+            {"missed", QVariant::fromValue<qulonglong>(missed - base_missed)},
+            {"bytes", QVariant::fromValue<qulonglong>(sent)},
+            {"owner", owner},
+            {"bitrateKbps", elapsed > 0 && available
+                                ? QVariant::fromValue(double(sent) * 8.0 / double(elapsed))
                                 : QVariant{}},
-            {"lag", QVariant::fromValue<qulonglong>(output_lag_ - base_output_lag_)}};
+            {"lag", QVariant::fromValue<qulonglong>(lag - base_lag)}};
+}
+
+void Preview::Meter::take(std::uint64_t now_frames, std::uint64_t now_missed,
+                          std::uint64_t now_lag, std::uint64_t now_bytes) {
+    if (now_frames < base_frames || now_missed < base_missed || now_lag < base_lag ||
+        now_bytes < base_bytes)
+        base_frames = base_missed = base_lag = base_bytes = 0;
+    frames = now_frames;
+    missed = now_missed;
+    lag = now_lag;
+    bytes = now_bytes;
+}
+
+void Preview::Meter::reset() {
+    base_frames = frames;
+    base_missed = missed;
+    base_lag = lag;
+    base_bytes = bytes;
+    since = std::chrono::steady_clock::now();
+}
+
+QVariantMap Preview::outputStats() const {
+    return output_meter_.read(output_owner_, output_stats_available_);
 }
 
 QVariantMap Preview::outputStatsFor(const QString& outputId) const {
-    if (outputId.isEmpty() || output_owner_ != outputId || !output_stats_available_)
-        return {};
-    return outputStats();
+    const auto it = meters_.find(outputId);
+    return it == meters_.end() ? QVariantMap{} : it->second.read(outputId, true);
 }
 
 void Preview::resetStats() {
-    base_output_frames_ = output_frames_;
-    base_output_missed_ = output_missed_;
-    base_output_bytes_ = output_bytes_;
-    base_output_lag_ = output_lag_;
-    output_since_ = std::chrono::steady_clock::now();
+    output_meter_.reset();
+    for (auto& [id, meter] : meters_)
+        meter.reset();
     {
         std::lock_guard lock(state_->mu);
         render_baselines_.clear();
@@ -1218,15 +1239,9 @@ void Preview::on_received(Received& item) {
                 streaming_ != got.record.streaming || replay_ != got.record.replay ||
                 replay_saving_ != got.record.replay_saving || !got.record.clip_path.empty() ||
                 (recording_pending_ && got.record.control_reply);
-            if (got.record.frames < base_output_frames_ ||
-                got.record.missed < base_output_missed_ || got.record.encode_lag < base_output_lag_ ||
-                got.record.bytes < base_output_bytes_)
-                base_output_frames_ = base_output_missed_ = base_output_lag_ = base_output_bytes_ = 0;
             output_stats_available_ = got.record.running || got.record.frames > 0;
-            output_frames_ = got.record.frames;
-            output_missed_ = got.record.missed;
-            output_lag_ = got.record.encode_lag;
-            output_bytes_ = got.record.bytes;
+            output_meter_.take(got.record.frames, got.record.missed, got.record.encode_lag,
+                               got.record.bytes);
             // A new destination starts its own clock, or its first seconds would be divided by
             // the whole of the previous one's run and read far too low.
             const auto owner = got.record.output.is_nil()
@@ -1234,10 +1249,28 @@ void Preview::on_received(Received& item) {
                                    : QString::fromStdString(got.record.output.to_string());
             if (owner != output_owner_) {
                 output_owner_ = owner;
-                output_since_ = std::chrono::steady_clock::now();
-                base_output_bytes_ = 0;
+                output_meter_.since = std::chrono::steady_clock::now();
+                output_meter_.base_bytes = 0;
             }
-            if (got.record.control_reply) recording_pending_ = false;
+            std::map<QString, Meter> running;
+            for (const auto& o : got.record.outputs) {
+                const auto id = QString::fromStdString(o.output.to_string());
+                const auto known = meters_.find(id);
+                Meter meter = known == meters_.end() ? Meter{} : known->second;
+                if (known == meters_.end())
+                    meter.since = std::chrono::steady_clock::now();
+                meter.take(o.frames, o.missed, o.encode_lag, o.bytes);
+                running.emplace(id, meter);
+            }
+            meters_ = std::move(running);
+            if (got.record.control_reply) {
+                recording_pending_ = false;
+                if (!record_queue_.empty()) {
+                    const auto next = std::move(record_queue_.front());
+                    record_queue_.pop_front();
+                    dispatch(next);
+                }
+            }
             const bool was_recording = recording_, was_streaming = streaming_;
             const bool was_replay_saving = replay_saving_;
             recording_ = got.record.recording;
@@ -1259,11 +1292,11 @@ void Preview::on_received(Received& item) {
                     : QString::fromStdString(got.record.error));
             }
             if (recording_ && !was_recording)
-                report(QStringLiteral("Recording to %1").arg(recording_path_));
+                report(QStringLiteral("Recording to %1").arg(recordingPaths()));
             if (streaming_ && !was_streaming)
                 report(QStringLiteral("Live: connected to the RTMP server."));
             if (!recording_ && was_recording && got.record.error.empty())
-                report(QStringLiteral("Recording saved to %1").arg(recording_path_));
+                report(QStringLiteral("Recording saved to %1").arg(recordingPaths()));
             if (!streaming_ && was_streaming && got.record.error.empty())
                 report(QStringLiteral("Stream stopped."));
             emit changed();
@@ -1339,6 +1372,7 @@ void Preview::on_received(Received& item) {
                 const auto request = std::exchange(link_->record_request, std::nullopt);
                 if (const auto sent = link_->channel->send_record(*request); !sent) {
                     recording_pending_ = false;
+                    record_queue_.clear();
                     emit recordingChanged();
                     report(QString::fromStdString(sent.error()));
                 }
@@ -1373,29 +1407,59 @@ void Preview::on_writable() {
 }
 
 void Preview::startRecording(const QString& encodeId, const QString& path) {
-    if (recording_ || recording_pending_)
-        return;
-    if (path.isEmpty()) {
-        report(QStringLiteral("A recording needs somewhere to write."));
-        return;
-    }
-    streaming_mode_ = false;
-    recording_path_ = path;
     const auto id = ldoc::Id::parse(encodeId.toStdString());
-    const auto* encode = id ? latest_.encode(*id) : nullptr;
-    recording_encode_ = id.value_or(ldoc::Id::nil());
-    const auto* canvas = encode ? latest_.canvas(encode->canvas) : nullptr;
-    recording_rate_ = canvas ? canvas->fps : ldoc::Fps{};
-#ifdef _WIN32
     const auto output = std::ranges::find_if(latest_.outputs, [&](const auto& destination) {
         return id && destination.encode == *id &&
                destination.destination.kind == ldoc::DestinationKind::File;
     });
-    send_record(encodeId, path, true,
-                output == latest_.outputs.end() ? ldoc::Id::nil() : output->id);
-#else
-    send_record(encodeId, path, true);
-#endif
+    startRecordings({QVariantMap{
+        {"encode", encodeId},
+        {"path", path},
+        {"output", output == latest_.outputs.end()
+                       ? QString{}
+                       : QString::fromStdString(output->id.to_string())}}});
+}
+
+void Preview::startRecordings(const QVariantList& targets) {
+    if (recording_ || recording_pending_)
+        return;
+    std::vector<lcomp::RecordRequest> starts;
+    ldoc::Fps rate{};
+    for (const QVariant& target : targets) {
+        const auto t = target.toMap();
+        const auto encode = ldoc::Id::parse(t["encode"].toString().toStdString());
+        if (!encode) {
+            report(QStringLiteral("That is not an encode."));
+            continue;
+        }
+        if (t["path"].toString().isEmpty()) {
+            report(QStringLiteral("A recording needs somewhere to write."));
+            continue;
+        }
+        lcomp::RecordRequest request;
+        request.start = true;
+        request.encode = *encode;
+        request.path = t["path"].toString().toStdString();
+        request.output = ldoc::Id::parse(t["output"].toString().toStdString()).value_or(ldoc::Id::nil());
+        const auto* video = latest_.encode(*encode);
+        const auto* canvas = video ? latest_.canvas(video->canvas) : nullptr;
+        if (canvas && (!rate.valid() || canvas->fps.hz() > rate.hz()))
+            rate = canvas->fps;
+        starts.push_back(std::move(request));
+    }
+    if (starts.empty())
+        return;
+    streaming_mode_ = false;
+    recordings_ = starts;
+    recording_path_ = QString::fromStdString(starts.front().path);
+    recording_rate_ = rate;
+    send_all(std::move(starts));
+}
+
+QString Preview::recordingPaths() const {
+    if (recordings_.size() < 2)
+        return recording_path_;
+    return tr("%1 files in %2").arg(recordings_.size()).arg(QFileInfo(recording_path_).absolutePath());
 }
 
 void Preview::startStreaming(const QString& outputId) {
@@ -1524,8 +1588,20 @@ void Preview::stopStreaming() {
 void Preview::stopRecording(const QString& encodeId) {
     if (recording_pending_) return;
     streaming_mode_ = false;
-    send_record(recording_encode_.is_nil() ? encodeId
-        : QString::fromStdString(recording_encode_.to_string()), {}, false);
+    std::vector<lcomp::RecordRequest> stops;
+    for (auto r : recordings_) {
+        const auto& shown = r.output.is_nil() ? r.encode : r.output;
+        // One may have stopped by itself, on a full disk say, and there is nothing left to stop.
+        if (!meters_.contains(QString::fromStdString(shown.to_string())))
+            continue;
+        r.start = false;
+        r.path.clear();
+        stops.push_back(std::move(r));
+    }
+    if (stops.empty())
+        send_record(encodeId, {}, false);
+    else
+        send_all(std::move(stops));
 }
 
 void Preview::syncReplay() {
@@ -1590,16 +1666,31 @@ void Preview::send_record(const QString& encodeId, const QString& path, bool sta
     request.path = path.toStdString();
     request.output = output;
     request.operation = operation;
-    if (recording_pending_)
+    if (!recording_pending_)
+        dispatch(request);
+}
+
+void Preview::send_all(std::vector<lcomp::RecordRequest> requests) {
+    if (!link_ || !link_->channel || !link_->alive) {
+        report(QStringLiteral("The renderer is not running, so there is nothing to record."));
         return;
+    }
+    // One at a time: each is answered, and an answer has to be about something.
+    record_queue_.assign(std::make_move_iterator(requests.begin() + 1),
+                         std::make_move_iterator(requests.end()));
+    dispatch(requests.front());
+}
+
+void Preview::dispatch(const lcomp::RecordRequest& request) {
     // Start after the renderer has acknowledged the latest encoder and routing settings.
-    if (start && (link_->in_flight || link_->dirty)) {
+    if (request.start && (link_->in_flight || link_->dirty)) {
         link_->record_request = request;
         recording_pending_ = true;
         emit recordingChanged();
         return;
     }
     if (const auto sent = link_->channel->send_record(request); !sent) {
+        record_queue_.clear();
         report(QString::fromStdString(sent.error()));
     } else {
         recording_pending_ = true;
@@ -1626,6 +1717,8 @@ void Preview::lose(const QString& why) {
         key_lookup_ = nullptr;
     }
     link_->record_request.reset();
+    record_queue_.clear();
+    meters_.clear();
     link_->projector_requests.clear();
     projector_poll_->stop();
 #ifndef __APPLE__  // macOS projectors are UI windows; they outlive a renderer restart.

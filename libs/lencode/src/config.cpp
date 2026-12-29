@@ -10,6 +10,22 @@
 
 namespace munkicast::encode {
 
+std::string ffmpeg_name(const std::string& codec, const std::string& implementation) {
+    if (implementation == "x264" && codec == "h264")
+        return "libx264";
+    if (implementation == "mediafoundation")
+        return codec + "_mf";
+    if (implementation == "svt-av1" && codec == "av1")
+        return "libsvtav1";
+#ifdef __linux__
+    // Intel's Quick Sync hardware through the driver every Linux system has. Its own runtime
+    // covers fewer chips, and a project from another computer still finds the same encoder.
+    if (implementation == "qsv")
+        return codec + "_vaapi";
+#endif
+    return codec + "_" + implementation;
+}
+
 RuntimeConfig runtime_config(const ldoc::Encode& encode, const ldoc::AudioEncode& audio,
                              const ldoc::Canvas& canvas, std::string path) {
     RuntimeConfig cfg;
@@ -46,20 +62,16 @@ RuntimeConfig runtime_config(const ldoc::Encode& encode, const ldoc::AudioEncode
     };
     // An explicit selection must either open that codec or report why it cannot. Substituting
     // H.264 for a selected HEVC/AV1 encode would make the graph describe a different file.
-    if (encoder.implementation == "x264" && encoder.codec == "h264")
-        cfg.force_tier = "libx264";
-    else if (encoder.implementation == "mediafoundation" && encoder.codec == "h264")
-        cfg.force_tier = "h264_mf";
-    else if (encoder.implementation == "svt-av1" && encoder.codec == "av1")
-        cfg.force_tier = "libsvtav1";
-    else
-        cfg.force_tier = encoder.codec + "_" + encoder.implementation;
+    cfg.force_tier = ffmpeg_name(encoder.codec, encoder.implementation);
+    const bool vaapi = cfg.force_tier.ends_with("_vaapi");
 
+    if (vaapi || encoder.implementation == "mediafoundation")
+        cfg.device = extra("encoder.device", "");
     cfg.keyframe_interval_ms = encoder.keyframe_interval_ms;
     cfg.rescale_filter = extra("rescale_filter", "bicubic");
     auto& options = cfg.video_options;
     const auto quality = extra("quality", "23");
-    if (!encoder.preset.empty() && encoder.implementation != "videotoolbox")
+    if (!encoder.preset.empty() && encoder.implementation != "videotoolbox" && !vaapi)
         options["preset"] = encoder.preset;
     if (encoder.implementation == "nvenc") {
         if (encoder.preset.empty())
@@ -78,6 +90,15 @@ RuntimeConfig runtime_config(const ldoc::Encode& encode, const ldoc::AudioEncode
         options["bf"] = extra("nvenc.bframes", "2");
         options["gpu"] = extra("gpu", "-1");
         cfg.custom_options = extra("nvenc.options", "");
+    } else if (vaapi) {
+        options["rc_mode"] = encoder.rate_control == "vbr"   ? "VBR"
+                             : encoder.rate_control == "cqp" ? "CQP"
+                                                             : "CBR";
+        if (encoder.rate_control == "cqp")
+            options["global_quality"] = quality;
+        else
+            options["maxrate"] =
+                std::to_string(encoder.rate_control == "vbr" ? cfg.bitrate * 3 / 2 : cfg.bitrate);
     } else if (encoder.implementation == "mediafoundation") {
         options["rate_control"] = encoder.rate_control == "vbr" ? "pc_vbr" : encoder.rate_control;
     } else if (encoder.implementation == "videotoolbox") {

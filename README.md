@@ -53,10 +53,12 @@ With no render process running, the canvas reads "no pipeline attached".
 ## Testing basic RTMP
 
 1. Open **Encode**. Connect a canvas to an H.264 video encoder, a Program bus to an AAC
-   audio encoder, and both encoders to a streaming destination. Choose x264 for software encoding
-   or NVENC when supported by the installed GPU and driver. On NVIDIA, NVENC reads the canvas
+   audio encoder, and both encoders to a streaming destination. **Video Encoder** lists what
+   really opens on this computer, by graphics card: NVIDIA through NVENC, Intel and AMD through
+   VAAPI on Linux, any card's own encoder through Media Foundation on Windows, and the processor
+   (x264, SVT-AV1) on Linux and Mac. AMD is untested. On Linux with NVIDIA, NVENC reads the canvas
    from GPU memory (NV12 converted on the GPU, shared through CUDA external memory) with no
-   system-RAM readback; x264, other vendors and odd canvas sizes use the host path.
+   system-RAM readback; x264, other cards and odd canvas sizes use the host path.
 2. Choose a destination type. Services provide their ingest servers; choose **RTMP** for a
    custom server URL, for example `rtmp://server/live`.
    Enter the stream key separately; leaving the field saves it to the keyring.
@@ -69,11 +71,14 @@ With no render process running, the canvas reads "no pipeline attached".
 
 Twitch and YouTube support account authorization; see [destination and OAuth setup](docs/connectors.md).
 
-Streaming and recording can run together when connected to the same video and audio encodes.
-The encode runs once; each destination starts and stops independently. Destination connection or
-write failures report an error while the other destination continues. Reconnect manually with
-**Go Live!**. RTMPS uses FFmpeg's installed TLS support. Separate concurrent encodes, multistreaming,
-automatic reconnect, and streaming after closing the app remain pending.
+Streaming and recording can run together. Connected to the same video and audio encodes they
+share one encoder; connected to different ones each runs its own, on different graphics cards if
+you like, and one that falls behind drops only its own frames. **+ New Recorder** adds a recorder,
+for a second canvas for example: connect encoders to it and arm it. **Record** starts and stops
+every armed recorder. Destination connection
+or write failures report an error while the others continue. Reconnect manually with **Go Live!**.
+RTMPS uses FFmpeg's installed TLS support. Multistreaming, automatic reconnect, and streaming after
+closing the app remain pending.
 
 New video capture sources default to **Match incoming signal** for resolution and frame rate.
 This requires the device to report its incoming timing. Studio selects a capture rate within
@@ -86,8 +91,8 @@ the existing USB capture settings. Existing saved sources keep their selected mo
 The Backtrack node buffers its connected video/audio encode in RAM. Select it, then enable
 **Replay Buffer** in its Properties panel. This enables the **Replay** toolbar button without
 starting buffering. Click **Replay** to start or stop the buffer. Defaults: **20s**, **512MB**. Stop buffering to edit either
-integer limit with the field's up/down arrows. The same compressed encode feeds replay, recording,
-and streaming; connect them to the same video/audio encoders when running together.
+integer limit with the field's up/down arrows. Connected to the same encoders as a recording or
+stream, it uses that same compressed encode.
 
 Click **Clip** to the right of **Replay**, or bind **Save Replay** in Shortcuts. The buffered segment is
 written in the background to the recording output folder using the normal filename plus

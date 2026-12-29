@@ -292,7 +292,11 @@ public:
 
     // ---- canvases ----------------------------------------------------------------------------
 
-    Q_INVOKABLE void addCanvas(const QString& name, bool vertical = false);
+    /// Connected: with an encoder and a destination of its own. Otherwise the canvas alone.
+    Q_INVOKABLE void addCanvas(const QString& name, int width, int height, double fps,
+                               bool connected);
+    /// The size and rate in Preferences, connected.
+    void addCanvas(const QString& name, bool vertical = false);
     Q_INVOKABLE void removeCanvas(const QString& id);
     Q_INVOKABLE void renameCanvas(const QString& id, const QString& name);
     Q_INVOKABLE void setCanvasSize(const QString& id, int width, int height);
@@ -565,6 +569,18 @@ public:
                                                            const QString& output,
                                                            const QDateTime& when);
     [[nodiscard]] QVariantList encoders() const;
+    /// False until the graphics cards have been asked, when the list is only a start.
+    Q_PROPERTY(bool encodersKnown READ encodersKnown NOTIFY encodersChanged)
+    [[nodiscard]] bool encodersKnown() const;
+    /// The `id` in `encoders` for what a document says, or empty when it is not on this computer.
+    Q_INVOKABLE [[nodiscard]] QString encoderFor(const QString& codec,
+                                                 const QString& implementation,
+                                                 const QString& device = {}) const;
+    /// What an export in `format` ("h264", "h265") can be encoded with, as {id, title}: the best
+    /// there is, each graphics card, the processor. Empty for the formats with one way only.
+    Q_INVOKABLE [[nodiscard]] QVariantList exportEncoders(const QString& format) const;
+    /// The best one here for a document whose own is missing.
+    Q_INVOKABLE [[nodiscard]] QVariantMap encoderInstead(const QString& codec) const;
     Q_INVOKABLE [[nodiscard]] QString encoderTitle(const QString& codec,
                                                    const QString& implementation) const;
 
@@ -589,6 +605,15 @@ public:
     Q_INVOKABLE [[nodiscard]] int encodeCount() const;
     Q_INVOKABLE void addOutput(const QString& name);
     Q_INVOKABLE void removeOutput(const QString& id);
+    /// The replay buffer and the last recorder are always there.
+    Q_INVOKABLE [[nodiscard]] bool canRemoveOutput(const QString& id) const;
+    /// Another recorder, and another destination. Nothing is connected to either, or armed: what
+    /// goes where is for the operator to say.
+    Q_INVOKABLE void addRecorder();
+    Q_INVOKABLE void addDestination();
+    /// Every armed and connected recorder as {output, encode, path}: what Record starts. Each
+    /// call gives out new file names, and says which armed ones are missing a connection.
+    Q_INVOKABLE [[nodiscard]] QVariantList recordingTargets();
     Q_INVOKABLE void renameOutput(const QString& id, const QString& name);
     Q_INVOKABLE void setOutputEnabled(const QString& id, bool enabled);
     /// Arm or disarm every streaming destination in one undo step. Recording and Backtrack are
@@ -631,7 +656,8 @@ public:
     Q_INVOKABLE void removeEncode(const QString& id);
     Q_INVOKABLE QVariantMap encodeSettings(const QString& id) const;
     Q_INVOKABLE void setEncodeBitrate(const QString& id, int kbps);
-    Q_INVOKABLE void setEncodeEncoder(const QString& id, const QString& codec, const QString& implementation);
+    Q_INVOKABLE void setEncodeEncoder(const QString& id, const QString& codec,
+                                      const QString& implementation, const QString& device = {});
     Q_INVOKABLE void setEncodeOptions(const QString& id, const QString& rateControl,
                                       const QString& preset, int keyframeMs);
     Q_INVOKABLE void setEncodeExtra(const QString& id, const QString& key, const QVariant& value);
@@ -689,7 +715,8 @@ public:
 
     Q_INVOKABLE void setRecordingDirectory(const QString& outputId, const QString& path);
     Q_INVOKABLE [[nodiscard]] QString recordingDirectory() const;
-    Q_INVOKABLE [[nodiscard]] QString recordingPathFor(const QString& encodeId) const;
+    Q_INVOKABLE [[nodiscard]] QString recordingPathFor(const QString& encodeId,
+                                                       const QString& outputId = {}) const;
     /// Which canvas an encode reads. For the graph, which draws that as an edge.
     Q_INVOKABLE [[nodiscard]] QString encodeCanvasOf(const QString& encodeId) const;
     /// {id, audioEncode} for every destination that carries audio. The graph's other edge;

@@ -241,8 +241,7 @@ int main(int argc, char** argv) {
         WindowsProjectors displays(device.get());
         bool output_running = false;
         std::set<std::pair<int, int>> warm_outputs;
-        bool recording_nv12 = false;
-        bool recording_d3d11 = false;
+        Recorder recorder(audio);
         // Alternate readback ownership with the encode task; no extra full-frame copy.
         std::array<std::shared_ptr<std::vector<std::uint8_t>>, 2> recording_pixels;
         const lcomp::CanvasRenderer render_canvas = [&](const auto& project, const auto& canvas,
@@ -264,6 +263,7 @@ int main(int argc, char** argv) {
                     gpu->prepare_native_output(plan.width, plan.height);
                 std::shared_ptr<std::vector<std::uint8_t>> pixels;
                 if (output) {
+                    output->encoder_inputs = recorder.inputs(canvas, project);
                     output->owner.reset();
                     output->borrowed = nullptr;
                     for (auto& slot : recording_pixels) {
@@ -279,8 +279,8 @@ int main(int argc, char** argv) {
                 std::string error;
                 lcomp::Picture display;
                 // Projector windows and swapchains belong to a separate device/thread.
-                auto picture = gpu->render(plan, edge, error, output, {}, false, recording_nv12,
-                                           recording_d3d11, project.canvases.size() == 1,
+                auto picture = gpu->render(plan, edge, error, output, {},
+                                           project.canvases.size() == 1,
                                            display_output ? &display : nullptr);
                 if (picture) {
                     if (pixels) {
@@ -313,69 +313,20 @@ int main(int argc, char** argv) {
                 *output = picture;
             return lcomp::preview_size(std::move(picture), edge);
         };
-        Recorder recorder(audio);
         recorder.d3d11_device = [&] {
             return gpu ? munkicast::rhi::vk_d3d11_device(*device, true) : nullptr;
         };
-        std::mutex encode_mutex;
-        std::condition_variable_any encode_ready;
-        std::packaged_task<std::optional<lcomp::RecordState>()> encode_job;
-        std::jthread encode_thread([&](std::stop_token stop) {
-            const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            for (;;) {
-                std::packaged_task<std::optional<lcomp::RecordState>()> job;
-                {
-                    std::unique_lock lock(encode_mutex);
-                    encode_ready.wait(lock, stop, [&] { return encode_job.valid(); });
-                    if (!encode_job.valid())
-                        break;
-                    job = std::move(encode_job);
-                }
-                job();
-            }
-            if (SUCCEEDED(initialized))
-                CoUninitialize();
-        });
-        // One in-flight encode overlaps the next Vulkan composition. Only the encode task
-        // touches Recorder until joined; controls always drain it before changing outputs.
-        std::future<std::optional<lcomp::RecordState>> encoding;
-        ldoc::Id recording_canvas = ldoc::Id::nil();
+        // Each encoder overlaps the next Vulkan composition on a thread of its own.
         lcomp::RecordHooks recording;
         recording.control = [&](const auto& r, const auto& p) {
-            auto pending = encoding.valid() ? encoding.get() : std::nullopt;
             auto state = recorder.control(r, p);
-            if (pending) {
-                if (!pending->error.empty())
-                    state.error = pending->error + (state.error.empty() ? "" : " " + state.error);
-                if (!pending->clip_path.empty())
-                    state.clip_path = pending->clip_path;
-            }
             output_running = recorder.running();
-            recording_canvas = recorder.running() ? recorder.canvas() : ldoc::Id::nil();
-            recording_nv12 = recorder.takes_host_nv12();
-            recording_d3d11 = recorder.takes_device_frames();
-            if (r.start && state.running)
-                std::fprintf(stderr, "Windows recording input: %s\n",
-                             gpu && recording_d3d11  ? "native D3D11 GPU surface"
-                             : gpu && recording_nv12 ? "GPU-converted NV12"
-                                                     : "RGBA");
             return state;
         };
-        recording.wants = [&](const auto& id) { return recording_canvas == id; };
-        recording.frame = [&](const auto& id, const auto& p,
-                              auto time) -> std::optional<lcomp::RecordState> {
-            auto state = encoding.valid() ? encoding.get() : std::nullopt;
-            if (state && !state->running) {
-                recording_canvas = ldoc::Id::nil();
-                return state;
-            }
-            {
-                std::lock_guard lock(encode_mutex);
-                encode_job = std::packaged_task<std::optional<lcomp::RecordState>()>(
-                    [&, id, picture = p, time] { return recorder.frame(id, picture, time); });
-                encoding = encode_job.get_future();
-            }
-            encode_ready.notify_one();
+        recording.wants = [&](const auto& id) { return recorder.wants(id); };
+        recording.frame = [&](const auto& id, const auto& p, auto time) {
+            auto state = recorder.frame(id, p, time);
+            output_running = recorder.running();
             return state;
         };
         lcomp::ProjectorHooks projectors;

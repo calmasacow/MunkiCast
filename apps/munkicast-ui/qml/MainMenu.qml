@@ -88,6 +88,8 @@ Controls.MenuBar {
         property string keys: ""
         /// False on a page with no use for it, which takes it off the menu altogether.
         property bool shown: !entry.subMenu || entry.subMenu.shown !== false
+        /// One that a Mac shows in the menu named after the application instead of here.
+        property bool inAppMenu: false
         visible: entry.shown
         implicitHeight: entry.shown ? 28 : 0
         font.pixelSize: 12
@@ -117,7 +119,97 @@ Controls.MenuBar {
         }
     }
     component Menu: Controls.Menu {
+        id: menu
         property bool shown: true
+
+        // On a Mac these are the system's own menus, and Qt (6.12) gives those every row, `visible`
+        // or not, and leaves one that is added later without its name, tick and state. So there a
+        // row that is not for this page is taken out and put back when it is. Everywhere else
+        // `rows` stays null and nothing below does anything.
+        /// Every row there is, whether or not it is in the menu now.
+        property var rows: null
+        /// Those that belong in it now, with no two lines together and none at either end.
+        readonly property var fitting: {
+            const out = [];
+            let rule = null;
+            for (const row of menu.rows || []) {
+                if (!row || !row.shown || row.inAppMenu)
+                    continue;
+                if (row.isRule) {
+                    rule = out.length > 0 ? row : null;
+                    continue;
+                }
+                if (rule)
+                    out.push(rule);
+                rule = null;
+                out.push(row);
+            }
+            return out;
+        }
+        // Later, because a row can be what changes the page, and all of them change at once.
+        onFittingChanged: if (menu.rows) Qt.callLater(menu.settle)
+        /// Stands in a menu that would be empty, which the system would not fill again.
+        property Item none: null
+        property Component noneRow: Entry { enabled: false; text: qsTr("None") }
+        Component.onCompleted: {
+            if (Qt.platform.pluginName !== "cocoa")
+                return;
+            menu.none = menu.noneRow.createObject(null);
+            const all = [];
+            for (let i = 0; i < menu.count; ++i)
+                all.push(menu.itemAt(i));
+            menu.rows = all;
+        }
+        /// Add a row, at the end when `index` is -1.
+        function put(index, item) {
+            if (!menu.rows) {
+                menu.insertItem(index, item);
+                return;
+            }
+            const all = menu.rows.slice();
+            all.splice(index < 0 ? all.length : index, 0, item);
+            menu.rows = all;
+        }
+        function drop(item) {
+            if (menu.rows)
+                menu.rows = menu.rows.filter(row => row !== item);
+            menu.removeItem(item);
+        }
+        function indexOfRow(item) {
+            for (let i = 0; i < menu.count; ++i)
+                if (menu.itemAt(i) === item)
+                    return i;
+            return -1;
+        }
+        /// Make what is in the menu what fits in it.
+        function settle() {
+            if (!menu.rows)
+                return;
+            const want = menu.fitting.length > 0 ? menu.fitting : [menu.none];
+            const now = [];
+            for (let i = 0; i < menu.count; ++i)
+                if (!menu.itemAt(i).inAppMenu)
+                    now.push(menu.itemAt(i));
+            if (now.length === want.length && now.every((row, i) => row === want[i]))
+                return;
+            // All of them again, from the top, each before a spare one that goes in first. Qt puts a
+            // row that has none after it, or only a Copy or a Paste, after what the system adds to
+            // an Edit menu.
+            const spare = menu.noneRow.createObject(null);
+            menu.insertItem(0, spare);
+            for (const row of now)
+                menu.takeItem(menu.indexOfRow(row));
+            for (const row of want) {
+                // One without rows as it goes in would stay without.
+                if (row.subMenu)
+                    row.subMenu.settle();
+                menu.insertItem(menu.indexOfRow(spare), row);
+            }
+            // Which also makes Qt tell the system the names, ticks and states of the rest.
+            menu.takeItem(menu.indexOfRow(spare));
+            spare.destroy();
+        }
+
         implicitWidth: 264
         padding: 4
         delegate: Entry {}
@@ -151,6 +243,7 @@ Controls.MenuBar {
     component Pending: Entry { enabled: false }
     component Divider: Controls.MenuSeparator {
         property bool shown: true
+        readonly property bool isRule: true
         visible: shown
         height: shown ? implicitHeight : 0
         contentItem: Rectangle { implicitHeight: 1; color: Theme.c.border }
@@ -193,8 +286,8 @@ Controls.MenuBar {
                     enabled: shown
                     onTriggered: Document.openProject(modelData.path)
                 }
-                onObjectAdded: (index, object) => recentMenu.insertItem(recentMenu.count, object)
-                onObjectRemoved: (index, object) => recentMenu.removeItem(object)
+                onObjectAdded: (index, object) => recentMenu.put(-1, object)
+                onObjectRemoved: (index, object) => recentMenu.drop(object)
             }
         }
         Divider {}
@@ -223,6 +316,7 @@ Controls.MenuBar {
         }
         Divider {}
         Entry {
+            inAppMenu: true
             text: qsTr("Exit")
             onTriggered: {
                 Document.save();
@@ -284,7 +378,7 @@ Controls.MenuBar {
         Pending { shown: bar.showPage; text: qsTr("Copy Filters") }
         Pending { shown: bar.showPage; text: qsTr("Paste Filters") }
         Divider {}
-        Entry { objectName: "menuPreferences"; text: qsTr("Preferences…"); onTriggered: preferences.open() }
+        Entry { objectName: "menuPreferences"; inAppMenu: true; text: qsTr("Preferences…"); onTriggered: preferences.open() }
         Divider { shown: bar.showPage }
         Menu {
             title: qsTr("Transform")
@@ -359,8 +453,8 @@ Controls.MenuBar {
                         Qt.callLater(() => Workspace.closePanel(id));
                 }
             }
-            onObjectAdded: (index, object) => panels.insertItem(index, object)
-            onObjectRemoved: (index, object) => panels.removeItem(object)
+            onObjectAdded: (index, object) => panels.put(index, object)
+            onObjectRemoved: (index, object) => panels.drop(object)
         }
         Pending { shown: bar.page === "Encode"; text: qsTr("This page has no panels to arrange") }
         Divider { shown: bar.showPage }
@@ -378,8 +472,8 @@ Controls.MenuBar {
                     checked: Workspace.revision >= 0 && Workspace.layoutHasPanel(modelData)
                     onTriggered: checked ? bar.showPanel(modelData) : Workspace.closePanel(modelData)
                 }
-                onObjectAdded: (index, object) => extraCanvases.insertItem(index, object)
-                onObjectRemoved: (index, object) => extraCanvases.removeItem(object)
+                onObjectAdded: (index, object) => extraCanvases.put(index, object)
+                onObjectRemoved: (index, object) => extraCanvases.drop(object)
             }
         }
         Menu {
@@ -396,8 +490,8 @@ Controls.MenuBar {
                     checked: Workspace.revision >= 0 && Workspace.layoutHasPanel(modelData.id)
                     onTriggered: checked ? bar.showPanel(modelData.id) : Workspace.closePanel(modelData.id)
                 }
-                onObjectAdded: (index, object) => browserMenu.insertItem(index, object)
-                onObjectRemoved: (index, object) => browserMenu.removeItem(object)
+                onObjectAdded: (index, object) => browserMenu.put(index, object)
+                onObjectRemoved: (index, object) => browserMenu.drop(object)
             }
         }
         Entry {
@@ -528,7 +622,7 @@ Controls.MenuBar {
             Instantiator {
                 model: page.modelData.rows
                 delegate: PageRow { required property var modelData; row: modelData }
-                onObjectAdded: (index, object) => page.insertItem(index, object.made)
+                onObjectAdded: (index, object) => page.put(index, object.made)
             }
         }
         onObjectAdded: (index, object) => bar.insertMenu(4 + index, object)
@@ -638,8 +732,8 @@ Controls.MenuBar {
                 enabled: shown
                 onTriggered: Document.openCollection(modelData.path)
             }
-            onObjectAdded: (index, object) => collectionList.insertItem(collectionList.count, object)
-            onObjectRemoved: (index, object) => collectionList.removeItem(object)
+            onObjectAdded: (index, object) => collectionList.put(-1, object)
+            onObjectRemoved: (index, object) => collectionList.drop(object)
         }
     }
     Menu {
@@ -673,6 +767,6 @@ Controls.MenuBar {
         Divider {}
         Pending { text: qsTr("What's New") }
         Pending { text: qsTr("Release Notes") }
-        Entry { text: qsTr("About"); onTriggered: bar.mainWindow.report(qsTr("MunkiCast 0.0.1 - GPL-3.0-or-later. Disabled menu items are not implemented yet.")) }
+        Entry { inAppMenu: true; text: qsTr("About"); onTriggered: bar.mainWindow.report(qsTr("MunkiCast 0.0.1 - GPL-3.0-or-later. Disabled menu items are not implemented yet.")) }
     }
 }

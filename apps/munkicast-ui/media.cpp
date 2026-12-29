@@ -83,7 +83,7 @@ QStringList on_card(const QString& encoder, const char* preset, const char* cons
     if (encoder.endsWith(QLatin1String("_nvenc")))
         return {"-c:v", encoder, "-preset", preset, "-rc", "vbr", "-cq", constant};
     if (encoder.endsWith(QLatin1String("_qsv")))
-        return {"-c:v", encoder, "-global_quality", constant};
+        return {"-c:v", encoder, "-global_quality:v", constant};
     return {"-c:v", encoder, "-q:v", apple};
 }
 

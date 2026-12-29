@@ -1210,6 +1210,42 @@ int check_edit_page(QQmlEngine& engine, QQuickWindow& window, const QString& sho
                    .entryList({QStringLiteral("*.part*")}, QDir::Files)
                    .isEmpty(),
                "and nothing left lying about");
+        // Everything the dialog offers has to work here, or it should not have been offered.
+        for (int i = 0; i < 200 && !document->encodersKnown(); ++i) {
+            (void)document->encoders();
+            hands.wait(50);
+        }
+        for (const QString& format : {QStringLiteral("h264"), QStringLiteral("h265")})
+            for (const QVariant& row : document->exportEncoders(format)) {
+                const QString with = row.toMap().value(QStringLiteral("id")).toString();
+                edit->deliver({{QStringLiteral("name"), QStringLiteral("with ") + format + with},
+                               {QStringLiteral("format"), format},
+                               {QStringLiteral("height"), 360},
+                               {QStringLiteral("encoder"), with}});
+                hands.until(
+                    [&] {
+                        const QString s = state().value(QStringLiteral("state")).toString();
+                        return s != QLatin1String("Running") && s != QLatin1String("Queued");
+                    },
+                    60000);
+                const QString made = state().value(QStringLiteral("destination")).toString();
+                QProcess whole;
+                whole.start(QStringLiteral("ffprobe"),
+                            {"-v", "error", "-count_frames", "-show_entries",
+                             "stream=codec_type,nb_read_frames,duration,bit_rate", "-of",
+                             "compact=p=0", made});
+                whole.waitForFinished(30000);
+                const QString inside = QString::fromUtf8(whole.readAllStandardOutput()).simplified();
+                const bool good =
+                    state().value(QStringLiteral("state")).toString() == QLatin1String("Done") &&
+                    inside.contains(QStringLiteral("nb_read_frames=%1").arg(frames));
+                std::fprintf(stderr, "    %s with %s: %lld KB %s %s\n", qPrintable(format),
+                             qPrintable(row.toMap().value(QStringLiteral("title")).toString()),
+                             static_cast<long long>(QFileInfo(made).size() / 1024),
+                             qPrintable(inside),
+                             qPrintable(state().value(QStringLiteral("error")).toString()));
+                report(good, "an export with every encoder offered holds every frame");
+            }
         // One that is stopped leaves nothing.
         const QString id = edit->deliver({{QStringLiteral("name"), QStringLiteral("stopped")},
                                           {QStringLiteral("format"), QStringLiteral("prores")}});

@@ -1259,7 +1259,8 @@ struct Apply {
             return std::unexpected(std::format("there is no audio encode {} to send",
                                                c.value.audio_encode->to_string()));
         if (c.value.enabled && c.value.destination.url.empty() &&
-            c.value.destination.kind != DestinationKind::Replay)
+            c.value.destination.kind != DestinationKind::Replay &&
+            c.value.destination.kind != DestinationKind::File)
             return std::unexpected("an output cannot be enabled with nowhere to send to");
         Applied out{SetOutput{*it}, describe(c)};
         *it = c.value;

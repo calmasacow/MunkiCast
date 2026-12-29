@@ -21,7 +21,7 @@ import MunkiCast
 
 Item {
     id: panel
-    StripMenu { id: canvasAddMenu; parent: panel.Window.contentItem; z: 100 }
+    NewCanvasDialog { id: newCanvas; parent: panel.Window.contentItem }
 
     // Reparented to the window, like every other dialog in the shell.
     CanvasManagerDialog {
@@ -29,6 +29,7 @@ Item {
 
         objectName: "canvasManagerDialog"
         parent: panel.Window.contentItem
+        onAddRequested: newCanvas.open()
     }
 
     Flickable {
@@ -106,7 +107,7 @@ Item {
 
                         Text {
                             width: parent.width
-                            text: row.pixelWidth + "x" + row.pixelHeight + " · " + row.fps.toFixed(2)
+                            text: row.pixelWidth + "x" + row.pixelHeight + " · " + Number(row.fps.toFixed(3))
                                   + " fps · " + row.sceneCount
                                   + (row.sceneCount === 1 ? qsTr(" scene") : qsTr(" scenes"))
                             font.pixelSize: 9
@@ -204,13 +205,10 @@ Item {
             spacing: 4
 
             ToolButton {
+                objectName: "addCanvas"
                 label: "+"
                 tip: qsTr("Add a canvas")
-                onClicked: canvasAddMenu.popup(mapToItem(canvasAddMenu, 0, 0).x,
-                    mapToItem(canvasAddMenu, 0, 0).y, [
-                        {text: qsTr("Horizontal 16:9"), action: () => Document.addCanvas(qsTr("Canvas"), false)},
-                        {text: qsTr("Vertical 9:16"), action: () => Document.addCanvas(qsTr("Vertical"), true)}
-                    ])
+                onClicked: newCanvas.open()
             }
 
             ToolButton {

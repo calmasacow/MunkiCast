@@ -86,8 +86,7 @@ Item {
                     // the row's centre line. Column widths are fixed fractions so the three text
                     // columns line up across rows whatever the names are.
                     readonly property int gutter: 8
-                    readonly property bool armable: output.destinationKind !== "file"
-                                                    && output.destinationKind !== "replay"
+                    readonly property bool armable: output.destinationKind !== "replay"
 
                     Rectangle {
                         anchors.fill: parent
@@ -196,9 +195,9 @@ Item {
                         }
                     }
 
-                    // Same toggle as the Encoder Flow node. Recording and Backtrack have no arm
-                    // state here (their switches are the toolbar's Record and Replay), so the
-                    // slot stays reserved to keep the columns aligned.
+                    // Same toggle as the Encoder Flow node. Backtrack has no arm state here (its
+                    // switch is the toolbar's Replay), so the slot stays reserved to keep the
+                    // columns aligned.
                     ArmSwitch {
                         id: arm
                         objectName: "outputArmSwitch"

@@ -145,11 +145,11 @@ Item {
                 NumberField { width: (parent.width - 16) / 2; labelWidth: 110; label: qsTr("Canvas width"); decimals: 0; minimum: 1; maximum: 8192; value: dialog.canvasWidth; onCommitted: v => dialog.canvasWidth = v }
                 NumberField { width: (parent.width - 16) / 2; labelWidth: 110; label: qsTr("Canvas height"); decimals: 0; minimum: 1; maximum: 8192; value: dialog.canvasHeight; onCommitted: v => dialog.canvasHeight = v }
             }
-            Row {
+            CanvasRateField {
                 visible: dialog.isImport && dialog.format === "OBS JSON"
-                width: parent.width; spacing: 16
-                NumberField { width: (parent.width - 16) / 2; labelWidth: 110; label: qsTr("FPS numerator"); decimals: 0; minimum: 1; maximum: 240000; value: dialog.fpsNum; onCommitted: v => dialog.fpsNum = v }
-                NumberField { width: (parent.width - 16) / 2; labelWidth: 110; label: qsTr("FPS denominator"); decimals: 0; minimum: 1; maximum: 10000; value: dialog.fpsDen; onCommitted: v => dialog.fpsDen = v }
+                width: (parent.width - 16) / 2; labelWidth: 110; label: qsTr("Frame rate")
+                fps: dialog.fpsNum / dialog.fpsDen
+                onPicked: (num, den) => { dialog.fpsNum = num; dialog.fpsDen = den; }
             }
             Text {
                 visible: dialog.isExport; width: parent.width; wrapMode: Text.Wrap; font.pixelSize: 11; color: Theme.c.textMuted

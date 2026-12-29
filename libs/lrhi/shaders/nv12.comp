@@ -12,6 +12,8 @@ layout(binding = 1) uniform sampler2D src;
 layout(std430, binding = 3) writeonly buffer Dst { uint data[]; };
 // rect: width, height, pitch (bytes per row, both planes), uv_offset (bytes).
 // flags.x: 1 = full range. flags.y: 1 = BT.601, otherwise BT.709.
+// flags.w: 0 = src is already this size, else the filter to resize with: 1 bilinear,
+// 2 bicubic, 3 Lanczos. Only for RGBA8 input.
 // flags.z: 1 = src is premultiplied linear RGBA16F (skip intermediate RGBA8 pass).
 layout(push_constant) uniform Push { ivec4 rect; ivec4 flags; } p;
 
@@ -28,6 +30,36 @@ vec3 fetch_srgb(ivec2 pos) {
     // Quantize to 8-bit sRGB to match the RGBA8 intermediate path bit-for-bit.
     return round(clamp(linear_to_srgb(c), 0.0, 1.0) * 255.0) * (1.0 / 255.0);
 }
+float kernel(float x) {
+    x = abs(x);
+    if (p.flags.w == 1)
+        return max(1.0 - x, 0.0);
+    if (p.flags.w == 2) // The same cubic as swscale's.
+        return x < 1.0 ? (1.4 * x - 2.4) * x * x + 1.0
+             : x < 2.0 ? ((-0.6 * x + 3.0) * x - 4.8) * x + 2.4 : 0.0;
+    const float pi = 3.14159265;
+    return x < 1e-4 ? 1.0 : x < 3.0 ? 3.0 * sin(pi * x) * sin(pi * x / 3.0) / (pi * pi * x * x) : 0.0;
+}
+/// One output pixel. Going smaller, the filter widens to cover every source pixel under it.
+vec3 fetch_scaled(ivec2 pos) {
+    ivec2 size = textureSize(src, 0);
+    vec2 ratio = vec2(size) / vec2(p.rect.xy), wide = max(ratio, vec2(1.0));
+    vec2 at = (vec2(pos) + 0.5) * ratio - 0.5;
+    ivec2 from = ivec2(ceil(at - wide * float(p.flags.w)));
+    ivec2 to = ivec2(floor(at + wide * float(p.flags.w)));
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int y = from.y; y <= to.y; ++y) {
+        float row = kernel((float(y) - at.y) / wide.y);
+        for (int x = from.x; x <= to.x; ++x) {
+            float weight = row * kernel((float(x) - at.x) / wide.x);
+            sum += weight * texelFetch(src, clamp(ivec2(x, y), ivec2(0), size - 1), 0).rgb;
+            total += weight;
+        }
+    }
+    return clamp(sum / total, 0.0, 1.0);
+}
+
 vec3 coeff() { return p.flags.y == 1 ? vec3(0.299, 0.587, 0.114) : vec3(0.2126, 0.7152, 0.0722); }
 float encode_y(float y) { return p.flags.x == 1 ? y * 255.0 : 16.0 + y * 219.0; }
 vec2 encode_uv(vec3 rgb) {
@@ -51,7 +83,8 @@ void main() {
     vec3 px[8];
     for (uint r = 0u; r < 2u; ++r)
         for (uint c = 0u; c < 4u; ++c)
-            px[r * 4u + c] = fetch_srgb(min(ivec2(x0 + c, y0 + r), lim));
+            px[r * 4u + c] = p.flags.w == 0 ? fetch_srgb(min(ivec2(x0 + c, y0 + r), lim))
+                                             : fetch_scaled(min(ivec2(x0 + c, y0 + r), lim));
     vec3 k = coeff();
     for (uint r = 0u; r < 2u && y0 + r < h; ++r)
         data[((y0 + r) * pitch + x0) >> 2] =

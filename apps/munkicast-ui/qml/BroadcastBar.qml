@@ -179,7 +179,7 @@ Item {
             }
         }
 
-        // The Recording node names the bitstreams this action writes.
+        // Starts every armed recorder on the Encoder Flow page.
         ToolButton {
             objectName: "recordButton"
             width: 96
@@ -192,16 +192,14 @@ Item {
             tip: Preview.recording
                  ? qsTr("Stop recording and close %1").arg(Preview.recordingPath)
                  : bar.recordTarget !== ""
-                   ? qsTr("Record to the configured recording folder")
-                   : qsTr("Connect a Recording destination to video and audio encoders")
+                   ? qsTr("Start every armed recorder")
+                   : qsTr("Arm a recorder in Encoder Flow and connect video and audio encoders to it")
             onClicked: {
                 if (Preview.recording) {
                     Preview.stopRecording(bar.recordTarget);
                     return;
                 }
-                const path = Document.recordingPathFor(bar.recordTarget);
-                if (path !== "")
-                    Preview.startRecording(bar.recordTarget, path);
+                Preview.startRecordings(Document.recordingTargets());
             }
         }
 

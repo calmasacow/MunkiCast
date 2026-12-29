@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "mf_d3d11.hpp"
 
+#include "lencode/hardware.hpp"
+
 #include <algorithm>
 #include <strmif.h>
 #include <codecapi.h>
 #include <condition_variable>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
+#include <dxgi1_4.h>
 #include <cstring>
 #include <deque>
 #include <format>
@@ -151,6 +155,7 @@ struct MfD3d11Encoder::Impl {
     ComPtr<ID3D11VideoProcessorEnumerator> processor_types;
     ComPtr<ID3D11VideoProcessor> processor;
     unsigned source_width = 0, source_height = 0;
+    bool shared = true;
 
     struct InputView {
         std::shared_ptr<capture::D3d11Texture> allocation;
@@ -322,75 +327,94 @@ struct MfD3d11Encoder::Impl {
     }
 
     void output(const Output& publish, std::string& error) {
-        for (;;) {
-            MFT_OUTPUT_STREAM_INFO info{};
-            checked(transform->GetOutputStreamInfo(output_id, &info), "query H.264 output buffer");
-            ComPtr<IMFSample> supplied;
-            if (!(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
-                checked(MFCreateSample(&supplied), "allocate H.264 output sample");
-                ComPtr<IMFMediaBuffer> buffer;
-                checked(MFCreateAlignedMemoryBuffer(std::max<DWORD>(info.cbSize, 4096),
-                                                    info.cbAlignment ? info.cbAlignment - 1 : 0,
-                                                    &buffer),
-                        "allocate H.264 output");
-                checked(supplied->AddBuffer(buffer.Get()), "attach H.264 output buffer");
-            }
-            MFT_OUTPUT_DATA_BUFFER result{};
-            result.dwStreamID = output_id;
-            result.pSample = supplied.Get();
-            DWORD status = 0;
-            const auto processed = transform->ProcessOutput(0, 1, &result, &status);
-            if (result.pEvents)
-                result.pEvents->Release();
-            ComPtr<IMFSample> sample;
-            if (result.pSample != supplied.Get())
-                sample.Attach(result.pSample);
-            else
-                sample = supplied;
-            if (processed == MF_E_TRANSFORM_STREAM_CHANGE) {
-                ComPtr<IMFMediaType> type;
-                checked(transform->GetOutputAvailableType(output_id, 0, &type),
-                        "renegotiate H.264 output");
-                checked(transform->SetOutputType(output_id, type.Get(), 0), "set H.264 output");
-                read_header();
-                continue;
-            }
-            if (processed == MF_E_TRANSFORM_NEED_MORE_INPUT)
-                return;
-            checked(processed, "receive hardware H.264 packet");
-            if (!sample)
-                return;
+        MFT_OUTPUT_STREAM_INFO info{};
+        checked(transform->GetOutputStreamInfo(output_id, &info), "query H.264 output buffer");
+        ComPtr<IMFSample> supplied;
+        if (!(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+            checked(MFCreateSample(&supplied), "allocate H.264 output sample");
             ComPtr<IMFMediaBuffer> buffer;
-            checked(sample->ConvertToContiguousBuffer(&buffer), "read H.264 packet");
-            LONGLONG pts = 0, duration = 0;
-            checked(sample->GetSampleTime(&pts), "read H.264 packet timestamp");
-            (void)sample->GetSampleDuration(&duration);
-            if (pts <= last_packet_pts)
-                throw std::runtime_error("Hardware encoder reordered low-latency timestamps");
-            last_packet_pts = pts;
-            UINT64 decode_time = 0;
-            if (SUCCEEDED(sample->GetUINT64(MFSampleExtension_DecodeTimestamp, &decode_time)) &&
-                decode_time != static_cast<UINT64>(pts))
-                throw std::runtime_error("Hardware encoder reordered low-latency video");
-            UINT32 key = 0;
-            (void)sample->GetUINT32(MFSampleExtension_CleanPoint, &key);
-            BYTE* pixels = nullptr;
-            DWORD bytes = 0;
-            checked(buffer->Lock(&pixels, nullptr, &bytes), "lock H.264 packet");
-            bool written = false;
-            try {
-                written =
-                    bytes <= 64 * 1048576 &&
-                    publish({pixels, bytes}, pts * 100, duration * 100, key != 0, sequence, error);
-            } catch (...) {
-                buffer->Unlock();
-                throw;
-            }
-            buffer->Unlock();
-            if (!written)
-                throw std::runtime_error(error.empty() ? "H.264 packet rejected" : error);
+            checked(MFCreateAlignedMemoryBuffer(std::max<DWORD>(info.cbSize, 4096),
+                                                info.cbAlignment ? info.cbAlignment - 1 : 0,
+                                                &buffer),
+                    "allocate H.264 output");
+            checked(supplied->AddBuffer(buffer.Get()), "attach H.264 output buffer");
+        }
+        MFT_OUTPUT_DATA_BUFFER result{};
+        result.dwStreamID = output_id;
+        result.pSample = supplied.Get();
+        DWORD status = 0;
+        const auto processed = transform->ProcessOutput(0, 1, &result, &status);
+        if (result.pEvents)
+            result.pEvents->Release();
+        ComPtr<IMFSample> sample;
+        if (result.pSample != supplied.Get())
+            sample.Attach(result.pSample);
+        else
+            sample = supplied;
+        if (processed == MF_E_TRANSFORM_STREAM_CHANGE) {
+            ComPtr<IMFMediaType> type;
+            checked(transform->GetOutputAvailableType(output_id, 0, &type),
+                    "renegotiate the encoder's output");
+            checked(transform->SetOutputType(output_id, type.Get(), 0),
+                    "confirm the encoder's output");
+            read_header();
+            // An asynchronous MFT signals the pending picture with another output event.
             return;
         }
+        if (processed == MF_E_TRANSFORM_NEED_MORE_INPUT)
+            return;
+        checked(processed, "receive hardware H.264 packet");
+        if (!sample)
+            return;
+        ComPtr<IMFMediaBuffer> buffer;
+        checked(sample->ConvertToContiguousBuffer(&buffer), "read H.264 packet");
+        LONGLONG pts = 0, duration = 0;
+        checked(sample->GetSampleTime(&pts), "read H.264 packet timestamp");
+        (void)sample->GetSampleDuration(&duration);
+        if (pts <= last_packet_pts)
+            throw std::runtime_error("Hardware encoder reordered low-latency timestamps");
+        last_packet_pts = pts;
+        UINT64 decode_time = 0;
+        if (SUCCEEDED(sample->GetUINT64(MFSampleExtension_DecodeTimestamp, &decode_time)) &&
+            decode_time != static_cast<UINT64>(pts))
+            throw std::runtime_error("Hardware encoder reordered low-latency video");
+        UINT32 key = 0;
+        (void)sample->GetUINT32(MFSampleExtension_CleanPoint, &key);
+        BYTE* pixels = nullptr;
+        DWORD bytes = 0;
+        checked(buffer->Lock(&pixels, nullptr, &bytes), "lock H.264 packet");
+        bool written = false;
+        try {
+            // Intel HEVC carries VPS/SPS/PPS in its first Annex-B picture, not a type blob.
+            if (sequence.empty() && key && config.force_tier == "hevc_mf" &&
+                bytes <= 64 * 1048576) {
+                constexpr std::uint8_t prefix[]{0, 0, 1};
+                const auto* end = pixels + bytes;
+                const auto start = [&](const std::uint8_t* from) {
+                    const auto* at = std::search(from, end, prefix, prefix + 3);
+                    return at != end && at > from && at[-1] == 0 ? at - 1 : at;
+                };
+                for (const auto* at = start(pixels); at != end;) {
+                    const auto* nal = at + (at[2] == 1 ? 3 : 4);
+                    const auto* next = start(nal);
+                    if (next - nal >= 2 && (nal[0] >> 1) >= 32 && (nal[0] >> 1) <= 34) {
+                        if (sequence.size() + static_cast<std::size_t>(next - at) > 1048576)
+                            throw std::runtime_error("Oversized HEVC sequence header");
+                        sequence.insert(sequence.end(), at, next);
+                    }
+                    at = next;
+                }
+            }
+            written =
+                bytes <= 64 * 1048576 &&
+                publish({pixels, bytes}, pts * 100, duration * 100, key != 0, sequence, error);
+        } catch (...) {
+            buffer->Unlock();
+            throw;
+        }
+        buffer->Unlock();
+        if (!written)
+            throw std::runtime_error(error.empty() ? "H.264 packet rejected" : error);
     }
 
     bool event(bool wait, const Output& publish, std::string& error) {
@@ -477,13 +501,17 @@ const std::string& MfD3d11Encoder::name() const {
     return impl_->encoder_name;
 }
 
+bool MfD3d11Encoder::shares_device() const {
+    return impl_->shared;
+}
+
 std::span<const std::uint8_t> MfD3d11Encoder::header() const {
     return impl_->sequence;
 }
 
 std::unique_ptr<MfD3d11Encoder> MfD3d11Encoder::open(const RuntimeConfig& config,
                                                      std::string& error) {
-    if (!config.d3d11_device || !config.custom_options.empty() || !config.width || !config.height ||
+    if ((!config.d3d11_device && config.device.empty()) || !config.custom_options.empty() || !config.width || !config.height ||
         config.width > 8192 || config.height > 8192 || config.width % 2 || config.height % 2 ||
         config.fps_num <= 0 || config.fps_den <= 0 || config.bitrate <= 0 ||
         config.bitrate > UINT32_MAX)
@@ -506,14 +534,48 @@ std::unique_ptr<MfD3d11Encoder> MfD3d11Encoder::open(const RuntimeConfig& config
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         DXGI_ADAPTER_DESC adapter_desc{};
-        checked(config.d3d11_device->QueryInterface(IID_PPV_ARGS(&dxgi)), "query encoder GPU");
-        checked(dxgi->GetAdapter(&adapter), "query encoder adapter");
-        checked(adapter->GetDesc(&adapter_desc), "query encoder adapter identity");
+        ComPtr<ID3D11Device> device = config.d3d11_device;
+        if (device) {
+            checked(device.As(&dxgi), "query encoder GPU");
+            checked(dxgi->GetAdapter(&adapter), "query encoder adapter");
+            checked(adapter->GetDesc(&adapter_desc), "query encoder adapter identity");
+        }
+        bool shared = true;
+        if (!config.device.empty()) {
+            const auto cards = gpus();
+            const auto card = std::ranges::find(cards, config.device, &Gpu::address);
+            if (card == cards.end())
+                throw std::runtime_error("this computer has no graphics card " + config.device);
+            std::int64_t ours = 0;
+            std::memcpy(&ours, &adapter_desc.AdapterLuid, sizeof(ours));
+            if (!device || ours != card->luid) {
+                shared = false;
+                std::memcpy(&adapter_desc.AdapterLuid, &card->luid, sizeof(card->luid));
+                ComPtr<IDXGIFactory4> factory;
+                checked(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "list graphics cards");
+                adapter.Reset();
+                checked(factory->EnumAdapterByLuid(adapter_desc.AdapterLuid, IID_PPV_ARGS(&adapter)),
+                        "find the graphics card");
+                ComPtr<ID3D11DeviceContext> immediate;
+                device.Reset();
+                checked(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                          D3D11_CREATE_DEVICE_VIDEO_SUPPORT |
+                                              D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                          nullptr, 0, D3D11_SDK_VERSION, &device, nullptr,
+                                          &immediate),
+                        "open the graphics card");
+                ComPtr<ID3D11Multithread> threads;
+                checked(immediate.As(&threads), "share the graphics card between threads");
+                threads->SetMultithreadProtected(TRUE);
+            }
+        }
+        const bool hevc = config.force_tier == "hevc_mf";
+        const GUID format = hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
         UINT64 luid = 0;
         std::memcpy(&luid, &adapter_desc.AdapterLuid, sizeof(luid));
         checked(attributes->SetUINT64(MFT_ENUM_ADAPTER_LUID, luid), "select encoder adapter");
         MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
-        MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
+        MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, format};
         checked(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER,
                          MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &input, &output,
                          attributes.Get(), &raw, &count),
@@ -527,16 +589,21 @@ std::unique_ptr<MfD3d11Encoder> MfD3d11Encoder::open(const RuntimeConfig& config
         }
         CoTaskMemFree(raw);
         raw = nullptr;
+        if (encoders.empty())
+            error = "this graphics card has no such encoder";
         for (const auto& activation : encoders)
             try {
                 auto impl = std::make_unique<Impl>();
                 impl->config = config;
-                impl->device = config.d3d11_device;
+                impl->device = device;
+                impl->shared = shared;
                 impl->device->GetImmediateContext(&impl->context);
                 checked(impl->device.As(&impl->video_device), "open GPU video processing device");
                 checked(impl->context.As(&impl->video_context),
                         "open GPU video processing context");
-                impl->configure_processor(config.source_width, config.source_height);
+                // Frames from another card arrive as NV12 already.
+                if (shared)
+                    impl->configure_processor(config.source_width, config.source_height);
                 impl->activation = activation;
                 checked(activation->ActivateObject(IID_PPV_ARGS(&impl->transform)),
                         "activate GPU encoder");
@@ -571,7 +638,7 @@ std::unique_ptr<MfD3d11Encoder> MfD3d11Encoder::open(const RuntimeConfig& config
                 ComPtr<IMFMediaType> type;
                 checked(MFCreateMediaType(&type), "create H.264 type");
                 checked(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video), "set H.264 media type");
-                checked(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264), "set H.264 format");
+                checked(type->SetGUID(MF_MT_SUBTYPE, format), "set video format");
                 checked(
                     MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, config.width, config.height),
                     "set H.264 size");
@@ -584,8 +651,10 @@ std::unique_ptr<MfD3d11Encoder> MfD3d11Encoder::open(const RuntimeConfig& config
                         "set H.264 bitrate");
                 checked(type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive),
                         "set progressive video");
-                checked(type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High),
-                        "set H.264 profile");
+                checked(type->SetUINT32(MF_MT_MPEG2_PROFILE,
+                                        hevc ? static_cast<UINT32>(eAVEncH265VProfile_Main_420_8)
+                                             : static_cast<UINT32>(eAVEncH264VProfile_High)),
+                        "set video profile");
                 checked(type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709),
                         "set H.264 matrix");
                 checked(type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235),
@@ -596,8 +665,13 @@ std::unique_ptr<MfD3d11Encoder> MfD3d11Encoder::open(const RuntimeConfig& config
                         "set H.264 transfer");
                 checked(impl->transform->SetOutputType(impl->output_id, type.Get(), 0),
                         "negotiate H.264 output");
-                checked(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12), "set native NV12 format");
-                checked(impl->transform->SetInputType(impl->input_id, type.Get(), 0),
+                // A copy: Intel's encoder keeps the output type it was given, not what it said.
+                ComPtr<IMFMediaType> picture;
+                checked(MFCreateMediaType(&picture), "create NV12 type");
+                checked(type->CopyAllItems(picture.Get()), "copy the video type");
+                checked(picture->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12),
+                        "set native NV12 format");
+                checked(impl->transform->SetInputType(impl->input_id, picture.Get(), 0),
                         "negotiate NV12 input");
                 codec_value(impl->codec.Get(), CODECAPI_AVEncCommonRateControlMode,
                             config.video_options.contains("rate_control") &&

@@ -37,10 +37,6 @@ struct ProbeInfo {
 /// Safe to call from any thread concurrently.
 [[nodiscard]] ProbeInfo probe(const std::string& path);
 
-/// Whether this machine can encode with one of FFmpeg's encoders: it is opened, so an encoder
-/// that is built in but has no card or driver behind it is not one. Takes up to a second.
-[[nodiscard]] bool encodes(const std::string& encoder);
-
 /// Decode a file's primary audio stream into a peak envelope of `rate` buckets per second (0..1).
 /// Optionally writes the container duration in seconds to `seconds_out`. Stops early when
 /// `stop` becomes true. Safe to call from any thread concurrently.

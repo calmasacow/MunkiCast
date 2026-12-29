@@ -171,9 +171,15 @@ int main(int argc, char** argv) {
     // before QCommandLineParser gets a look at argv. QApplication, rather than QGuiApplication,
     // because the colour field opens QColorDialog and a widget dialog needs it.
     bool check = false;
-    for (int i = 1; i < argc; ++i)
+    bool offscreen = true;
+    for (int i = 1; i < argc; ++i) {
         check = check || std::string_view{argv[i]} == "--check";
-    insist_on_wayland(check);
+#ifdef __APPLE__
+        // Only the real platform has the menu bar this one reads, so its window is seen.
+        offscreen = offscreen && std::string_view{argv[i]} != "--check-menus";
+#endif
+    }
+    insist_on_wayland(check && offscreen);
     // The renderer composites in Vulkan; Qt's Linux default is OpenGL, which the project avoids.
     if (!check)
 #ifdef __APPLE__
@@ -263,6 +269,11 @@ int main(int argc, char** argv) {
     const QCommandLineOption panels_check_opt{QStringLiteral("check-panels"),
         QStringLiteral("With --check, exercise panel loading and collection switches.")};
     parser.addOption(panels_check_opt);
+#ifdef __APPLE__
+    const QCommandLineOption menus_check_opt{QStringLiteral("check-menus"),
+        QStringLiteral("With --check, compare the system menu bar with the menus. Opens a window.")};
+    parser.addOption(menus_check_opt);
+#endif
     parser.addOption(studio_check_opt);
     parser.addOption(replay_check_opt);
     parser.addOption(browser_check_opt);
@@ -532,6 +543,12 @@ int main(int argc, char** argv) {
         report(window != nullptr, "the root object is a window");
         if (!window)
             return 1;
+#ifdef __APPLE__
+        if (parser.isSet(menus_check_opt)) {
+            munkicast::ui::check_native_menus(window, workspace, document, report);
+            return rc;
+        }
+#endif
         report(QGuiApplication::platformName() == QLatin1String("offscreen"),
                "--check runs on the offscreen platform, so nothing reaches a display");
 
@@ -3027,6 +3044,12 @@ int main(int argc, char** argv) {
         munkicast::ui::check_pages(window, workspace, document, *preferences,
                                    parser.isSet(shot_opt) ? parser.value(shot_opt) : QString{},
                                    settle, report);
+        munkicast::ui::check_new_canvas(window, workspace, document,
+                                        parser.isSet(shot_opt) ? parser.value(shot_opt) : QString{},
+                                        pump, report);
+        munkicast::ui::check_recorders(window, workspace, document, preview,
+                                       parser.isSet(shot_opt) ? parser.value(shot_opt) : QString{},
+                                       pump, report);
 
         const QImage resting = grab();
         report(!resting.isNull() && resting.width() > 0, "the window renders a frame at rest");
@@ -3532,6 +3555,13 @@ int main(int argc, char** argv) {
                                    QStringLiteral("%1x%2").arg(was.width()).arg(was.height()),
                            "a canvas picked on the encoder flow shows its properties");
                     if (size && rate) {
+                        const auto rates = rate->property("choices").toStringList();
+                        const auto rate_names = rate->property("choiceLabels").toMap();
+                        report(rates.size() >= 8 && std::ranges::none_of(rates, [&](const QString& r) {
+                                   return rate_names[r].toString().isEmpty() ||
+                                          rate_names[r].toString().contains(QLatin1Char('/'));
+                               }) && rate_names["60000/1001"].toString() == QLatin1String("59.94"),
+                               "frame rates go by their usual names, never as fractions");
                         // Every kind of node: the fields share one left edge, and so does what has
                         // no label.
                         const auto lined_up = [&](const QString& kind, const QString& id) {
@@ -3604,7 +3634,11 @@ int main(int argc, char** argv) {
                     // SVT-AV1 comes last of what is asked about, and is in every FFmpeg we build with.
                     while (!offers("svt-av1") && waited.elapsed() < 15000)
                         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
-                    report(offers("x264") && !offers("vaapi") && document.encoders().size() < document.codecs().size(),
+                    report(offers("x264") && std::ranges::all_of(document.encoders(), [&](const QVariant& e) {
+                               const auto m = e.toMap();
+                               return document.encoderFor(m["codec"].toString(), m["implementation"].toString(),
+                                                          m["device"].toString()) == m["id"];
+                           }),
                            "only encoders that open on this computer are offered");
                     for (const QVariant& e : document.encoders())
                         std::fprintf(stderr, "       %s\n", qPrintable(e.toMap().value("title").toString()));
@@ -3781,8 +3815,10 @@ int main(int argc, char** argv) {
                     const auto switches = collect(cards.front(), "encodeArmingSwitch");
                     const bool streaming = output.destination.kind != ldoc::DestinationKind::File &&
                                            output.destination.kind != ldoc::DestinationKind::Replay;
-                    report(switches.size() == 1 && switches.front()->isVisible() == streaming,
-                           "only streaming destinations show an arming switch");
+                    report(switches.size() == 1 &&
+                               switches.front()->isVisible() ==
+                                   (output.destination.kind != ldoc::DestinationKind::Replay),
+                           "destinations and recorders show an arming switch");
                     if (!streaming || switches.empty()) continue;
                     const bool needsUrl = output.destination.url.empty();
                     if (needsUrl) {
@@ -8080,7 +8116,7 @@ int main(int argc, char** argv) {
                 const auto statsMatch = [&] {
                     const auto measured = preview.renderStats(canvasId);
                     return measured.value("fps").toDouble() == 30.0 &&
-                           target->property("value").toString() == "30.0" &&
+                           target->property("value").toString() == "30" &&
                            renderedFrames->property("value").toULongLong() == measured.value("frames").toULongLong() &&
                            measured.value("frames").toULongLong() > 0 &&
                            duration->property("value").toString() ==
@@ -8104,7 +8140,7 @@ int main(int argc, char** argv) {
                 report(renderedFrames->property("value").toString() == "0" &&
                            missed->property("value").toString() == "0 (0.0%)" &&
                            duration->property("value").toString() == "0.00 ms" &&
-                           target->property("value").toString() == "30.0",
+                           target->property("value").toString() == "30",
                        "Broadcast Stats reset immediately displays zeros and keeps canvas target FPS");
                 document.undo();
                 settle();
@@ -8324,12 +8360,11 @@ int main(int argc, char** argv) {
                    "the redundant outputs manager is removed");
             {
                 const auto arms = collect(window->contentItem(), QStringLiteral("outputArmSwitch"));
-                int streaming = 0, shown = 0;
+                int switches = 0, shown = 0;
                 for (const auto& o : document.projectForBindings().outputs)
-                    streaming += o.destination.kind != ldoc::DestinationKind::File &&
-                                 o.destination.kind != ldoc::DestinationKind::Replay;
+                    switches += o.destination.kind != ldoc::DestinationKind::Replay;
                 for (auto* a : arms) shown += a->isVisible();
-                report(shown == streaming, "only streaming destinations show an arm toggle");
+                report(shown == switches, "destinations and recorders show an arm toggle there too");
                 for (auto* icon : icons)
                     report(icon->width() <= icon->parentItem()->width() && icon->x() >= 0,
                            "the destination icon sits inside its row");
@@ -9537,6 +9572,13 @@ int main(int argc, char** argv) {
         {
             const int encodes_before = document.encodeCount();
             document.addEncode();
+            document.addDestination();
+            {
+                const auto& made = document.projectForBindings();
+                const auto id = [](const ldoc::Id& i) { return QString::fromStdString(i.to_string()); };
+                document.setEncodeCanvas(id(made.encodes.back().id), document.currentCanvas());
+                document.setOutputEncode(id(made.outputs.back().id), id(made.encodes.back().id));
+            }
             settle();
             const auto fixtureOutputId = QString::fromStdString(
                 document.projectForBindings().outputs.back().id.to_string());

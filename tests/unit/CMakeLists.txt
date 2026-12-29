@@ -75,6 +75,10 @@ if(APPLE)
         "LINKER:-sectcreate,__TEXT,__info_plist,${PROJECT_SOURCE_DIR}/cmake/CaptureMacOS.plist")
     set_tests_properties(test_macos_media PROPERTIES ENVIRONMENT
         "QT_QPA_PLATFORM=offscreen;QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
+    munkicast_unit_test(test_outputs munkicast::lcomp munkicast::lencode PkgConfig::MACOS_TEST_FFMPEG)
+    target_compile_definitions(test_outputs PRIVATE MUNKICAST_RENDER="$<TARGET_FILE:munkicast-render>")
+    add_dependencies(test_outputs munkicast-render)
+    set_tests_properties(test_outputs PROPERTIES SKIP_RETURN_CODE 77)
     munkicast_unit_test(test_composite munkicast::lcomp)
     target_compile_definitions(test_composite PRIVATE
         MUNKICAST_IMAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/images")
@@ -124,6 +128,10 @@ target_compile_definitions(test_preview PRIVATE
     MUNKICAST_IMAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/images")
 add_dependencies(test_preview munkicast-render vst_fixture)
 set_tests_properties(test_preview PROPERTIES ENVIRONMENT "MUNKICAST_RENDER_BACKEND=cpu")
+munkicast_unit_test(test_outputs         munkicast::lcomp munkicast::lencode PkgConfig::RECORD_TEST_FFMPEG)
+target_compile_definitions(test_outputs PRIVATE MUNKICAST_RENDER="$<TARGET_FILE:munkicast-render>")
+add_dependencies(test_outputs munkicast-render)
+set_tests_properties(test_outputs PROPERTIES SKIP_RETURN_CODE 77)
 munkicast_unit_test(test_gpu_composite munkicast::lrhi munkicast::lencode PkgConfig::RECORD_TEST_FFMPEG)
 target_compile_definitions(test_gpu_composite PRIVATE
     MUNKICAST_IMAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/images")

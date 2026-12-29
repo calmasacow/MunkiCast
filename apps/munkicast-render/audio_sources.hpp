@@ -17,6 +17,14 @@
 #include <utility>
 
 class AudioSources {
+  public:
+    /// One bus as one encoder hears it, and what that encoder has not taken yet.
+    struct Tap {
+        ldoc::Id bus = ldoc::Id::nil();
+        std::vector<float> samples;
+    };
+
+  private:
     static bool capture_video(const ldoc::Source& source) {
         return source.type == "source.v4l2"
 #ifdef _WIN32
@@ -154,9 +162,7 @@ class AudioSources {
     std::vector<ldoc::Bus> buses_;
     std::string monitor_output_ = "none";
     std::map<ldoc::Id, lcomp::AudioLevel> bus_levels_;
-    /// Which bus the encoder is following, and what it has not drained yet.
-    ldoc::Id tapped_ = ldoc::Id::nil();
-    std::vector<float> tap_;
+    std::vector<std::weak_ptr<Tap>> taps_;
     std::jthread mixer_{[this](std::stop_token stop) { mix(stop); }};
 
     static float gain(double db) {
@@ -364,22 +370,26 @@ class AudioSources {
             {
                 std::lock_guard lock(mu_);
                 bus_levels_ = std::move(levels);
-                // Keep the finished mix of whichever bus is being recorded. Taken here, after
+                // Keep the finished mix of whichever buses are being recorded. Taken here, after
                 // inserts, fader, pan and delay, because that is what the operator hears and
                 // so is what the file has to carry.
-                if (!tapped_.is_nil()) {
-                    const auto it = mixed.find(tapped_);
-                    if (it != mixed.end()) {
-                        tap_.insert(tap_.end(), it->second.begin(), it->second.end());
+                std::erase_if(taps_, [&](const auto& held) {
+                    const auto tap = held.lock();
+                    if (!tap)
+                        return true;
+                    if (const auto it = mixed.find(tap->bus); it != mixed.end()) {
+                        auto& samples = tap->samples;
+                        samples.insert(samples.end(), it->second.begin(), it->second.end());
                         // A second of slack. If the encoder has not drained by then it is not
                         // keeping up, and holding more would only delay saying so.
                         constexpr std::size_t kMaxTap = 48000 * 2;
-                        if (tap_.size() > kMaxTap)
-                            tap_.erase(tap_.begin(),
-                                       tap_.begin() +
-                                           static_cast<std::ptrdiff_t>(tap_.size() - kMaxTap));
+                        if (samples.size() > kMaxTap)
+                            samples.erase(samples.begin(),
+                                          samples.begin() + static_cast<std::ptrdiff_t>(
+                                                                samples.size() - kMaxTap));
                     }
-                }
+                    return false;
+                });
             }
             if (monitor_output != opened_output) {
                 monitor.reset();
@@ -455,22 +465,26 @@ class AudioSources {
             }
     }
 
-    /// Follow one bus for the encoder, or none when the id is nil. Switching buses drops
-    /// whatever was held: a file that spliced two different mixes together would be worse
-    /// than one that is a few milliseconds short.
-    void tap(const ldoc::Id& bus) {
+    /// Follow one bus for one encoder, for as long as what is returned is kept.
+    std::shared_ptr<Tap> tap(const ldoc::Id& bus) {
+        auto tap = std::make_shared<Tap>();
+        tap->bus = bus;
         std::lock_guard lock(mu_);
-        if (tapped_ == bus)
-            return;
-        tapped_ = bus;
-        tap_.clear();
+        taps_.push_back(tap);
+        return tap;
     }
 
-    /// Everything the tapped bus has produced since the last call, interleaved stereo float32
-    /// at 48 kHz.
-    std::vector<float> drain_tap() {
+    /// Everything that bus has produced since the last call, interleaved stereo float32 at 48 kHz.
+    std::vector<float> drain(Tap& tap) {
         std::lock_guard lock(mu_);
-        return std::exchange(tap_, {});
+        return std::exchange(tap.samples, {});
+    }
+
+    /// Return what was drained and could not be used, ahead of whatever has come since.
+    void give_back(Tap& tap, std::vector<float> samples) {
+        std::lock_guard lock(mu_);
+        samples.insert(samples.end(), tap.samples.begin(), tap.samples.end());
+        tap.samples = std::move(samples);
     }
 
     std::vector<lcomp::AudioLevel> meters(const ldoc::Project& project) {

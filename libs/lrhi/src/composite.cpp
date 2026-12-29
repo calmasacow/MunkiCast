@@ -263,6 +263,8 @@ struct GpuCompositor::Impl {
     std::map<VkImage, std::unique_ptr<Image>> foreign;
     std::vector<Image*> acquired;
     std::unique_ptr<Buffer> readback, full_readback;
+    std::vector<std::unique_ptr<Buffer>> host_readbacks;
+    std::vector<std::shared_ptr<std::vector<std::uint8_t>>> host_frames;
 #ifdef _WIN32
     struct NativeImage {
         std::shared_ptr<capture::D3d11Texture> allocation;
@@ -413,6 +415,7 @@ struct GpuCompositor::Impl {
         uploads.clear();
         readback.reset();
         full_readback.reset();
+        host_readbacks.clear();
         nv12_slots.clear();
         histories.clear();
         retired.clear();
@@ -1088,9 +1091,6 @@ struct GpuCompositor::Impl {
         return nullptr; // Linux's opaque-fd NVENC export is never used by the Windows recorder.
 #else
         const auto idle = [](const auto& slot) { return slot->frame.use_count() == 1; };
-        std::erase_if(nv12_slots, [&](const auto& slot) {
-            return (slot->width != width || slot->height != height) && idle(slot);
-        });
         for (auto& slot : nv12_slots)
             if (slot->width == width && slot->height == height && idle(slot))
                 return slot.get();
@@ -1160,7 +1160,7 @@ struct GpuCompositor::Impl {
     // ponytail: host fence wait orders Vulkan before CUDA; an exported timeline semaphore
     // would let the next frame start without that wait.
     void convert_nv12(Image& src, VkBuffer buffer, int width, int height, int pitch,
-                      bool linear_input = false, bool host_output = false) {
+                      bool linear_input = false, bool host_output = false, int resize = 0) {
         VkDescriptorSetAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         ai.descriptorPool = descriptors;
@@ -1186,7 +1186,7 @@ struct GpuCompositor::Impl {
         vkUpdateDescriptorSets(c->device, 2, writes.data(), 0, nullptr);
         Push push;
         push.rect = {width, height, pitch, pitch * height};
-        push.flags = {0, 0, linear_input ? 1 : 0, 0};
+        push.flags = {0, 0, linear_input ? 1 : 0, resize};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nv12);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0,
                                 nullptr);
@@ -1424,10 +1424,29 @@ struct GpuCompositor::Impl {
     }
 
     static void copy_picture(lcomp::Picture& picture, const Buffer& source) {
-        const auto size = static_cast<std::size_t>(picture.stride) * picture.height *
-                          (picture.host_nv12 ? 3 : 2) / 2;
+        const auto size =
+            static_cast<std::size_t>(picture.stride) * static_cast<std::size_t>(picture.height);
         picture.pixels.resize(size);
         std::memcpy(picture.pixels.data(), source.mapped, size);
+    }
+
+    /// A copy an encoder may keep. The storage is used again once every encoder has let go.
+    std::shared_ptr<const std::vector<std::uint8_t>> host_frame(const Buffer& source,
+                                                                const lcomp::EncoderInput& input) {
+        const auto size =
+            std::size_t{input.stride} * static_cast<std::size_t>(input.height) * 3 / 2;
+        std::erase_if(host_frames, [&](const auto& f) {
+            return f.use_count() == 1 && f->size() != size && host_frames.size() > 16;
+        });
+        auto found = std::ranges::find_if(host_frames, [&](const auto& f) {
+            return f.use_count() == 1 && f->size() == size;
+        });
+        if (found == host_frames.end()) {
+            host_frames.push_back(std::make_shared<std::vector<std::uint8_t>>(size));
+            found = std::prev(host_frames.end());
+        }
+        std::memcpy((*found)->data(), source.mapped, size);
+        return *found;
     }
 
     void complete() {
@@ -1484,12 +1503,8 @@ struct GpuCompositor::Impl {
 
     lcomp::Picture render(const lcomp::DrawPlan& plan, std::uint32_t max_edge,
                           lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
-                          bool nv12_output, bool host_nv12_output, bool d3d11_output,
                           bool asynchronous_output, lcomp::Picture* display_output,
                           bool readback_preview, bool borrow_preview) {
-#ifndef _WIN32
-        (void)d3d11_output;
-#endif
         const auto begin = std::chrono::steady_clock::now();
         ++frame_counter;
         complete();
@@ -1610,52 +1625,78 @@ struct GpuCompositor::Impl {
             vkCmdCopyImageToBuffer(cmd, reduced.image, VK_IMAGE_LAYOUT_GENERAL, destination->buffer,
                                    1, &copy);
         };
-        bool native_full = false;
+        bool native_full = false, full_pixels = false, host_inputs = false;
         if (full_output) {
+            using Kind = lcomp::EncoderInput::Kind;
             auto pixels = std::move(full_output->pixels);
+            auto inputs = std::move(full_output->encoder_inputs);
             *full_output = out;
             full_output->pixels = std::move(pixels);
+            for (auto& input : inputs) {
+                input.device.reset();
+                input.host.reset();
+                // NV12 has one chroma sample per 2x2 block, so odd sizes stay RGBA.
+                if (input.width <= 0 || input.height <= 0 || input.width % 2 || input.height % 2)
+                    input.kind = Kind::Rgba;
+            }
+            const auto resized = [&](const auto& input) {
+                return input.width != plan.width || input.height != plan.height;
+            };
+            full_pixels = inputs.empty() || std::ranges::any_of(inputs, [](const auto& input) {
+                              return input.kind == Kind::Rgba;
+                          });
 #ifdef _WIN32
-            if (d3d11_output)
+            // One full-size surface serves every native encoder; each resizes for itself.
+            if (std::ranges::any_of(inputs,
+                                    [](const auto& i) { return i.kind == Kind::Device; }))
                 full_output->windows_frame = native_encoder_frame(plan.width, plan.height);
             native_full = bool(full_output->windows_frame);
-#endif
-            // Even sizes only: NV12 has one chroma sample per 2x2 block.
-            auto* slot = !native_full && nv12_output && plan.width % 2 == 0 && plan.height % 2 == 0
-                             ? nv12_slot(plan.width, plan.height)
-                             : nullptr;
-            const bool host_nv12 = !native_full && host_nv12_output && !slot &&
-                                   plan.width % 2 == 0 && plan.height % 2 == 0;
-#ifdef _WIN32
             if (native_full) {
                 auto& target = native_image(full_output->windows_frame->allocation);
                 native_acquires.push_back({&target, 0, 1});
                 barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, true);
                 dispatch(target, canvas, preview, {}, plan.width, plan.height);
                 full_rgba = &target;
-                full_output->stride = 0;
-                full_output->pixels.clear();
-            } else
-#endif
-                // Linear RGBA16F goes straight to NV12 when nothing else needs the RGBA8 pass.
-                if (!slot || !displays.empty())
-                    export_picture(*full_output, 0, full_readback, !slot && !host_nv12);
-            if (slot) {
-                const bool linear = displays.empty();
-                convert_nv12(linear ? canvas : *full_rgba, slot->buffer, slot->width, slot->height,
-                             static_cast<int>(slot->frame->pitch), linear);
-                full_output->nv12 = slot->frame;
-                full_output->stride = 0;
-                full_output->pixels.clear();
-            } else if (host_nv12) {
-                // The shader owns four luma bytes per store, including row padding.
-                full_output->stride = (static_cast<std::uint32_t>(plan.width) + 3u) & ~3u;
-                full_output->host_nv12 = true;
-                buffer(full_readback, static_cast<VkDeviceSize>(full_output->stride) *
-                                          static_cast<VkDeviceSize>(plan.height) * 3 / 2);
-                convert_nv12(*full_rgba, full_readback->buffer, plan.width, plan.height,
-                             static_cast<int>(full_output->stride), false, true);
             }
+#endif
+            // Linear RGBA16F goes straight to NV12 when nothing needs the RGBA8 pass.
+            if (full_pixels || (!full_rgba && (!displays.empty() || std::ranges::any_of(inputs, resized))))
+                export_picture(*full_output, 0, full_readback, full_pixels);
+            if (!full_pixels) {
+                full_output->stride = 0;
+                full_output->pixels.clear();
+            }
+            std::erase_if(nv12_slots, [&](const auto& slot) {
+                return slot->frame.use_count() == 1 && std::ranges::none_of(inputs, [&](const auto& i) {
+                    return i.width == slot->width && i.height == slot->height;
+                });
+            });
+            std::size_t host_at = 0;
+            for (auto& input : inputs) {
+                if (input.kind == Kind::Rgba || (native_full && input.kind == Kind::Device))
+                    continue;
+                auto* slot = input.kind == Kind::Device ? nv12_slot(input.width, input.height) : nullptr;
+                VkBuffer into = VK_NULL_HANDLE;
+                if (slot) {
+                    input.device = slot->frame;
+                    input.stride = slot->frame->pitch;
+                    into = slot->buffer;
+                } else {
+                    // The shader owns four luma bytes per store, including row padding.
+                    input.stride = (static_cast<std::uint32_t>(input.width) + 3u) & ~3u;
+                    if (host_at == host_readbacks.size())
+                        host_readbacks.emplace_back();
+                    auto& readable = host_readbacks[host_at++];
+                    buffer(readable, static_cast<VkDeviceSize>(input.stride) *
+                                         static_cast<VkDeviceSize>(input.height) * 3 / 2);
+                    into = readable->buffer;
+                    host_inputs = true;
+                }
+                convert_nv12(full_rgba ? *full_rgba : canvas, into, input.width, input.height,
+                             static_cast<int>(input.stride), !full_rgba, !slot,
+                             resized(input) ? input.filter : 0);
+            }
+            full_output->encoder_inputs = std::move(inputs);
         }
         bool native_display = false;
 #ifdef _WIN32
@@ -1685,9 +1726,10 @@ struct GpuCompositor::Impl {
 #else
         (void)display_output;
 #endif
-        const bool defer = asynchronous_output && (native_full || (!full_output && native_display));
+        const bool defer = asynchronous_output && !full_pixels && !host_inputs &&
+                           (native_full || (!full_output && native_display));
         const bool need_host_readback =
-            readback_preview || (full_output && !full_output->nv12 && !native_full);
+            readback_preview || full_pixels || host_inputs;
         if (readback_preview && (!defer || max_edge != 1))
             export_picture(out, max_edge, readback);
         // HDMI shares the very same full-resolution sRGB conversion as the encoder. No
@@ -1828,8 +1870,14 @@ struct GpuCompositor::Impl {
                 } else if (readback_preview) {
                     copy_picture(out, *readback);
                 }
-                if (full_output && !full_output->nv12 && !native_full)
+                if (full_pixels)
                     copy_picture(*full_output, *full_readback);
+                std::size_t host_at = 0;
+                if (host_inputs)
+                    for (auto& input : full_output->encoder_inputs)
+                        if (input.kind != lcomp::EncoderInput::Kind::Rgba && !input.device &&
+                            !(native_full && input.kind == lcomp::EncoderInput::Kind::Device))
+                            input.host = host_frame(*host_readbacks[host_at++], input);
                 ready_preview.reset();
                 preview_pixels.reset();
             }
@@ -1899,12 +1947,10 @@ void GpuCompositor::prepare_native_output(int width, int height) {
 std::optional<lcomp::Picture>
 GpuCompositor::render(const lcomp::DrawPlan& plan, std::uint32_t max_edge, std::string& error,
                       lcomp::Picture* full_output, std::span<const PresentationTarget> displays,
-                      bool nv12_output, bool host_nv12_output, bool d3d11_output,
                       bool asynchronous_output, lcomp::Picture* display_output,
                       bool readback_preview, bool borrow_preview) {
     try {
-        return impl_->render(plan, max_edge, full_output, displays, nv12_output, host_nv12_output,
-                             d3d11_output, asynchronous_output, display_output, readback_preview,
+        return impl_->render(plan, max_edge, full_output, displays, asynchronous_output, display_output, readback_preview,
                              borrow_preview);
     } catch (const std::exception& e) {
         error = e.what();

@@ -82,7 +82,7 @@ Item {
         }
     }
 
-    // The two buttons that add to the graph, over it at the bottom left so they stay put while
+    // The buttons that add to the graph, over it at the bottom left so they stay put while
     // it is panned -- they act on the project, not on the part of it currently on screen.
     Column {
         anchors.left: parent.left
@@ -96,8 +96,8 @@ Item {
             width: 220
             height: 42
             label: qsTr("+ New Encoder")
-            tip: qsTr("Add an encode of the current canvas, with one destination")
-            onClicked: Document.addEncode()
+            tip: qsTr("Add a video encoder. Connect a canvas to it, and it to a destination")
+            onClicked: { Document.addEncode(); graph.showNewest("encode"); }
         }
 
         ToolButton {
@@ -105,8 +105,8 @@ Item {
             width: 220
             height: 42
             label: qsTr("+ New Audio Encoder")
-            tip: qsTr("Add an audio encode of the program bus")
-            onClicked: Document.addAudioEncode()
+            tip: qsTr("Add an audio encoder. Connect an audio track to it, and it to a destination")
+            onClicked: { Document.addAudioEncode(); graph.showNewest("audio-encode"); }
         }
 
         ToolButton {
@@ -114,17 +114,17 @@ Item {
             width: 220
             height: 42
             label: qsTr("+ New Destination")
-            // An encode first, because a destination with no bitstream is not a state the
-            // model has a meaning for (ADR-0029).
-            enabled: Document.encodeCount() > 0
-            tip: Document.encodeCount() > 0
-                 ? qsTr("Add a destination for the first encode")
-                 : qsTr("Add an encoder first; a destination needs a bitstream to send")
-            onClicked: {
-                const encodes = Document.encodeChoices();
-                if (encodes.length > 0)
-                    Document.addOutputOnEncode(encodes[0].id, qsTr("Destination"));
-            }
+            tip: qsTr("Add a streaming destination. Connect video and audio encoders to it")
+            onClicked: { Document.addDestination(); graph.showNewest("output"); }
+        }
+
+        ToolButton {
+            objectName: "addRecorder"
+            width: 220
+            height: 42
+            label: qsTr("+ New Recorder")
+            tip: qsTr("Add a recorder. Connect video and audio encoders to it, and arm it for Record to start it")
+            onClicked: { Document.addRecorder(); graph.showNewest("output"); }
         }
     }
 

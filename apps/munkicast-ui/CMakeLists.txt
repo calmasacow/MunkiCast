@@ -164,6 +164,7 @@ qt_add_qml_module(munkicast-ui
         qml/AlignIcon.qml
         qml/MagnetIcon.qml
         qml/MixerFader.qml
+        qml/NewCanvasDialog.qml
         qml/NoDragScroll.qml
         qml/PasteWarning.qml
         qml/Shuttle.qml
@@ -275,6 +276,7 @@ target_link_libraries(munkicast-ui PRIVATE
     munkicast::lcomp
     munkicast::lcore
     munkicast::lcut
+    munkicast::lencode
     munkicast::llayout
     munkicast::limport
     munkicast::lsession
@@ -295,9 +297,9 @@ if(WIN32)
     target_sources(munkicast-ui PRIVATE sharedpicture_d3d11.cpp)
     target_link_libraries(munkicast-ui PRIVATE d3d11 dxgi)
 elseif(APPLE)
-    target_sources(munkicast-ui PRIVATE sharedpicture_metal.mm)
-    set_source_files_properties(sharedpicture_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(munkicast-ui PRIVATE "-framework Metal" "-framework IOKit" "-framework CoreFoundation")
+    target_sources(munkicast-ui PRIVATE sharedpicture_metal.mm menucheck_macos.mm)
+    set_source_files_properties(sharedpicture_metal.mm menucheck_macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(munkicast-ui PRIVATE "-framework AppKit" "-framework Metal" "-framework IOKit" "-framework CoreFoundation")
 else()
     find_package(Vulkan REQUIRED)
     target_sources(munkicast-ui PRIVATE sharedpicture_vulkan.cpp)

@@ -13,6 +13,7 @@
 #include <QtQml/qqmlregistration.h>
 #include <chrono>
 #include <filesystem>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -71,7 +72,7 @@ class Preview : public QObject {
     Q_INVOKABLE [[nodiscard]] QVariantMap renderStats(const QString& canvasId) const;
     Q_INVOKABLE void resetStats();
     Q_INVOKABLE [[nodiscard]] QVariantMap outputStats() const;
-    /// Figures for one destination row, or an empty map when that row is not the one running.
+    /// Figures for one destination row, or an empty map when that row is not running.
     /// Carries `bitrateKbps` as well: the renderer reports bytes, and the rate is measured here
     /// against the wall clock rather than sent per frame.
     Q_INVOKABLE [[nodiscard]] QVariantMap outputStatsFor(const QString& outputId) const;
@@ -162,6 +163,8 @@ class Preview : public QObject {
     /// Start writing `encodeId` to `path`, or stop the recording destination. The answer
     /// arrives as `recordingChanged`, or as a notice when the encoder would not open.
     Q_INVOKABLE void startRecording(const QString& encodeId, const QString& path);
+    /// Start every one of `Document::recordingTargets`. `stopRecording` stops them all.
+    Q_INVOKABLE void startRecordings(const QVariantList& targets);
     Q_INVOKABLE void stopRecording(const QString& encodeId);
 
     [[nodiscard]] bool streaming() const { return streaming_; }
@@ -224,15 +227,23 @@ class Preview : public QObject {
     std::chrono::nanoseconds live_period_{};
     std::chrono::steady_clock::time_point live_deadline_{};
     bool output_stats_available_ = false;
-    std::uint64_t output_frames_ = 0, output_missed_ = 0, output_lag_ = 0;
-    std::uint64_t base_output_frames_ = 0, base_output_missed_ = 0, base_output_lag_ = 0;
-    /// Which destination the counters above belong to, and the bytes it has sent. One encoder
-    /// runs at a time (ADR-0029), so this is the active row's id rather than a map: a row that
-    /// is not this one has no figures, which is a different thing from having zeroes.
+    /// Counters since the last reset, and since when, for a rate rather than a total.
+    struct Meter {
+        std::uint64_t frames = 0, missed = 0, lag = 0, bytes = 0;
+        std::uint64_t base_frames = 0, base_missed = 0, base_lag = 0, base_bytes = 0;
+        std::chrono::steady_clock::time_point since{};
+
+        void take(std::uint64_t now_frames, std::uint64_t now_missed, std::uint64_t now_lag,
+                  std::uint64_t now_bytes);
+        void reset();
+        [[nodiscard]] QVariantMap read(const QString& owner, bool available) const;
+    };
+    /// The destination being watched, and which it is.
+    Meter output_meter_;
     QString output_owner_;
-    std::uint64_t output_bytes_ = 0, base_output_bytes_ = 0;
-    /// When the active destination's byte count started, for a rate rather than a total.
-    std::chrono::steady_clock::time_point output_since_{};
+    /// Every destination that is running, by its row in Outputs. A row that is not here has no
+    /// figures, which is a different thing from having zeroes.
+    std::map<QString, Meter> meters_;
     bool program_live_ = false;
     std::chrono::steady_clock::time_point transition_until_{};
     QProcess* key_lookup_ = nullptr;
@@ -243,7 +254,14 @@ class Preview : public QObject {
     bool streaming_mode_ = false; // Identifies the pending control operation.
     bool streaming_ = false;
     ldoc::Id streaming_output_ = ldoc::Id::nil();
-    ldoc::Id recording_encode_ = ldoc::Id::nil();
+    /// What the last Record started, one per recorder.
+    std::vector<lcomp::RecordRequest> recordings_;
+    /// Waiting for the one before to be answered.
+    std::deque<lcomp::RecordRequest> record_queue_;
+    /// For a notice: the file, or how many and where the first is.
+    [[nodiscard]] QString recordingPaths() const;
+    void send_all(std::vector<lcomp::RecordRequest> requests);
+    void dispatch(const lcomp::RecordRequest& request);
     bool recording_ = false;
     bool recording_pending_ = false;
     QString recording_path_;
