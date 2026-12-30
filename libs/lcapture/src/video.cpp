@@ -160,8 +160,8 @@ struct VideoCapture::State {
     std::chrono::steady_clock::time_point signal_checked{};
     std::string colour_range;
     VideoLayout raw = VideoLayout::Bgra;
-    bool bt709 = false, full_range = false;
-    /// PQ code value (ten bits) to an SDR component, empty unless the signal is HDR. Built once;
+    bool bt709 = false, full_range = false, bt2020 = false, hdr = false;
+    /// PQ code value (ten bits) to an SDR component, for the CPU renderer only. Built once;
     /// the alternative is a `pow` per component, and a 4K frame has 25 million of them.
     std::vector<std::uint8_t> pq_lut;
     /// 16-bit RGBA scratch for the tone-mapped path, and the converter that fills it.
@@ -218,10 +218,13 @@ struct VideoCapture::State {
             frame->height = static_cast<int>(f.height);
             const auto pixels = static_cast<std::size_t>(f.width) * f.height;
             frame->pixels.resize(raw == VideoLayout::Bgra ? pixels * 4 :
-                                 raw == VideoLayout::Yuyv ? pixels * 2 : pixels * 3 / 2);
+                                 raw == VideoLayout::Yuyv ? pixels * 2 :
+                                 raw == VideoLayout::P010 ? pixels * 3 : pixels * 3 / 2);
             frame->layout = raw;
             frame->bt709 = bt709;
             frame->full_range = full_range;
+            frame->bt2020 = bt2020;
+            frame->pq = hdr && raw == VideoLayout::P010;
         }
         auto deadline = std::chrono::steady_clock::now() + timeout;
         bool reported_timeout = false;
@@ -358,6 +361,9 @@ struct VideoCapture::State {
                     };
                     if (raw == VideoLayout::Yuyv) {
                         rows(src[0], stride[0], w * 2, h);
+                    } else if (raw == VideoLayout::P010) {
+                        rows(src[0], stride[0], w * 2, h);
+                        rows(src[1], stride[1], w * 2, h / 2);
                     } else if (static_cast<std::size_t>(stride[0]) == w &&
                                (f.pixelformat == V4L2_PIX_FMT_NV12 ||
                                 f.pixelformat == V4L2_PIX_FMT_YUV420)) {
@@ -642,17 +648,29 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& path,
         else if (range == "Partial") full = 0;
         state->bt709 = matrix == SWS_CS_ITU709;
         state->full_range = full;
-        // HDR as the operator said, through 16-bit RGBA so the PQ curve keeps its ten bits.
+        state->bt2020 = matrix == SWS_CS_BT2020;
+        // Even sizes keep chroma planes whole; RGB, and everything for the CPU renderer, goes
+        // through swscale here.
+        if (options.raw_yuv && width % 2 == 0 && height % 2 == 0)
+            state->raw = f.pixelformat == V4L2_PIX_FMT_YUYV ? VideoLayout::Yuyv
+                       : f.pixelformat == V4L2_PIX_FMT_NV12 ? VideoLayout::Nv12
+                       : f.pixelformat == V4L2_PIX_FMT_P010 ? VideoLayout::P010
+                       : f.pixelformat == V4L2_PIX_FMT_YUV420 || f.pixelformat == V4L2_PIX_FMT_YVU420
+                           ? VideoLayout::I420 : VideoLayout::Bgra;
+        // HDR as the operator said. The GPU rolls it off with the rest of the conversion; for the
+        // CPU renderer it goes through 16-bit RGBA so the PQ curve keeps its ten bits.
         const bool hdr = options.signal == VideoOptions::Signal::Hdr;
         if (hdr && f.pixelformat != V4L2_PIX_FMT_P010)
             lc::warn("video capture on {}: set to HDR, but {} at this size and rate is not 10-bit, "
                      "so it is not converted", path, fourcc(f.pixelformat));
-        if (hdr && f.pixelformat == V4L2_PIX_FMT_P010) {
+        state->hdr = hdr && f.pixelformat == V4L2_PIX_FMT_P010;
+        if (state->hdr)
+            lc::info("video capture: tone-mapping HDR to SDR on {}", path);
+        if (state->hdr && state->raw == VideoLayout::Bgra) {
             state->pq_lut.resize(1024);
             for (int code = 0; code < 1024; ++code)
                 state->pq_lut[static_cast<std::size_t>(code)] = static_cast<std::uint8_t>(
                     detail::pq_to_sdr(code / 1023.0) * 255.0 + 0.5);
-            lc::info("video capture: tone-mapping HDR to SDR on {}", path);
             state->deep_converter =
                 sws_getContext(width, height, pixel_format(f.pixelformat), width, height,
                                AV_PIX_FMT_RGBA64LE, SWS_BILINEAR, nullptr, nullptr, nullptr);
@@ -662,12 +680,6 @@ std::unique_ptr<VideoCapture> VideoCapture::open(const std::string& path,
                                          deep_coefficients, 1, 0, 1 << 16, 1 << 16) < 0)
                 return fail("invalid colour range");
         }
-        // Even sizes keep chroma planes whole; P010 and RGB stay on the CPU path.
-        if (options.raw_yuv && width % 2 == 0 && height % 2 == 0)
-            state->raw = f.pixelformat == V4L2_PIX_FMT_YUYV ? VideoLayout::Yuyv
-                       : f.pixelformat == V4L2_PIX_FMT_NV12 ? VideoLayout::Nv12
-                       : f.pixelformat == V4L2_PIX_FMT_YUV420 || f.pixelformat == V4L2_PIX_FMT_YVU420
-                           ? VideoLayout::I420 : VideoLayout::Bgra;
         const int* coefficients = sws_getCoefficients(matrix);
         if (sws_setColorspaceDetails(state->converter, coefficients, full, coefficients, 1, 0, 1 << 16, 1 << 16) < 0)
             return fail("unsupported capture colour conversion");

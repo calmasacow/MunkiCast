@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Explicit hardware check: MUNKICAST_TEST_GPU=1. No fallback is allowed to pass this check.
 #include "ltest.hpp"
+#include "../../libs/lcapture/src/video_signal.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -999,6 +1000,56 @@ LTEST_CASE(camera_yuv_converts_on_the_gpu_like_swscale) {
                 maximum = std::max(maximum, std::abs(int(cpu.pixels[i]) - int(result->pixels[i])));
             CHECK_MSG(maximum <= 24, "layout {} matrix {}: max channel error {}", int(layout), matrix,
                       maximum);
+        }
+}
+
+LTEST_CASE(ten_bit_and_hdr_capture_converts_on_the_gpu) {
+    auto d = device();
+    std::string error;
+    auto gpu = munkicast::rhi::GpuCompositor::create(*d, error);
+    REQUIRE(gpu);
+    // Not a multiple of four wide: the last block is half a block.
+    constexpr int w = 34, h = 32;
+    constexpr std::size_t n = w * h;
+    auto p = show(w, h);
+    std::vector<std::uint16_t> planes(n * 3 / 2);
+    for (std::size_t i = 0; i < n; ++i) planes[i] = static_cast<std::uint16_t>((i * 1023 / (n - 1)) << 6);
+    for (std::size_t i = 0; i < n / 4; ++i) {
+        planes[n + i * 2] = static_cast<std::uint16_t>((400 + i * 7 % 230) << 6);
+        planes[n + i * 2 + 1] = static_cast<std::uint16_t>((620 - i * 5 % 230) << 6);
+    }
+    // Kr and Kb of BT.601, BT.709 and BT.2020 by matrix bits 0 and 2; bit 1 is full range, 8 PQ.
+    for (const int pq : {0, 8})
+        for (const int matrix : {0, 1, 2, 3, 4, 6}) {
+            const auto plan = lcomp::plan_canvas(p, p.canvases[0].id, [&](const auto&) {
+                lcomp::CapturedPicture picture{w, h, reinterpret_cast<const std::uint8_t*>(planes.data()),
+                                               planes.size() * 2, nullptr};
+                picture.yuv = 4;
+                picture.yuv_matrix = static_cast<std::uint8_t>(matrix | pq);
+                return picture;
+            });
+            const auto result = gpu->render(plan, 0, error);
+            REQUIRE_MSG(result, "{}", error);
+            REQUIRE(result->pixels.size() == n * 4);
+            const double kr = matrix & 4 ? .2627 : matrix & 1 ? .2126 : .299;
+            const double kb = matrix & 4 ? .0593 : matrix & 1 ? .0722 : .114;
+            const bool full = matrix & 2;
+            double worst = 0;
+            for (std::size_t y = 0; y < h; ++y)
+                for (std::size_t x = 0; x < w; ++x) {
+                    const std::size_t c = n + (y / 2) * w + (x & ~std::size_t{1});
+                    const double Y = full ? (planes[y * w + x] >> 6) / 1023. : ((planes[y * w + x] >> 6) - 64) / 876.;
+                    const double U = ((planes[c] >> 6) - 512) / (full ? 1023. : 896.);
+                    const double V = ((planes[c + 1] >> 6) - 512) / (full ? 1023. : 896.);
+                    const double r = Y + 2 * (1 - kr) * V, b = Y + 2 * (1 - kb) * U;
+                    const double expected[3] = {r, (Y - kr * r - kb * b) / (1 - kr - kb), b};
+                    for (std::size_t i = 0; i < 3; ++i) {
+                        double want = std::clamp(expected[i], 0., 1.);
+                        if (pq) want = munkicast::capture::detail::pq_to_sdr(want);
+                        worst = std::max(worst, std::abs(want * 255 - int(result->pixels[(y * w + x) * 4 + i])));
+                    }
+                }
+            CHECK_MSG(worst <= 1.5, "matrix {} pq {}: off by {}", matrix, pq, worst);
         }
 }
 

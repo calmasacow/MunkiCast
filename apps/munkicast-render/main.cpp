@@ -680,7 +680,8 @@ class Renderer {
             // A frame from before a GPU failure cannot be drawn by the CPU; the session reopens.
             if (!gpu) return {};
             picture.yuv = static_cast<std::uint8_t>(image->layout);
-            picture.yuv_matrix = static_cast<std::uint8_t>((image->bt709 ? 1 : 0) | (image->full_range ? 2 : 0));
+            picture.yuv_matrix = static_cast<std::uint8_t>((image->bt709 ? 1 : 0) | (image->full_range ? 2 : 0) |
+                                                           (image->bt2020 ? 4 : 0) | (image->pq ? 8 : 0));
         }
 #ifdef __APPLE__
         // The capture IOSurface itself; Metal samples its planes without a host copy.

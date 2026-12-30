@@ -25,7 +25,7 @@ struct VideoOptions {
     bool buffering = true;
     bool auto_reset = false;
     int timeout_frames = 5;
-    /// Deliver YUYV/I420/NV12 untouched for the GPU to convert, instead of BGRA from swscale.
+    /// Deliver YUYV/I420/NV12/P010 untouched for the GPU to convert, instead of BGRA from swscale.
     bool raw_yuv = false;
     /// What the source sends. TenBit prefers a 10-bit capture format, Hdr also tone-maps its PQ
     /// signal to SDR.
@@ -48,7 +48,7 @@ struct VideoOptions {
 [[nodiscard]] bool cmio_by_default(const std::string& path);
 #endif
 /// Raw camera layouts the GPU compositor converts itself. Bgra is already converted.
-enum class VideoLayout : std::uint8_t { Bgra, Yuyv, I420, Nv12 };
+enum class VideoLayout : std::uint8_t { Bgra, Yuyv, I420, Nv12, P010 };
 struct VideoFrame {
     int width = 0, height = 0;
     /// Driver sequence, including frames discarded by the low-latency dequeue path.
@@ -58,7 +58,9 @@ struct VideoFrame {
     /// Tightly packed BGRA8, or for a YUV layout the tightly packed planes (Y, then U/V or UV).
     std::vector<std::uint8_t> pixels;
     VideoLayout layout = VideoLayout::Bgra;
-    bool bt709 = false, full_range = false;
+    bool bt709 = false, full_range = false, bt2020 = false;
+    /// A PQ (HDR) signal the compositor still has to roll off to SDR. Raw layouts only.
+    bool pq = false;
 #ifdef __APPLE__
     /// Raw NV12 only: the retained capture CVPixelBuffer instead of copied `pixels`, which then
     /// stay empty. IOSurface-backed, so the Metal compositor samples it without a host copy.

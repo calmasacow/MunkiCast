@@ -7,22 +7,38 @@
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(binding = 0, rgba8) uniform writeonly image2D target;
 layout(std430, binding = 3) readonly buffer Planes { uint bytes[]; } yuv;
-// rect.x layout (1 YUYV, 2 I420, 3 NV12); rect.y matrix bits (1 = BT.709, 2 = full range).
+// rect.x layout (1 YUYV, 2 I420, 3 NV12, 4 P010); rect.y matrix bits (1 = BT.709, 2 = full range,
+// 4 = BT.2020, 8 = the signal is PQ and is rolled off to SDR).
 layout(push_constant) uniform Push { ivec4 rect; } p;
 
 uint byte_at(uint i) { return (yuv.bytes[i >> 2] >> ((i & 3u) * 8u)) & 255u; }
 
-vec3 chroma_offset(float U, float V, bool bt709, bool full) {
-    float scale = full ? (1.0 / 255.0) : (1.0 / 224.0);
-    float u = (U - 128.0) * scale;
-    float v = (V - 128.0) * scale;
+vec3 chroma_matrix(float u, float v, bool bt709) {
+    if ((p.rect.y & 4) != 0)
+        return vec3(1.4746 * v, -0.164553 * u - 0.571353 * v, 1.8814 * u);
     return bt709 ? vec3(1.5748 * v, -0.1873 * u - 0.4681 * v, 1.8556 * u)
                  : vec3(1.402 * v, -0.344136 * u - 0.714136 * v, 1.772 * u);
 }
 
+vec3 chroma_offset(float U, float V, bool bt709, bool full) {
+    float scale = full ? (1.0 / 255.0) : (1.0 / 224.0);
+    return chroma_matrix((U - 128.0) * scale, (V - 128.0) * scale, bt709);
+}
+
+// PQ code values to an SDR display signal: `pq_to_sdr` in lcapture's video_signal.hpp, which says
+// why the curve is this one. 100 nits is SDR white, 1000 the brightest the source is taken to go.
+vec3 pq_to_sdr(vec3 code) {
+    vec3 v = pow(code, vec3(1.0 / 78.84375));
+    vec3 x = 100.0 * pow(max(v - 0.8359375, 0.0) / (18.8515625 - 18.6875 * v), vec3(1.0 / 0.1593017578125));
+    vec3 light = clamp(x * (1.0 + x / 100.0) / (1.0 + x), 0.0, 1.0);
+    return mix(1.09929682680944 * pow(light, vec3(0.45)) - 0.09929682680944, 4.5 * light,
+               lessThanEqual(light, vec3(0.018053968510807)));
+}
+
 void store_y(ivec2 pos, float Y, vec3 c_off, float scale_y, float bias_y) {
     float yn = Y * scale_y + bias_y;
-    imageStore(target, pos, vec4(clamp(vec3(yn) + c_off, 0.0, 1.0), 1.0));
+    vec3 rgb = clamp(vec3(yn) + c_off, 0.0, 1.0);
+    imageStore(target, pos, vec4((p.rect.y & 8) != 0 ? pq_to_sdr(rgb) : rgb, 1.0));
 }
 
 void main() {
@@ -50,11 +66,29 @@ void main() {
         return;
     }
 
-    // I420 (2) and NV12 (3): one invocation processes a 4x2 block (two 2x2 chroma cells).
+    // I420 (2), NV12 (3) and P010 (4): one invocation processes a 4x2 block (two 2x2 chroma cells).
     uint x0 = gl_GlobalInvocationID.x * 4u;
     uint y0 = gl_GlobalInvocationID.y * 2u;
     if (x0 >= w || y0 >= h) return;
     uint luma = w * h;
+
+    if (p.rect.x == 4) {
+        // Two 16-bit samples a word, ten bits at the top of each. Sizes are even.
+        scale_y = full ? (1.0 / 1023.0) : (1.0 / 876.0);
+        bias_y = full ? 0.0 : (-64.0 / 876.0);
+        float scale_c = full ? (1.0 / 1023.0) : (1.0 / 896.0);
+        for (uint x = x0; x < min(x0 + 4u, w); x += 2u) {
+            uint uv = yuv.bytes[(luma + (y0 >> 1) * w + x) >> 1];
+            vec3 c = chroma_matrix((float((uv >> 6) & 1023u) - 512.0) * scale_c,
+                                   (float(uv >> 22) - 512.0) * scale_c, bt709);
+            for (uint y = y0; y < y0 + 2u; ++y) {
+                uint yw = yuv.bytes[(y * w + x) >> 1];
+                store_y(ivec2(x, y), float((yw >> 6) & 1023u), c, scale_y, bias_y);
+                store_y(ivec2(x + 1u, y), float(yw >> 22), c, scale_y, bias_y);
+            }
+        }
+        return;
+    }
 
     if ((w & 3u) == 0u && y0 + 1u < h) {
         uint yw0 = yuv.bytes[(y0 * w + x0) >> 2];

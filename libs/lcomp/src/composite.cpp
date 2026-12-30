@@ -797,7 +797,7 @@ void paint_screen(const ldoc::Source& src, const ldoc::Node& node, double opacit
     // A buffer that does not hold the pixels it claims is a bug on the device side, and drawing
     // from it would read past the end. Refused as NoFrame rather than trusted.
     const auto pixels = static_cast<std::size_t>(frame.width) * static_cast<std::size_t>(frame.height);
-    const auto need = frame.yuv == 0 ? pixels * 4u : frame.yuv == 1 ? pixels * 2u : pixels * 3u / 2u;
+    const auto need = frame.yuv == 0 ? pixels * 4u : yuv_bytes(frame.yuv, pixels);
     if (!frame.device_image && frame.size < need) {
         refuse(target.picture, node, GapReason::NoFrame);
         return;

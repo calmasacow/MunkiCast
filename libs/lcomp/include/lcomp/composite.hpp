@@ -262,8 +262,9 @@ struct CapturedPicture {
     bool bgra = true;
     /// Immutable worker frame identity; retains pixels across GPU cache hits.
     std::shared_ptr<const void> owner{};
-    /// GPU only: 0 = packed 4-byte pixels; 1 YUYV, 2 I420, 3 NV12 planes converted on the GPU.
-    /// `size` is then the YUV byte count. Matrix bit 0 = BT.709, bit 1 = full range.
+    /// GPU only: 0 = packed 4-byte pixels; 1 YUYV, 2 I420, 3 NV12 planes converted on the GPU,
+    /// and on Vulkan 4 = P010. `size` is then the YUV byte count. Matrix bit 0 = BT.709, bit 1 =
+    /// full range; on Vulkan also bit 2 = BT.2020, bit 3 = PQ, rolled off to SDR.
     std::uint8_t yuv = 0, yuv_matrix = 0;
 
     [[nodiscard]] bool empty() const { return (pixels == nullptr || size == 0) && !device_image; }
@@ -287,6 +288,11 @@ struct DrawRect {
 };
 
 [[nodiscard]] bool blend_supported(ldoc::BlendMode mode);
+
+/// Bytes in a frame of `pixels` in a packed YUV layout; see CapturedPicture::yuv.
+[[nodiscard]] constexpr std::size_t yuv_bytes(std::uint8_t yuv, std::size_t pixels) {
+    return yuv == 1 ? pixels * 2 : yuv == 4 ? pixels * 3 : pixels * 3 / 2;
+}
 
 struct DrawPlan;
 

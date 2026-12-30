@@ -1001,13 +1001,13 @@ struct GpuCompositor::Impl {
         return image;
     }
 
-    // Camera planes go up as-is (2 or 1.5 bytes a pixel) and become RGBA8 on the GPU.
+    // Camera planes go up as-is (1.5 to 3 bytes a pixel) and become RGBA8 on the GPU.
     Image& convert_yuv(const lcomp::DrawOp& op, const std::shared_ptr<const void>& owner,
                        SourceImage* reusable) {
         const auto& pic = op.image;
         const auto pixels =
             static_cast<VkDeviceSize>(pic.width) * static_cast<VkDeviceSize>(pic.height);
-        const auto bytes = op.yuv == 1 ? pixels * 2 : pixels * 3 / 2;
+        const auto bytes = lcomp::yuv_bytes(op.yuv, pixels);
         Image& image =
             reusable ? *reusable->image : target(pic.width, pic.height, VK_FORMAT_R8G8B8A8_UNORM);
         if (upload_at == uploads.size())
@@ -1057,7 +1057,7 @@ struct GpuCompositor::Impl {
             // YUYV: 2x1 pixels per invocation, local_size = 16x8.
             vkCmdDispatch(cmd, ((w + 1) / 2 + 15) / 16, (h + 7) / 8, 1);
         } else {
-            // I420 / NV12: 4x2 pixels per invocation, local_size = 16x8.
+            // I420 / NV12 / P010: 4x2 pixels per invocation, local_size = 16x8.
             vkCmdDispatch(cmd, ((w + 3) / 4 + 15) / 16, ((h + 1) / 2 + 7) / 8, 1);
         }
         if (stamped)
