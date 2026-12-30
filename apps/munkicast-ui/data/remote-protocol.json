@@ -92,11 +92,10 @@
   "GetProfileList": {
     "supported": true,
     "requestFields": [],
-    "description": "Gets an array of all profiles",
-    "limitation": "Single compatibility profile, MunkiCast."
+    "description": "Gets an array of all profiles"
   },
   "SetCurrentProfile": {
-    "supported": false,
+    "supported": true,
     "requestFields": [
       {
         "valueName": "profileName",
@@ -107,8 +106,7 @@
         "valueOptionalBehavior": null
       }
     ],
-    "description": "Switches to a profile.",
-    "reason": "No OBS-style global profile/INI model. Native collections and encoder presets are available."
+    "description": "Switches to a profile."
   },
   "CreateProfile": {
     "supported": false,
@@ -123,7 +121,7 @@
       }
     ],
     "description": "Creates a new profile, switching to it in the process",
-    "reason": "No OBS-style global profile/INI model. Native collections and encoder presets are available."
+    "reason": "Done in the Profile menu."
   },
   "RemoveProfile": {
     "supported": false,
@@ -138,7 +136,7 @@
       }
     ],
     "description": "Removes a profile. If the current profile is chosen, it will change to a different profile first.",
-    "reason": "No OBS-style global profile/INI model. Native collections and encoder presets are available."
+    "reason": "Done in the Profile menu."
   },
   "GetProfileParameter": {
     "supported": false,

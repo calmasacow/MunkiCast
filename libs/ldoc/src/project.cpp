@@ -199,6 +199,7 @@ std::expected<ProjectManifest, std::string> load_manifest(const fs::path& dir) {
         manifest.bins.push_back(std::move(bin));
     }
     manifest.open_collection = root.get("open_collection", "").asString();
+    manifest.open_profile = root.get("open_profile", "").asString();
     if (const auto id = Id::parse(root.get("id", "").asString()))
         manifest.id = *id;
     else
@@ -215,6 +216,7 @@ std::expected<void, std::string> save_manifest(const fs::path& dir,
     root["id"] = manifest.id.to_string();
     root["name"] = manifest.name;
     root["open_collection"] = manifest.open_collection;
+    root["open_profile"] = manifest.open_profile;
     Json::Value bins{Json::arrayValue};
     for (const Bin& bin : manifest.bins) {
         Json::Value entry{Json::objectValue};

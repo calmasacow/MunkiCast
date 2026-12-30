@@ -170,6 +170,7 @@ LTEST_CASE(a_manifest_round_trips) {
 
     ProjectManifest changed = *made;
     changed.open_collection = "01CCCCCCCCCCCCCCCCCCCCCCCC.munkicast";
+    changed.open_profile = "01DDDDDDDDDDDDDDDDDDDDDDDD";
     REQUIRE(save_manifest(dir, changed).has_value());
 
     const auto read = load_manifest(dir);
@@ -177,6 +178,7 @@ LTEST_CASE(a_manifest_round_trips) {
     CHECK_EQ(read->name, std::string{"Round Trip"});
     CHECK(read->id == made->id);
     CHECK_EQ(read->open_collection, changed.open_collection);
+    CHECK_EQ(read->open_profile, changed.open_profile);
 }
 
 LTEST_CASE(making_a_project_where_one_already_is_is_refused) {

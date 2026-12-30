@@ -111,6 +111,8 @@ public:
 
     virtual std::expected<void, std::string> undo() = 0;
     virtual std::expected<void, std::string> redo() = 0;
+    /// Make everything so far final, for a change that must not be undone past.
+    virtual void forget_history() = 0;
     [[nodiscard]] virtual bool can_undo() const = 0;
     [[nodiscard]] virtual bool can_redo() const = 0;
     [[nodiscard]] virtual std::string undo_description() const = 0;

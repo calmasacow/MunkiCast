@@ -13,5 +13,6 @@ namespace munkicast::ui {
 
 /// The same for the Media page.
 int check_media_page(QQmlEngine& engine, QQuickWindow& window, const QString& shots);
+int check_profiles(QQmlEngine& engine, QQuickWindow& window, const QString& shots);
 
 } // namespace munkicast::ui

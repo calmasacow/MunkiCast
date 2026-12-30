@@ -122,7 +122,12 @@ bool Document::createProject(const QString& path, const QString& name) {
     }
     // No scene collection is made here. A project is the folder the work lives in; which
     // shows go in it is the operator's decision, and inventing one named after the project
-    // guesses at it. The Scene Collection menu makes them.
+    // guesses at it. The Scene Collection menu makes them. It starts with the profile in use.
+    if (const fs::path dir{path.toStdString()}; !profile_.isEmpty())
+        if (auto manifest = ldoc::load_manifest(dir)) {
+            manifest->open_profile = profile_.toStdString();
+            static_cast<void>(ldoc::save_manifest(dir, *manifest));
+        }
     return openProject(path);
 }
 
@@ -147,8 +152,13 @@ bool Document::openProject(const QString& path) {
     for (const std::string& problem : ldoc::ensure_project_folders(dir))
         emit notice(QString::fromStdString(problem));
 
+    leaveProfile();
     project_dir_ = path;
     project_name_ = QString::fromStdString(manifest->name);
+    // The project's own profile, or none for one that never had any. Which collection comes with
+    // it is for the project to say, below.
+    if (!live_)
+        profile_ = projectProfile(manifest->open_profile);
     // The collections of *this* project, not a machine-wide pile. This is the line that
     // makes a project the thing that holds collections rather than a synonym for one.
     useCollectionRoot(ldoc::collections_dir(dir));
@@ -169,12 +179,17 @@ bool Document::openProject(const QString& path) {
     if (wanted.isEmpty() && !collections.empty())
         wanted = QString::fromStdString(collections.front().string());
 
-    if (wanted.isEmpty()) {
+    if (wanted.isEmpty())
         emit notice(QStringLiteral("Opened '%1'. It has no scene collections yet.")
                         .arg(project_name_));
-        return true;
+    const bool opened = wanted.isEmpty() || openCollection(wanted);
+    // Opening one writes the profile into it, but it may have been open already.
+    if (profile_held_ != profile_) {
+        applyProfile(*session_);
+        rebuild();
     }
-    return openCollection(wanted);
+    emit profilesChanged();
+    return opened;
 }
 
 void Document::noteOpenCollection() {
@@ -186,6 +201,9 @@ void Document::noteOpenCollection() {
         return;
     const fs::path open = session_->path();
     manifest->open_collection = open.empty() ? std::string{} : open.filename().string();
+    // One that is not on this computer stays named, for the computer it is on.
+    if (!profile_.isEmpty() || hasProfile(QString::fromStdString(manifest->open_profile)))
+        manifest->open_profile = profile_.toStdString();
     static_cast<void>(ldoc::save_manifest(dir, *manifest));
 }
 

@@ -18,7 +18,7 @@ Window {
     height: 950
     minimumWidth: 960
     minimumHeight: 620
-    title: Document.projectName + (Document.dirty ? " \u2022 " : " \u2014 ") +
+    title: (Document.profileName ? Document.profileName + " \u2014 " : "") + Document.projectName + (Document.dirty ? " \u2022 " : " \u2014 ") +
            qsTr("MunkiCast") + (Qt.platform.os === "windows" ? " — Windows: SDR sources, H.264/AAC recording, streaming, replay and projectors" : "")
     color: Theme.c.window
 

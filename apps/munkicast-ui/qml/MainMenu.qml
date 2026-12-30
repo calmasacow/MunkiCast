@@ -50,6 +50,7 @@ Controls.MenuBar {
 
     PreferencesDialog { id: preferences }
     BrowserDocksDialog { id: browserDocks; parent: bar.mainWindow.contentItem }
+    ProfileDialog { id: profileDialog; parent: bar.mainWindow.contentItem; z: 300 }
 
     // Parented to the window's content item, as FiltersDialog is: an overlay inside the menu
     // bar would be clipped to 28 pixels of height.
@@ -68,12 +69,14 @@ Controls.MenuBar {
     delegate: Controls.MenuBarItem {
         id: heading
         objectName: "mainMenuHeading"
+        enabled: !heading.menu || heading.menu.enabled
         implicitHeight: 28
         font.pixelSize: 12
         contentItem: Text {
             text: heading.text.replace(/&/g, "")
             font: heading.font
-            color: Theme.c.text
+            color: heading.enabled ? Theme.c.text : Theme.c.textMuted
+            opacity: heading.enabled ? 1 : 0.55
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
         }
@@ -436,6 +439,8 @@ Controls.MenuBar {
         id: panels
         objectName: "menuPanels"
         title: qsTr("&Panels")
+        // Encoder Flow has none to arrange.
+        enabled: bar.page !== "Encode"
         Instantiator {
             model: Workspace.pagePanels
             delegate: Entry {
@@ -456,7 +461,6 @@ Controls.MenuBar {
             onObjectAdded: (index, object) => panels.put(index, object)
             onObjectRemoved: (index, object) => panels.drop(object)
         }
-        Pending { shown: bar.page === "Encode"; text: qsTr("This page has no panels to arrange") }
         Divider { shown: bar.showPage }
         Menu {
             id: extraCanvases
@@ -698,16 +702,46 @@ Controls.MenuBar {
         }
     }
     property Controls.Menu profileMenu: Menu {
+        id: profileList
         title: qsTr("P&rofile")
-        Pending { text: qsTr("New...") }
-        Pending { text: qsTr("Duplicate...") }
-        Pending { text: qsTr("Rename...") }
-        Pending { text: qsTr("Remove") }
+        Entry { objectName: "menuProfileNew"; text: qsTr("New..."); onTriggered: profileDialog.open("new") }
+        Entry { objectName: "menuProfileDuplicate"; text: qsTr("Duplicate..."); enabled: Document.profile !== ""; onTriggered: profileDialog.open("duplicate") }
+        Entry { objectName: "menuProfileRename"; text: qsTr("Rename..."); enabled: Document.profile !== ""; onTriggered: profileDialog.open("rename") }
+        Entry { objectName: "menuProfileRemove"; text: qsTr("Remove..."); enabled: Document.profile !== ""; onTriggered: profileDialog.open("remove") }
         Divider {}
         Pending { text: qsTr("Import...") }
         Pending { text: qsTr("Export...") }
         Divider {}
-        Pending { text: qsTr("Profiles are not available yet") }
+        Entry {
+            id: noProfile
+            objectName: "menuProfileNone"
+            readonly property bool used: Document.profile === ""
+            text: qsTr("None")
+            checkable: noProfile.used
+            checked: noProfile.used
+            enabled: !noProfile.used
+            onTriggered: Qt.callLater(() => Document.switchProfile(""))
+        }
+        Instantiator {
+            model: Document.profiles
+            delegate: Entry {
+                id: profileRow
+                required property var modelData
+                readonly property bool used: Document.profile === profileRow.modelData.id
+                objectName: "menuProfile"
+                text: profileRow.modelData.name
+                checkable: profileRow.used
+                checked: profileRow.used
+                enabled: !profileRow.used
+                // Later, because switching makes these rows again.
+                onTriggered: {
+                    const id = profileRow.modelData.id;
+                    Qt.callLater(() => Document.switchProfile(id));
+                }
+            }
+            onObjectAdded: (index, object) => profileList.put(-1, object)
+            onObjectRemoved: (index, object) => profileList.drop(object)
+        }
     }
     property Controls.Menu collectionsMenu: Menu {
         id: collectionList

@@ -49,6 +49,7 @@ public:
     void end_gesture() override;
     std::expected<void, std::string> undo() override;
     std::expected<void, std::string> redo() override;
+    void forget_history() override { history_.reset(ldoc::Project{history_.project()}); }
     [[nodiscard]] bool can_undo() const override { return history_.can_undo(); }
     [[nodiscard]] bool can_redo() const override { return history_.can_redo(); }
     [[nodiscard]] std::string undo_description() const override;

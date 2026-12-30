@@ -260,6 +260,9 @@ int main(int argc, char** argv) {
     const QCommandLineOption media_check_opt{QStringLiteral("check-media"),
         QStringLiteral("With --check, work the Media page by mouse and by key.")};
     parser.addOption(media_check_opt);
+    const QCommandLineOption profiles_check_opt{QStringLiteral("check-profiles"),
+                                                QStringLiteral("With --check, work profiles.")};
+    parser.addOption(profiles_check_opt);
     const QCommandLineOption subdocument_check_opt{QStringLiteral("check-subdocuments"),
         QStringLiteral("With --check, run the timeline and graphic undo isolation checks.")};
     parser.addOption(subdocument_check_opt);
@@ -330,6 +333,7 @@ int main(int argc, char** argv) {
     const auto preset_path = (check ? std::filesystem::path(checkPresets.path().toStdString())
                                    : config_dir()) / "encoder-presets.json";
     munkicast::ui::Document::configurePresets(preset_path);
+    munkicast::ui::Document::configureProfiles(preset_path.parent_path() / "profiles.json");
     // Before Preview: the render process reads preferences from the environment it inherits.
     QTemporaryDir checkPreferences;
     munkicast::ui::Preferences::configure(
@@ -2142,6 +2146,12 @@ int main(int argc, char** argv) {
         if (parser.isSet(media_check_opt))
             return munkicast::ui::check_media_page(engine, *window,
                                                    parser.value(shot_opt).split(QLatin1Char(',')).front()) == 0
+                       ? 0
+                       : 1;
+
+        if (parser.isSet(profiles_check_opt))
+            return munkicast::ui::check_profiles(engine, *window,
+                                                 parser.value(shot_opt).split(QLatin1Char(',')).front()) == 0
                        ? 0
                        : 1;
 

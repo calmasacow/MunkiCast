@@ -1567,9 +1567,28 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
         }
         return fail(600, "Collection not found.");
     }
-    if (type == "GetProfileList")
-        return ok({{"profiles", QJsonArray{"MunkiCast"}},
-                   {"currentProfileName", "MunkiCast"}});
+    if (type == "GetProfileList") {
+        // Using none is one of the choices, and clients expect the current one to be listed.
+        QJsonArray names{"None"};
+        for (const auto& v : document_.profiles())
+            names.append(v.toMap()["name"].toString());
+        return ok({{"profiles", names},
+                   {"currentProfileName",
+                    document_.profile().isEmpty() ? QStringLiteral("None") : document_.profileName()}});
+    }
+    if (type == "SetCurrentProfile") {
+        if (preview_.streaming() || preview_.recording() || preview_.replayActive() ||
+            preview_.outputPending())
+            return fail(500, "Stop outputs before changing profile.");
+        const auto name = data["profileName"].toString();
+        for (const auto& v : document_.profiles())
+            if (v.toMap()["name"].toString() == name)
+                return document_.switchProfile(v.toMap()["id"].toString())
+                           ? ok() : fail(604, "The profile could not be used.");
+        if (name == "None")
+            return document_.switchProfile({}) ? ok() : fail(604, "The profile could not be left.");
+        return fail(600, "Profile not found.");
+    }
     if (type == "TriggerHotkeyByKeySequence") {
         if (!shortcuts_)
             return fail(602, "Keyboard controls unavailable.");

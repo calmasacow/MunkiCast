@@ -106,7 +106,8 @@ int main(int argc, char** argv) {
         "check-gpu-telemetry", "Validate telemetry requiring an installed NVIDIA GPU.");
     const QCommandLineOption edit_check_opt("check-edit", "With --check, work the Edit page.");
     const QCommandLineOption media_check_opt("check-media", "With --check, work the Media page.");
-    parser.addOptions({edit_check_opt, media_check_opt});
+    const QCommandLineOption profiles_check_opt("check-profiles", "With --check, work profiles.");
+    parser.addOptions({edit_check_opt, media_check_opt, profiles_check_opt});
     parser.addOptions({websocket_opt, telemetry_opt, gpu_telemetry_opt});
     parser.addOptions({check_opt, native_opt, project_opt, layout_opt, shot_opt, capture_opt});
     parser.process(app);
@@ -179,6 +180,7 @@ int main(int argc, char** argv) {
         (check ? std::filesystem::path(checkPresets.path().toStdWString()) : config_dir()) /
         "encoder-presets.json";
     munkicast::ui::Document::configurePresets(preset_path);
+    munkicast::ui::Document::configureProfiles(preset_path.parent_path() / "profiles.json");
     // Before Preview: the render process reads preferences from the environment it inherits.
     QTemporaryDir checkPreferences;
     munkicast::ui::Preferences::configure(
@@ -403,11 +405,14 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    if (check && (parser.isSet(edit_check_opt) || parser.isSet(media_check_opt))) {
+    if (check && (parser.isSet(edit_check_opt) || parser.isSet(media_check_opt) ||
+                  parser.isSet(profiles_check_opt))) {
         auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         if (!window)
             return fail("the QML shell is not a window");
-        const int failures = parser.isSet(media_check_opt)
+        const int failures = parser.isSet(profiles_check_opt)
+                                 ? munkicast::ui::check_profiles(engine, *window, {})
+                             : parser.isSet(media_check_opt)
                                  ? munkicast::ui::check_media_page(engine, *window, {})
                                  : munkicast::ui::check_edit_page(engine, *window, {});
         return failures == 0 ? 0 : 1;

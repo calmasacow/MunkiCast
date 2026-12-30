@@ -142,6 +142,7 @@ void Document::initCollections() {
 }
 
 bool Document::rememberCollection() {
+    keepProfile();
     if (!collection_catalog_error_.isEmpty()) {
         emit notice(collection_catalog_error_);
         return false;
@@ -182,6 +183,8 @@ void Document::installSession(std::unique_ptr<lsession::Session> session) {
     autosave_.stop();
     if (session_)
         session_->wait_for_save();
+    keepProfile();
+    applyProfile(*session);
     session_ = std::move(session);
     selected_scene_.clear();
     selected_node_.clear();

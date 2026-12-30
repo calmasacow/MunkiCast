@@ -251,6 +251,7 @@ Document::Document(QObject* parent) : QObject(parent) {
     // Which scene each canvas starts on is settled by rebuild(), which does it per canvas and
     // has to anyway -- a canvas can gain its first scene at any time.
     rebuild();
+    loadProfiles();
     initCollections();
 }
 
@@ -5765,7 +5766,8 @@ void Document::saveOutputKey(const QString& id, const QString& key) {
         emit outputKeySaveFinished(id, false);
         return;
     }
-    if (ref.isEmpty())
+    // A copied profile starts with the keys of the one it was copied from. A new key is its own.
+    if (ref.isEmpty() || credentialShared(ref))
         ref = QStringLiteral("munkicast-output-%1").arg(id_str(ldoc::Id::generate()));
 #ifdef _WIN32
     QString error;

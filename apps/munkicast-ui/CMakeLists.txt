@@ -61,6 +61,7 @@ qt_add_executable(munkicast-ui
     deliver.cpp
     editcheck.cpp
     mediacheck.cpp
+    profilecheck.cpp
     checkhands.hpp
     editengine.cpp
     deliver.hpp
@@ -90,6 +91,7 @@ qt_add_executable(munkicast-ui
     outputpresets.cpp
     collections.cpp
     projects.cpp
+    profiles.cpp
     document.hpp
     documentmodels.cpp
     documentmodels.hpp
@@ -169,6 +171,7 @@ qt_add_qml_module(munkicast-ui
         qml/PasteWarning.qml
         qml/Shuttle.qml
         qml/TimelineDelete.qml
+        qml/ProfileDialog.qml
         qml/TimelineDialog.qml
         qml/StripMenu.qml
         qml/CheckLabel.qml
@@ -347,7 +350,8 @@ if(MUNKICAST_BUILD_TESTS AND NOT WIN32)
     # The stage against the exported page, pixel for pixel, and its handles under a real pointer.
     add_test(NAME edit_page_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-edit)
     add_test(NAME media_page_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-media)
-    set_tests_properties(edit_page_self_check media_page_self_check PROPERTIES TIMEOUT 180 LABELS "needs-qt-threads"
+    add_test(NAME profiles_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-profiles)
+    set_tests_properties(edit_page_self_check media_page_self_check profiles_self_check PROPERTIES TIMEOUT 180 LABELS "needs-qt-threads"
         ENVIRONMENT "QT_IM_MODULE=none;MUNKICAST_RENDER_BACKEND=cpu")
     add_test(NAME graphics_self_check COMMAND $<TARGET_FILE:munkicast-ui> --check --check-graphics)
     set_tests_properties(graphics_self_check PROPERTIES TIMEOUT 150 LABELS "needs-qt-threads"

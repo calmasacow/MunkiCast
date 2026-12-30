@@ -67,6 +67,9 @@ struct ProjectManifest {
     /// The collection that was open, relative to `Collections/`. Empty for a project whose
     /// collections have all been removed, which is a project that can still be opened.
     std::string open_collection;
+    /// The profile in use, by id. Profiles belong to the computer, so this may name one that is
+    /// not there. Empty when each collection keeps its own encoders and destinations.
+    std::string open_profile;
     /// The bins the operator has made. The system bins are not here: they are the project's
     /// own folders, so storing them would be storing a fact the tree already states, and one
     /// that could then disagree with it.

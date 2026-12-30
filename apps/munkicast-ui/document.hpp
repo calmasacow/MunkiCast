@@ -7,6 +7,7 @@
 
 #include "lsession/local_session.hpp"
 
+#include <QJsonObject>
 #include <QAbstractItemModel>
 #include <QDateTime>
 #include <QDeadlineTimer>
@@ -824,6 +825,25 @@ public:
     Q_INVOKABLE bool importCollection(const QString& path, bool obs, const QString& name,
                                       int width, int height, int fpsNum, int fpsDen);
     Q_INVOKABLE bool exportCollection(const QString& path, bool obs);
+
+    // ---- profiles ---------------------------------------------------------------------------
+
+    static void configureProfiles(std::filesystem::path path);
+    /// Every profile on this computer as {id, name}, and the one in use. None is a choice too:
+    /// then each scene collection keeps its own encoders and destinations.
+    Q_PROPERTY(QVariantList profiles READ profiles NOTIFY profilesChanged)
+    Q_PROPERTY(QString profile READ profile NOTIFY profilesChanged)
+    Q_PROPERTY(QString profileName READ profileName NOTIFY profilesChanged)
+    [[nodiscard]] QVariantList profiles() const;
+    [[nodiscard]] QString profile() const { return profile_; }
+    [[nodiscard]] QString profileName() const;
+    /// Use another one, or none, and open the scene collection it was last used with.
+    Q_INVOKABLE bool switchProfile(const QString& id);
+    /// Make one and use it: from the encoders and destinations there are now, or the default ones.
+    Q_INVOKABLE bool createProfile(const QString& name, bool copy);
+    Q_INVOKABLE bool renameProfile(const QString& name);
+    /// Remove the one in use. Another is used instead, or none when it was the last.
+    Q_INVOKABLE bool removeProfile();
     /// Open the project's own directory in the desktop's file manager.
     ///
     /// The Maya-style tree -- Recordings, Exports, Graphics and the rest -- is a place the
@@ -881,6 +901,7 @@ public:
 signals:
   void filtersRequested(const QString& owner);
   void collectionsChanged();
+  void profilesChanged();
   /// A project was created, opened, or its recent list changed.
   void projectChanged();
   void encoderPresetsChanged();
@@ -933,6 +954,33 @@ private:
     bool rememberCollection();
     bool saveCurrentCollection();
     void installSession(std::unique_ptr<lsession::Session> session);
+
+    void loadProfiles();
+    bool writeProfiles();
+    void storeProfile(const QString& id, const QJsonObject& entry);
+    [[nodiscard]] bool hasProfile(const QString& id) const;
+    /// The one a project names, or none when it is not here. Says so unless it was removed here.
+    QString projectProfile(const std::string& id);
+    bool validProfileName(const QString& name);
+    /// Whether profiles can be changed now. Says why when not.
+    bool profilesReady();
+    /// Read the open collection's encoders and destinations back into the profile they are of.
+    void keepProfile();
+    /// The same, and which collection it was used with, before turning to another.
+    void leaveProfile();
+    /// Write the profile in use into a collection, or give it back its own when there is none.
+    void applyProfile(lsession::Session& session);
+    bool applyFlow(lsession::Session& session, const QJsonObject& entry);
+    /// Whether another profile, or a collection's own destinations, name this key too.
+    [[nodiscard]] bool credentialShared(const QString& ref) const;
+    /// The file: `profiles` by id, `active`, `held` (the collection the active one is in), `own`
+    /// (what collections had before a profile was written into them, by path) and `removed`.
+    QJsonObject profiles_;
+    QString profiles_error_;
+    QString profile_;
+    /// The profile the open collection's encoders and destinations are of, which for a moment is
+    /// not yet the one in use.
+    QString profile_held_;
     QVariantList collection_items_;
     QString collection_report_;
     QString collection_catalog_error_;
