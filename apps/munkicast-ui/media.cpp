@@ -89,11 +89,16 @@ QStringList on_card(const QString& encoder, const char* preset, const char* cons
 
 /// Decoded on the card as well, where there is one. FFmpeg goes on without if it cannot be.
 QStringList decoded_on_card(const QString& encoder) {
-    return encoder.isEmpty() ? QStringList{}
-           : encoder.endsWith(QLatin1String("_nvenc"))
-               ? QStringList{"-hwaccel", "cuda"}
-           : encoder.endsWith(QLatin1String("_qsv")) ? QStringList{"-hwaccel", "auto"}
-                                                     : QStringList{"-hwaccel", "videotoolbox"};
+#ifdef Q_OS_WIN
+    // "auto" tries DXVA2 first, and FFmpeg 9.1 was seen to crash when that could not open the card.
+    constexpr auto kIntel = "d3d11va";
+#else
+    constexpr auto kIntel = "auto";
+#endif
+    return encoder.isEmpty()                           ? QStringList{}
+           : encoder.endsWith(QLatin1String("_nvenc")) ? QStringList{"-hwaccel", "cuda"}
+           : encoder.endsWith(QLatin1String("_qsv"))   ? QStringList{"-hwaccel", kIntel}
+                                                       : QStringList{"-hwaccel", "videotoolbox"};
 }
 
 QString human_size(qint64 bytes) {
