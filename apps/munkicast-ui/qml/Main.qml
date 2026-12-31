@@ -131,6 +131,7 @@ Window {
             required property var modelData
 
             sequence: modelData.trigger
+            enabled: !Document.needsProject
             onActivated: Shortcuts.perform(modelData.ref)
         }
     }
@@ -146,6 +147,7 @@ Window {
             root.close();
         }
     }
+    CollectionManagerDialog { id: collectionManager; editor: collectionEditor }
     CollectionDialog { id: collectionEditor }
     ProjectDialog { id: projectEditor }
     NoProjectDialog { id: noProject; projectDialog: projectEditor }
@@ -190,6 +192,7 @@ Window {
         anchors.top: parent.top
         mainWindow: root
         collectionDialog: collectionEditor
+        collectionManager: collectionManager
         projectDialog: projectEditor
     }
 

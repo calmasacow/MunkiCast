@@ -6,7 +6,8 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import MunkiCast
 
-/// Said when something needs a project and none is open, with the two ways to have one.
+/// Everything is done in a project, so without one this asks for one and cannot be closed. On a
+/// collection named on the command line it is only asked for by what needs it.
 Item {
     id: dialog
 
@@ -15,14 +16,27 @@ Item {
     objectName: "noProjectDialog"
     anchors.fill: parent
     z: 300
-    visible: false
+    visible: (dialog.asked || dialog.required) && !dialog.projectDialog.visible
     focus: visible
 
-    function open() {
-        dialog.visible = true;
-        dialog.forceActiveFocus();
+    readonly property bool required: Document.needsProject
+    property bool asked: false
+    property string error: ""
+
+    function open() { dialog.asked = true; }
+    function close() { dialog.asked = false; }
+    function make() {
+        dialog.close();
+        dialog.projectDialog.open();
     }
-    function close() { dialog.visible = false; }
+
+    onVisibleChanged: if (visible) dialog.forceActiveFocus()
+    Component.onCompleted: if (visible) dialog.forceActiveFocus()
+    Connections {
+        target: Document
+        enabled: dialog.visible
+        function onNotice(text) { dialog.error = text; }
+    }
 
     Keys.onEscapePressed: dialog.close()
 
@@ -40,7 +54,7 @@ Item {
     Rectangle {
         anchors.centerIn: parent
         width: Math.min(parent.width - 48, 400)
-        height: words.height + buttons.height + 48
+        height: words.height + buttons.height + 52
         color: Theme.c.panelBackground
         border.color: Theme.c.accent
         radius: 3
@@ -50,16 +64,37 @@ Item {
             anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
             spacing: 8
             Text {
-                text: qsTr("No project is open")
+                text: dialog.required ? qsTr("Open or make a project") : qsTr("No project is open")
                 font { pixelSize: 14; bold: true }
                 color: Theme.c.text
             }
             Text {
                 width: parent.width
                 wrapMode: Text.WordWrap
-                text: qsTr("Timelines are kept in a project. Open one, or make a new one, first.")
+                text: dialog.required
+                    ? qsTr("Timelines, recordings and encoder settings are kept in a project. It can use any global scene collection.")
+                    : qsTr("Timelines are kept in a project. Open one, or make a new one, first.")
                 font.pixelSize: 11
                 color: Theme.c.textMuted
+            }
+            Text {
+                objectName: "noProjectError"
+                width: parent.width
+                visible: dialog.error !== ""
+                wrapMode: Text.Wrap
+                text: dialog.error
+                font.pixelSize: 11
+                color: Theme.c.warning
+            }
+            Repeater {
+                model: dialog.required ? Document.recentProjects.slice(0, 5) : []
+                delegate: DialogButton {
+                    required property var modelData
+                    objectName: "noProjectRecent"
+                    width: words.width
+                    text: modelData.name
+                    onClicked: Document.openProject(modelData.path)
+                }
             }
         }
         Row {
@@ -68,6 +103,7 @@ Item {
             spacing: 8
             DialogButton {
                 objectName: "noProjectCancel"
+                visible: !dialog.required
                 text: qsTr("Cancel")
                 onClicked: dialog.close()
             }
@@ -84,10 +120,7 @@ Item {
                 objectName: "noProjectNew"
                 text: qsTr("New Project")
                 primary: true
-                onClicked: {
-                    dialog.close();
-                    dialog.projectDialog.open();
-                }
+                onClicked: dialog.make()
             }
         }
     }

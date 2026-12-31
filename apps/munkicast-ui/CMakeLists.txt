@@ -90,6 +90,7 @@ qt_add_executable(munkicast-ui
     filters.cpp
     outputpresets.cpp
     collections.cpp
+    collectioncopy.cpp
     projects.cpp
     profiles.cpp
     document.hpp
@@ -149,6 +150,7 @@ qt_add_qml_module(munkicast-ui
         qml/BroadcastStatsPanel.qml
         qml/CanvasManagerDialog.qml
         qml/CollectionDialog.qml
+        qml/CollectionManagerDialog.qml
         qml/ProjectDialog.qml
         qml/CacheConfirm.qml
         qml/CacheProgressDialog.qml

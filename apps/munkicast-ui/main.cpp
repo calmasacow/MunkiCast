@@ -173,7 +173,8 @@ int main(int argc, char** argv) {
     bool check = false;
     bool offscreen = true;
     for (int i = 1; i < argc; ++i) {
-        check = check || std::string_view{argv[i]} == "--check";
+        // A part of the check named on its own is still the check, not the program on a real project.
+        check = check || std::string_view{argv[i]}.starts_with("--check");
 #ifdef __APPLE__
         // Only the real platform has the menu bar this one reads, so its window is seen.
         offscreen = offscreen && std::string_view{argv[i]} != "--check-menus";
@@ -328,7 +329,7 @@ int main(int argc, char** argv) {
         parser.isSet(project_opt)
             // Absolute: the collection catalog rejects relative entries, which blocked saving.
             ? std::filesystem::absolute(parser.value(project_opt).toStdString())
-            : (check ? std::filesystem::path{} : munkicast::ui::Document::lastCollection()));
+            : std::filesystem::path{});
     QTemporaryDir checkPresets;
     const auto preset_path = (check ? std::filesystem::path(checkPresets.path().toStdString())
                                    : config_dir()) / "encoder-presets.json";
@@ -387,16 +388,11 @@ int main(int argc, char** argv) {
     QObject::connect(&document, &munkicast::ui::Document::notice, &app, say);
     QObject::connect(&preview, &munkicast::ui::Preview::notice, &app, say);
 
-    // Reopen the project that was open at close. Only the collection used to come back,
-    // so the shell started on a show with no project around it: no pool, no folders,
-    // nothing to save into.
-    if (!check && !parser.isSet(project_opt) &&
-        munkicast::ui::preference("reopenProject").toBool()) {
-        const QVariantList recent = document.recentProjects();
-        const QString last = recent.isEmpty()
-            ? QString{} : recent.front().toMap().value(QStringLiteral("path")).toString();
-        if (!last.isEmpty() && QFileInfo::exists(last))
-            document.openProject(last);
+    // Everything is done in a project: the last one opens again, and without it the window asks
+    // for one. A collection named on the command line is worked on as it is.
+    if (!check && !parser.isSet(project_opt)) {
+        document.requireProject(true);
+        document.reopenLastProject();
     }
     auto* websocket = engine.singletonInstance<munkicast::ui::WebsocketServer*>("MunkiCast", "WebsocketServer");
     if (!websocket) return fail("the WebSocket settings could not be created");
@@ -1909,6 +1905,7 @@ int main(int argc, char** argv) {
 
             // The exported overlay is the point of the Graphics tab, so it is checked rather
             // than assumed: a page that was not written is a tab that does not work.
+            graphics->openGraphic(graphic);
             graphics->addLayer(QStringLiteral("text"));
             const QString page = graphics->exportHtml();
             report(!page.isEmpty() && QFileInfo::exists(page), "the HTML overlay is written");
@@ -10727,6 +10724,7 @@ int main(int argc, char** argv) {
 
                 dialog->setProperty("projectName", QStringLiteral("Dialog Check"));
                 dialog->setProperty("location", where.path());
+                dialog->setProperty("collection", QString{}); // Rather than the one open now.
                 settle();
                 const QString target = dialog->property("target").toString();
                 report(target == where.path() + QStringLiteral("/Dialog Check"),
@@ -10762,12 +10760,9 @@ int main(int argc, char** argv) {
                            QFileInfo::exists(target + QStringLiteral("/Collections")) &&
                            QFileInfo::exists(target + QStringLiteral("/Recordings")),
                        "the tree is made inside the project's own folder");
-                // Opened, and with no collection invented for it: which shows go in a
-                // project is the operator's call, not one made by naming one after it.
-                report(document.openProjectPath() == target &&
-                           QDir(target + QStringLiteral("/Collections"))
-                               .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).isEmpty(),
-                       "a new project opens empty, with no scene collection made for it");
+                report(document.openProjectPath() == target && document.collections().size() == 1 &&
+                           document.projectDirectory().startsWith(target),
+                       "a new project opens on a scene collection of its own");
                 // The folder that was picked holds the project and nothing else: the tree did
                 // not spill into it.
                 report(!QFileInfo::exists(where.path() + QStringLiteral("/Collections")) &&

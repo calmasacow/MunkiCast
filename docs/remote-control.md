@@ -130,7 +130,7 @@ has no equivalent.
 | Stream service | Reads configured RTMP/RTMPS destination; updates custom server URL. Keys stay in the existing secret-store path. | Complete asynchronous remote secret-store writes before accepting `key`; do not put keys in project JSON. |
 | Statistics | Render/output frame counters, FPS, render time, disk space, UI-process CPU/RSS and per-client message counters. Some output status fields are zero/false placeholders because per-output bytes/congestion/reconnection telemetry is absent. | Extend renderer IPC telemetry; do not interpret placeholder zeros as measured network health. |
 | Hotkeys | Advertises available native action refs; triggers by name or mapped existing keyboard binding. No OS key injection. | Extend the explicit key ID map for additional keys; configure bindings in Studio. |
-| Profiles | Lists the profiles and switches between them; `None` is the choice to use none. | Making and removing them, and INI parameters. |
+| Profiles | Lists the profiles and switches between them. | Making and removing them, and INI parameters. |
 | Media playback | Files render, but runtime seek/pause/restart/cursor/status controls have no renderer IPC interface. | Add media transport commands and playback telemetry, then map the four media requests and Companion actions. |
 | Deinterlacing | No native per-input deinterlace mode/field-order controls. | Add decoder/capture processing settings with runtime support checks. |
 | Recording pause/split/chapters | No corresponding renderer operations. | Add recorder commands, acknowledgement/state, timestamp continuity and playable-file tests. |

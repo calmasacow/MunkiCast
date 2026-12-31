@@ -788,9 +788,11 @@ private:
     void check_outputs() {
         for (const Output& o : p_.outputs) {
             // Nil is an explicitly disconnected port. A non-nil dangling id is still an error.
-            if (o.encode.is_nil())
-                warn(o.id, std::format("output '{}' has no video encode connected", o.name));
-            else if (!exists_as(o.encode, "encode"))
+            // A profile's destinations are in every project, and not every project uses them all.
+            if (o.encode.is_nil()) {
+                if (o.enabled)
+                    warn(o.id, std::format("output '{}' has no video encode connected", o.name));
+            } else if (!exists_as(o.encode, "encode"))
                 err(o.id, std::format("output '{}' sends encode {}, which does not exist",
                                       o.name, o.encode.to_string()));
             // Carrying no audio is a choice -- a silent file capture means it -- so this is a

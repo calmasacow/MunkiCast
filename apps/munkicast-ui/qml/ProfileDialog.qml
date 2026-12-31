@@ -24,8 +24,7 @@ Item {
         dialog.mode = mode;
         dialog.name = mode === "duplicate" ? qsTr("%1 Copy").arg(Document.profileName)
                     : mode === "rename" ? Document.profileName : "";
-        // The first one is most often made to keep what is there already.
-        dialog.copy = mode === "duplicate" || Document.profiles.length === 0;
+        dialog.copy = mode === "duplicate";
         dialog.error = "";
         dialog.visible = true;
         if (mode === "remove")
@@ -86,10 +85,8 @@ Item {
                 width: parent.width
                 visible: dialog.mode !== "rename"
                 text: dialog.mode === "remove"
-                    ? (Document.profiles.length > 1
-                       ? qsTr("Its encoders and destinations are deleted, and another profile is used. This cannot be undone. Stream keys stay in the system keyring.")
-                       : qsTr("Its encoders and destinations are deleted, and scene collections go back to their own. This cannot be undone. Stream keys stay in the system keyring."))
-                    : qsTr("A profile keeps the encoders, destinations and stream keys, whichever scene collection is open, and opens the one it was last used with.")
+                    ? qsTr("Its destinations are deleted, and another profile is used. This cannot be undone. Stream keys stay in the system keyring.")
+                    : qsTr("A profile keeps where you stream to: destinations, accounts and stream keys. Encoders and connections are kept by each project.")
                 font.pixelSize: 11
                 color: Theme.c.textMuted
                 wrapMode: Text.WordWrap
@@ -107,13 +104,6 @@ Item {
                 Keys.onReturnPressed: dialog.go()
                 Keys.onEnterPressed: dialog.go()
                 Keys.onEscapePressed: dialog.visible = false
-            }
-            CheckLabel {
-                objectName: "profileCopy"
-                visible: dialog.mode === "new"
-                text: qsTr("Start with the encoders and destinations there are now")
-                checked: dialog.copy
-                onToggled: dialog.copy = !dialog.copy
             }
             Text {
                 width: parent.width

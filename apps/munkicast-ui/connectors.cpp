@@ -94,6 +94,8 @@ QVariantList Connectors::catalog() {
                                    {"kind", "rtmp"},
                                    {"servers", servers},
                                    {"oauth", id == "twitch" || id == "youtube"},
+                                   {"maxVideoKbps", s["recommended"]["max video bitrate"].toInt()},
+                                   {"maxAudioKbps", s["recommended"]["max audio bitrate"].toInt()},
                                    {"keyLink", s["stream_key_link"].toString()}});
         }
         return out;

@@ -27,6 +27,7 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include <thread>
 
 class QJSEngine;
 class QQmlEngine;
@@ -816,33 +817,61 @@ public:
     void flushSaves();
     static void configureCollections(std::filesystem::path root, std::filesystem::path catalog);
     static std::filesystem::path lastCollection();
-    QVariantList collections() const { return collection_items_; }
+    /// The project's own, or every one there is when none is open.
+    QVariantList collections() const;
+    /// The ones that belong to no project, which every project can use. Also when none is open.
+    Q_PROPERTY(QVariantList globalCollections READ globalCollections NOTIFY collectionsChanged)
+    QVariantList globalCollections() const;
+    /// Where a new global one would go: beside the open one, or beside the last there is.
+    Q_PROPERTY(QString collectionFolder READ collectionFolder NOTIFY collectionsChanged)
+    QString collectionFolder() const;
     QString collectionReport() const { return collection_report_; }
-    Q_INVOKABLE bool createCollection(const QString& name, bool duplicate = false);
+    /// Into the project, or as a global one into `folder`. So do the others that take one.
+    Q_INVOKABLE bool createCollection(const QString& name, bool duplicate = false,
+                                      const QString& folder = {});
     Q_INVOKABLE bool renameCollection(const QString& name);
     Q_INVOKABLE bool openCollection(const QString& path);
     Q_INVOKABLE bool removeCollection();
+    /// The same for one that need not be open.
+    Q_INVOKABLE bool renameCollectionAt(const QString& path, const QString& name);
+    Q_INVOKABLE bool removeCollectionAt(const QString& path);
+    /// List a global one that is on a disk already, or stop listing it. Its files stay as they are.
+    Q_INVOKABLE bool addCollection(const QString& path);
+    Q_INVOKABLE bool forgetCollection(const QString& path);
     Q_INVOKABLE bool importCollection(const QString& path, bool obs, const QString& name,
-                                      int width, int height, int fpsNum, int fpsDen);
+                                      int width, int height, int fpsNum, int fpsDen,
+                                      const QString& folder = {});
     Q_INVOKABLE bool exportCollection(const QString& path, bool obs);
+
+    /// Copy one, open or not, and with `media` every file it uses too, into the copy's own
+    /// SourceMedia. The original and the open one stay as they are. Goes on by itself and ends in
+    /// `collectionCopied`.
+    Q_INVOKABLE bool copyCollectionTo(const QString& from, const QString& name,
+                                      const QString& folder, bool media);
+    Q_INVOKABLE void cancelCollectionCopy();
+    /// {name, file, progress} of the copy being made, or empty.
+    Q_PROPERTY(QVariantMap collectionCopy READ collectionCopy NOTIFY collectionCopyChanged)
+    QVariantMap collectionCopy() const { return collection_copy_; }
+    /// Find out what a copy would take, which `collectionMeasured` says.
+    Q_INVOKABLE void measureCollection(const QString& path);
 
     // ---- profiles ---------------------------------------------------------------------------
 
     static void configureProfiles(std::filesystem::path path);
-    /// Every profile on this computer as {id, name}, and the one in use. None is a choice too:
-    /// then each scene collection keeps its own encoders and destinations.
+    /// Every profile on this computer as {id, name}, and the one in use: where it streams to. The
+    /// encoders are the project's.
     Q_PROPERTY(QVariantList profiles READ profiles NOTIFY profilesChanged)
     Q_PROPERTY(QString profile READ profile NOTIFY profilesChanged)
     Q_PROPERTY(QString profileName READ profileName NOTIFY profilesChanged)
     [[nodiscard]] QVariantList profiles() const;
     [[nodiscard]] QString profile() const { return profile_; }
     [[nodiscard]] QString profileName() const;
-    /// Use another one, or none, and open the scene collection it was last used with.
+    /// Use another one. The scene collection stays as it is.
     Q_INVOKABLE bool switchProfile(const QString& id);
-    /// Make one and use it: from the encoders and destinations there are now, or the default ones.
+    /// Make one and use it, with the destinations there are now or with none.
     Q_INVOKABLE bool createProfile(const QString& name, bool copy);
     Q_INVOKABLE bool renameProfile(const QString& name);
-    /// Remove the one in use. Another is used instead, or none when it was the last.
+    /// Remove the one in use, for another. The last one stays.
     Q_INVOKABLE bool removeProfile();
     /// Open the project's own directory in the desktop's file manager.
     ///
@@ -858,12 +887,21 @@ public:
     // opening one points the collection catalogue, the media cache and the sub-document
     // workbench at it.
 
-    /// Make a project directory at `path` and open it.
-    Q_INVOKABLE bool createProject(const QString& path, const QString& name);
+    /// Make a project directory at `path` and open it, on a global collection or a blank one of its
+    /// own, with a profile or the one in use.
+    Q_INVOKABLE bool createProject(const QString& path, const QString& name,
+                                   const QString& collection = {}, const QString& profile = {});
     /// Open an existing project directory.
     Q_INVOKABLE bool openProject(const QString& path);
     /// Open the project's own folder in the desktop's file manager.
     Q_INVOKABLE bool showOpenProjectFolder();
+    /// Open the last one used, unless Preferences says not to.
+    void reopenLastProject();
+    /// Whether the window waits for a project. Set by the program, and not by its checks, most of
+    /// which work on a bare collection.
+    void requireProject(bool required);
+    Q_PROPERTY(bool needsProject READ needsProject NOTIFY projectChanged)
+    [[nodiscard]] bool needsProject() const { return project_required_ && !hasProject(); }
     /// Forget a project in the recent list. The directory is not touched.
     Q_INVOKABLE void forgetProject(const QString& path);
 
@@ -874,7 +912,9 @@ public:
     /// Point the collection catalogue at this project's Collections folder.
     void useCollectionRoot(std::filesystem::path root);
     /// Record which collection is open in the project's manifest.
-    void noteOpenCollection();
+    /// ... and which profile. One that is not on this computer stays named, for the computer it is
+    /// on, until another is `chosen`.
+    void noteOpenCollection(bool chosen = false);
 
 
     // ---- for other C++ bridges, deliberately not Q_INVOKABLE -------------------------------
@@ -901,6 +941,11 @@ public:
 signals:
   void filtersRequested(const QString& owner);
   void collectionsChanged();
+  void collectionCopyChanged();
+  /// The copy is there, or was not made when `path` is empty.
+  void collectionCopied(const QString& path);
+  /// {path, own, media, mediaSize, missing, pages}
+  void collectionMeasured(const QVariantMap& found);
   void profilesChanged();
   /// A project was created, opened, or its recent list changed.
   void projectChanged();
@@ -951,36 +996,61 @@ private:
     /// bare collection rather than inside a project, which older setups still are.
     QString project_dir_;
     QString project_name_;
+    bool project_required_ = false;
     bool rememberCollection();
     bool saveCurrentCollection();
+    /// The same, but nothing for the blank one there is before a project is opened.
+    bool leaveCollection();
+    [[nodiscard]] ldoc::Project withoutEncoders(ldoc::Project project) const;
+    /// Where a new one goes. Nothing, with a notice, when it cannot.
+    std::optional<std::filesystem::path> newCollectionPath(const QString& name, const QString& folder);
+    /// What is in one, open or not. Nothing, with a notice, when it cannot be read.
+    std::optional<ldoc::Project> readCollection(const QString& path);
+    /// Whether a collection is in the open project's folder.
+    [[nodiscard]] bool inProject(const std::filesystem::path& path) const;
     void installSession(std::unique_ptr<lsession::Session> session);
 
     void loadProfiles();
     bool writeProfiles();
     void storeProfile(const QString& id, const QJsonObject& entry);
     [[nodiscard]] bool hasProfile(const QString& id) const;
-    /// The one a project names, or none when it is not here. Says so unless it was removed here.
-    QString projectProfile(const std::string& id);
-    bool validProfileName(const QString& name);
+    /// `except` may keep the name it has.
+    bool validProfileName(const QString& name, const QString& except);
     /// Whether profiles can be changed now. Says why when not.
     bool profilesReady();
-    /// Read the open collection's encoders and destinations back into the profile they are of.
-    void keepProfile();
-    /// The same, and which collection it was used with, before turning to another.
-    void leaveProfile();
-    /// Write the profile in use into a collection, or give it back its own when there is none.
-    void applyProfile(lsession::Session& session);
-    bool applyFlow(lsession::Session& session, const QJsonObject& entry);
-    /// Whether another profile, or a collection's own destinations, name this key too.
+    QString profileFor(const ldoc::Project& project, const QString& wanted);
+    void chooseProfile(const ldoc::Project& project);
+    bool keepOwnEncoders(const lsession::Session& session, bool taken);
+    [[nodiscard]] QString flowPath() const;
+    void loadFlow();
+    /// The one a new project in `path` starts with.
+    void startFlow(const QString& path);
+    bool writeFlow();
+    /// Whether the project's encoders and the profile's destinations go into a collection. Into any,
+    /// once there is a project.
+    [[nodiscard]] bool ownsCollection(const std::filesystem::path& path) const;
+    /// What the project calls it in `collections`: its own by folder name, so that the project can be
+    /// moved, and a global one by where it is.
+    [[nodiscard]] QString flowKey(const QString& path) const;
+    /// Take the open collection's encoders and destinations back into the project and the profile.
+    void keepFlow();
+    /// Put the project's encoders and the profile's destinations into a collection.
+    void applyFlow(lsession::Session& session);
+    /// Whether another profile names this key too.
     [[nodiscard]] bool credentialShared(const QString& ref) const;
-    /// The file: `profiles` by id, `active`, `held` (the collection the active one is in), `own`
-    /// (what collections had before a profile was written into them, by path) and `removed`.
+    /// The file: `profiles` by id, `active`, and `held` and `project`, what it was last put into.
     QJsonObject profiles_;
     QString profiles_error_;
     QString profile_;
-    /// The profile the open collection's encoders and destinations are of, which for a moment is
-    /// not yet the one in use.
-    QString profile_held_;
+    /// What a project that is being opened names, until its collection is.
+    std::optional<QString> profile_named_;
+    /// The project's: `encoders`, `folder` (where the project was), `profile`, `destinations` (what
+    /// each profile's are connected to), `collections` (which canvases its encoders get in each),
+    /// `arranged`, and `fresh` while a new project's are still the ones it started with.
+    QJsonObject flow_;
+    QString flow_error_;
+    /// The collection that has them in it now.
+    QString flow_held_;
     QVariantList collection_items_;
     QString collection_report_;
     QString collection_catalog_error_;
@@ -1071,6 +1141,9 @@ private:
     bool live_ = false;
     bool save_when_idle_ = false;
     void saveInBackground();
+
+    QVariantMap collection_copy_;
+    std::jthread copying_; ///< Last, so that it has ended before anything it tells is gone.
 };
 
 } // namespace munkicast::ui

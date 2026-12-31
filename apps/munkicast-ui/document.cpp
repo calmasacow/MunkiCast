@@ -371,6 +371,31 @@ std::vector<Document::ProblemLine> Document::problemLines() const {
                 .toHex());
         out.push_back({text, key, hidden_for_now_.contains(key) || problem_hidden(key)});
     }
+    // More than the service a destination streams to says it takes. It may well work, so it is only
+    // said. Hiding it holds for that service, whatever the bitrate becomes.
+    for (const auto& o : session_->project().outputs) {
+        if (o.destination.service.empty())
+            continue;
+        const auto service = Connectors::service(qstr(o.destination.service));
+        const auto say = [&](int sent, int most, const char* kind, const QString& what) {
+            if (most <= 0 || sent <= most)
+                return;
+            const QString text = tr("warning: '%1' sends %2 kbps of %3, and %4 recommends %5 at most.")
+                                     .arg(qstr(o.name)).arg(sent)
+                                     .arg(what, service["title"].toString()).arg(most);
+            const QString key = QString::fromLatin1(
+                QCryptographicHash::hash((id_str(o.id) + qstr(o.destination.service) + kind).toUtf8(),
+                                         QCryptographicHash::Sha1)
+                    .toHex());
+            out.push_back({text, key, hidden_for_now_.contains(key) || problem_hidden(key)});
+        };
+        const auto* video = session_->project().encode(o.encode);
+        // The other two aim at a quality, and have no bitrate to go by.
+        if (video && (video->encoder.rate_control == "cbr" || video->encoder.rate_control == "vbr"))
+            say(video->encoder.bitrate_kbps, service["maxVideoKbps"].toInt(), "video", tr("video"));
+        if (const auto* audio = o.audio_encode ? session_->project().audio_encode(*o.audio_encode) : nullptr)
+            say(audio->bitrate_kbps, service["maxAudioKbps"].toInt(), "audio", tr("audio"));
+    }
     return out;
 }
 
@@ -4783,7 +4808,8 @@ void Document::initializeEncodeGraph() {
         if (kind == ldoc::DestinationKind::File && !folder.isEmpty())
             o.destination.url = to_std(folder);
         else if (kind == ldoc::DestinationKind::File && !session_->path().empty())
-            o.destination.url = (session_->path() / "Recordings").string();
+            o.destination.url = hasProject() ? to_std(project_dir_ + "/Recordings")
+                                             : (session_->path() / "Recordings").string();
         o.destination.replay_seconds = preference("replaySeconds").toUInt();
         o.destination.replay_memory_mb = preference("replayMegabytes").toUInt();
         o.position = {origin.x + 360.0, next_y};
@@ -5313,6 +5339,8 @@ QString Document::recordingDirectory() const {
             return qstr(output.destination.url);
     if (const auto folder = preference("recordingFolder").toString(); !folder.isEmpty())
         return folder;
+    if (hasProject())
+        return project_dir_ + "/Recordings";
     return session_->path().empty() ? QDir::homePath()
                                    : qstr(session_->path().parent_path().string());
 }

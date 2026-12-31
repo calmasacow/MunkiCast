@@ -12,6 +12,7 @@ Controls.MenuBar {
     objectName: "mainMenu"
     required property var mainWindow
     required property var collectionDialog
+    required property var collectionManager
     required property var projectDialog
     readonly property bool statusBarVisible: Preferences.values.statusBar
 
@@ -707,21 +708,11 @@ Controls.MenuBar {
         Entry { objectName: "menuProfileNew"; text: qsTr("New..."); onTriggered: profileDialog.open("new") }
         Entry { objectName: "menuProfileDuplicate"; text: qsTr("Duplicate..."); enabled: Document.profile !== ""; onTriggered: profileDialog.open("duplicate") }
         Entry { objectName: "menuProfileRename"; text: qsTr("Rename..."); enabled: Document.profile !== ""; onTriggered: profileDialog.open("rename") }
-        Entry { objectName: "menuProfileRemove"; text: qsTr("Remove..."); enabled: Document.profile !== ""; onTriggered: profileDialog.open("remove") }
+        Entry { objectName: "menuProfileRemove"; text: qsTr("Remove..."); enabled: Document.profiles.length > 1; onTriggered: profileDialog.open("remove") }
         Divider {}
         Pending { text: qsTr("Import...") }
         Pending { text: qsTr("Export...") }
         Divider {}
-        Entry {
-            id: noProfile
-            objectName: "menuProfileNone"
-            readonly property bool used: Document.profile === ""
-            text: qsTr("None")
-            checkable: noProfile.used
-            checked: noProfile.used
-            enabled: !noProfile.used
-            onTriggered: Qt.callLater(() => Document.switchProfile(""))
-        }
         Instantiator {
             model: Document.profiles
             delegate: Entry {
@@ -756,19 +747,43 @@ Controls.MenuBar {
         Divider {}
         Entry { text: qsTr("Project Problems"); onTriggered: bar.showPanel("info") }
         Divider {}
-        Entry { text: Document.projectName; checkable: true; checked: true; enabled: false }
         Instantiator {
-            model: Document.collections
-            delegate: Entry {
-                required property var modelData
-                text: modelData.name
-                shown: modelData.path !== Document.projectPath
-                enabled: shown
-                onTriggered: Document.openCollection(modelData.path)
+            model: {
+                const own = Document.collections, global = Document.globalCollections;
+                const rows = [];
+                if (![...own, ...global].some(c => c.path === Document.projectPath))
+                    rows.push({name: Document.projectName, path: Document.projectPath});
+                if (Document.hasProject)
+                    rows.push({heading: qsTr("In This Project")}, ...own, {heading: qsTr("Global")},
+                              ...(global.length > 0 ? global : [{heading: "    " + qsTr("None yet")}]));
+                else
+                    rows.push(...own);
+                return rows;
             }
-            onObjectAdded: (index, object) => collectionList.put(-1, object)
+            delegate: Entry {
+                id: row
+                required property var modelData
+                readonly property bool current: row.modelData.path !== undefined && row.modelData.path === Document.projectPath
+                objectName: row.modelData.path ? "menuCollection" : "menuCollectionHeading"
+                text: row.modelData.heading !== undefined ? row.modelData.heading
+                    : (Document.hasProject ? "    " : "") + row.modelData.name
+                checkable: row.current
+                checked: row.current
+                enabled: row.modelData.path !== undefined && !row.current
+                // Later, because opening one makes these rows again.
+                onTriggered: {
+                    const path = row.modelData.path;
+                    Qt.callLater(() => Document.openCollection(path));
+                }
+            }
+            onObjectAdded: (index, object) => {
+                const at = collectionList.rows ? collectionList.rows.indexOf(listEnd) : collectionList.indexOfRow(listEnd);
+                collectionList.put(at, object);
+            }
             onObjectRemoved: (index, object) => collectionList.drop(object)
         }
+        Divider { id: listEnd }
+        Entry { objectName: "menuCollectionManager"; text: qsTr("Collection Manager..."); onTriggered: bar.collectionManager.open() }
     }
     Menu {
         // Alt+T is a transition on the Edit page.

@@ -3,14 +3,15 @@
 //
 // Projects: the outer construct, and what the shell does when one is made or opened.
 //
-// A project is *not* a scene collection. A collection is one show -- its scenes, sources and
-// outputs. A project is the directory that work lives in: the collections, the timelines cut
-// from them, the graphics authored for them, the recordings made, the media cached for
+// A project is *not* a scene collection. A collection is one show -- its canvases, scenes and
+// sources -- and is either the project's own or a global one, which any project can use where it
+// is. A project is the directory that work lives in: its collections, the timelines cut from them, the graphics authored for them, the recordings made, the media cached for
 // playback, and the settings in force. Opening a project points the collection catalogue,
 // the media cache and the sub-document workbench at that directory, so everything a session
 // writes lands inside the one folder the operator can copy, hand over or back up.
 
 #include "document.hpp"
+#include "preferences.hpp"
 
 #include <QDesktopServices>
 #include <QDir>
@@ -41,7 +42,7 @@ QString projectsCatalogPath() {
     return base.isEmpty() ? QString{} : QDir(base).filePath(QStringLiteral("projects.json"));
 }
 
-QVariantList readProjects() {
+QVariantList readProjects(bool gone = false) {
     const QString path = projectsCatalogPath();
     if (path.isEmpty())
         return {};
@@ -60,7 +61,7 @@ QVariantList readProjects() {
         // rather than offered: a menu row that cannot work is worse than one that is absent.
         if (dir.isEmpty() || !QFileInfo(dir).isAbsolute())
             continue;
-        if (!ldoc::is_project(fs::path(dir.toStdString())))
+        if (!gone && !ldoc::is_project(fs::path(dir.toStdString())))
             continue;
         out.append(QVariantMap{{QStringLiteral("name"), item["name"].toString()},
                                {QStringLiteral("path"), dir}});
@@ -107,9 +108,38 @@ QString Document::openProjectPath() const { return project_dir_; }
 
 bool Document::hasProject() const { return !project_dir_.isEmpty(); }
 
+bool Document::inProject(const fs::path& path) const {
+    return hasProject() &&
+           path.parent_path() == ldoc::collections_dir(fs::path{project_dir_.toStdString()});
+}
+
+void Document::requireProject(bool required) {
+    project_required_ = required;
+    emit projectChanged();
+}
+
+void Document::reopenLastProject() {
+    const auto recent = readProjects(true);
+    if (recent.isEmpty() || !preference("reopenProject").toBool())
+        return;
+    // Said once more when there is a window to say it in.
+    QStringList said;
+    const auto heard = connect(this, &Document::notice, this, [&](const QString& text) { said << text; });
+    const auto last = recent.front().toMap();
+    if (ldoc::is_project(fs::path{last["path"].toString().toStdString()}))
+        openProject(last["path"].toString());
+    else
+        said << tr("“%1” is not at %2 any more.").arg(last["name"].toString(), last["path"].toString());
+    disconnect(heard);
+    if (!said.isEmpty())
+        QMetaObject::invokeMethod(this, [this, said] { emit notice(said.join(' ')); },
+                                  Qt::QueuedConnection);
+}
+
 QVariantList Document::recentProjects() const { return readProjects(); }
 
-bool Document::createProject(const QString& path, const QString& name) {
+bool Document::createProject(const QString& path, const QString& name, const QString& collection,
+                             const QString& profile) {
     if (path.isEmpty()) {
         emit notice(QStringLiteral("Choose a folder for the project."));
         return false;
@@ -120,14 +150,16 @@ bool Document::createProject(const QString& path, const QString& name) {
         emit notice(QString::fromStdString(made.error()));
         return false;
     }
-    // No scene collection is made here. A project is the folder the work lives in; which
-    // shows go in it is the operator's decision, and inventing one named after the project
-    // guesses at it. The Scene Collection menu makes them. It starts with the profile in use.
-    if (const fs::path dir{path.toStdString()}; !profile_.isEmpty())
+    // It starts with the profile in use, unless another was chosen, and a copy of the open project's
+    // encoders.
+    const auto wanted = hasProfile(profile) ? profile : profile_;
+    if (const fs::path dir{path.toStdString()}; !wanted.isEmpty() || !collection.isEmpty())
         if (auto manifest = ldoc::load_manifest(dir)) {
-            manifest->open_profile = profile_.toStdString();
+            manifest->open_profile = wanted.toStdString();
+            manifest->open_collection = collection.toStdString();
             static_cast<void>(ldoc::save_manifest(dir, *manifest));
         }
+    startFlow(path);
     return openProject(path);
 }
 
@@ -152,13 +184,11 @@ bool Document::openProject(const QString& path) {
     for (const std::string& problem : ldoc::ensure_project_folders(dir))
         emit notice(QString::fromStdString(problem));
 
-    leaveProfile();
+    keepFlow();
     project_dir_ = path;
     project_name_ = QString::fromStdString(manifest->name);
-    // The project's own profile, or none for one that never had any. Which collection comes with
-    // it is for the project to say, below.
-    if (!live_)
-        profile_ = projectProfile(manifest->open_profile);
+    loadFlow();
+    profile_named_ = QString::fromStdString(manifest->open_profile);
     // The collections of *this* project, not a machine-wide pile. This is the line that
     // makes a project the thing that holds collections rather than a synonym for one.
     useCollectionRoot(ldoc::collections_dir(dir));
@@ -166,33 +196,44 @@ bool Document::openProject(const QString& path) {
     writeProjects(remember(readProjects(), project_name_, path));
     emit projectChanged();
 
-    // Open the collection the project was left on, or the first one it has. A project with
-    // no collections is legal and opens empty -- making the first show is then the next
-    // thing the operator does.
+    // Open the collection the project was left on, its own or a global one, or else the first of its
+    // own. One without any gets a blank one, or what was made here before there was a project.
     const auto collections = ldoc::project_collections(dir);
     QString wanted;
     if (!manifest->open_collection.empty()) {
         const fs::path named = ldoc::collections_dir(dir) / manifest->open_collection;
-        if (std::find(collections.begin(), collections.end(), named) != collections.end())
-            wanted = QString::fromStdString(named.string());
+        wanted = QString::fromStdString(named.string());
     }
-    if (wanted.isEmpty() && !collections.empty())
-        wanted = QString::fromStdString(collections.front().string());
 
-    if (wanted.isEmpty())
-        emit notice(QStringLiteral("Opened '%1'. It has no scene collections yet.")
-                        .arg(project_name_));
-    const bool opened = wanted.isEmpty() || openCollection(wanted);
-    // Opening one writes the profile into it, but it may have been open already.
-    if (profile_held_ != profile_) {
-        applyProfile(*session_);
+    // What is there before a project is open is a blank that a page may have arranged. It is not
+    // the operator's, and must not be saved into a project that has collections.
+    if ((!wanted.isEmpty() || !collections.empty()) && session_->path().empty())
+        session_->forget_history();
+    bool opened = !wanted.isEmpty() && openCollection(wanted);
+    // On a disk that is not here today, or open in another program.
+    const bool instead = !wanted.isEmpty() && !opened;
+    for (const auto& own : collections)
+        opened = opened || openCollection(QString::fromStdString(own.string()));
+    if (!opened)
+        opened = session_->path().empty() ? saveCurrentCollection()
+                                          : createCollection(QStringLiteral("Untitled"));
+    // Opening one puts the encoders into it, but it may have been open already.
+    if (flow_held_.isEmpty() && ownsCollection(session_->path())) {
+        applyFlow(*session_);
         rebuild();
+        rememberCollection();
+    }
+    noteOpenCollection();
+    if (auto now = ldoc::load_manifest(dir); instead && now) {
+        now->open_collection = manifest->open_collection; // It may be back the next time.
+        static_cast<void>(ldoc::save_manifest(dir, *now));
+        emit notice(tr("The scene collection this project was left on could not be opened: %1").arg(wanted));
     }
     emit profilesChanged();
     return opened;
 }
 
-void Document::noteOpenCollection() {
+void Document::noteOpenCollection(bool chosen) {
     if (!hasProject())
         return;
     const fs::path dir{project_dir_.toStdString()};
@@ -200,9 +241,13 @@ void Document::noteOpenCollection() {
     if (!manifest)
         return;
     const fs::path open = session_->path();
-    manifest->open_collection = open.empty() ? std::string{} : open.filename().string();
-    // One that is not on this computer stays named, for the computer it is on.
-    if (!profile_.isEmpty() || hasProfile(QString::fromStdString(manifest->open_profile)))
+    if (inProject(open))
+        manifest->open_collection = open.filename().string();
+    else if (!open.empty())
+        manifest->open_collection = open.string();
+    if (const auto named = QString::fromStdString(manifest->open_profile);
+        chosen || named.isEmpty() || hasProfile(named) ||
+        profiles_["removed"].toArray().contains(named))
         manifest->open_profile = profile_.toStdString();
     static_cast<void>(ldoc::save_manifest(dir, *manifest));
 }

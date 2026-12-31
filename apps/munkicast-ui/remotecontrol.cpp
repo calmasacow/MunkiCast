@@ -1541,9 +1541,14 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
                                         {"monitorPositionY", screen->geometry().y()}});
         return ok({{"monitors", monitors}});
     }
+    // Without a project the first is all of them.
+    const auto all_collections = [&] {
+        return document_.hasProject() ? document_.collections() + document_.globalCollections()
+                                      : document_.collections();
+    };
     if (type == "GetSceneCollectionList") {
         QJsonArray names;
-        for (const auto& v : document_.collections())
+        for (const auto& v : all_collections())
             names.append(v.toMap()["name"].toString());
         return ok(
             {{"sceneCollections", names}, {"currentSceneCollectionName", document_.projectName()}});
@@ -1558,7 +1563,7 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
         if (type == "CreateSceneCollection")
             return document_.createCollection(name) ? ok()
                                                     : fail(604, document_.collectionReport());
-        for (const auto& v : document_.collections()) {
+        for (const auto& v : all_collections()) {
             const auto row = v.toMap();
             if (row["name"].toString() == name)
                 return document_.openCollection(row["path"].toString())
@@ -1568,13 +1573,10 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
         return fail(600, "Collection not found.");
     }
     if (type == "GetProfileList") {
-        // Using none is one of the choices, and clients expect the current one to be listed.
-        QJsonArray names{"None"};
+        QJsonArray names;
         for (const auto& v : document_.profiles())
             names.append(v.toMap()["name"].toString());
-        return ok({{"profiles", names},
-                   {"currentProfileName",
-                    document_.profile().isEmpty() ? QStringLiteral("None") : document_.profileName()}});
+        return ok({{"profiles", names}, {"currentProfileName", document_.profileName()}});
     }
     if (type == "SetCurrentProfile") {
         if (preview_.streaming() || preview_.recording() || preview_.replayActive() ||
@@ -1585,8 +1587,6 @@ RemoteResult RemoteControl::request(const QString& type, const QJsonObject& data
             if (v.toMap()["name"].toString() == name)
                 return document_.switchProfile(v.toMap()["id"].toString())
                            ? ok() : fail(604, "The profile could not be used.");
-        if (name == "None")
-            return document_.switchProfile({}) ? ok() : fail(604, "The profile could not be left.");
         return fail(600, "Profile not found.");
     }
     if (type == "TriggerHotkeyByKeySequence") {

@@ -21,6 +21,9 @@ Item {
 
     property string projectName: ""
     property string location: ""
+    /// A global scene collection to work with, or none for a blank one, and the profile.
+    property string collection: ""
+    property string profile: ""
     property string errorText: ""
     property bool busy: false
 
@@ -40,6 +43,8 @@ Item {
                    : Document.openProjectPath
                    ? Document.openProjectPath.replace(/\/[^/]*$/, "")
                    : "";
+        collection = Document.globalCollections.some(c => c.path === Document.projectPath) ? Document.projectPath : "";
+        profile = Document.profile;
         errorText = "";
         busy = false;
         visible = true;
@@ -63,7 +68,8 @@ Item {
             }
             dialog.busy = true;
             dialog.errorText = "";
-            const ok = Document.createProject(dialog.target, dialog.projectName.trim());
+            const ok = Document.createProject(dialog.target, dialog.projectName.trim(),
+                                              dialog.collection, dialog.profile);
             dialog.busy = false;
             if (ok)
                 dialog.visible = false;
@@ -90,11 +96,11 @@ Item {
         x: (parent.width - width) / 2
         y: (parent.height - height) / 2
         objectName: "projectFrame"
-        DialogGeometry { minimumWidth: 460; minimumHeight: 230 }
+        DialogGeometry { minimumWidth: 460; minimumHeight: 290 }
         width: Math.min(parent.width - 48, 640)
         // Two fields, a line of explanation and the path: sized to that rather than to a
         // round number, which left a hand's depth of empty panel above the buttons.
-        height: Math.min(parent.height - 48, 250)
+        height: Math.min(parent.height - 48, 320)
         color: Theme.c.panelBackground
         border.color: Theme.c.accent
         radius: 3
@@ -117,9 +123,9 @@ Item {
                 wrapMode: Text.Wrap
                 font.pixelSize: 11
                 color: Theme.c.textMuted
-                text: qsTr("A project is a folder holding its scene collections, timelines, " +
-                           "graphics, recordings and exports. A folder is made for it where " +
-                           "you choose, named after the project.")
+                text: qsTr("A project is a folder holding its timelines, recordings, exports, " +
+                           "encoder settings and own scene collections. A folder is made for it " +
+                           "where you choose, named after the project.")
             }
 
             TextLine {
@@ -137,6 +143,28 @@ Item {
                 value: dialog.location; browsable: true
                 onCommitted: newValue => dialog.location = newValue
                 onBrowseRequested: dialog.browse()
+            }
+
+            ChoiceField {
+                objectName: "projectCollectionField"
+                width: parent.width; labelWidth: 110
+                label: qsTr("Scene collection")
+                choices: [""].concat(Document.globalCollections.map(c => c.path))
+                choiceLabels: Document.globalCollections.reduce((all, c) => { all[c.path] = c.name; return all; },
+                                                               {"": qsTr("A new, blank one")})
+                value: dialog.collection
+                onCommitted: newValue => dialog.collection = newValue
+            }
+
+            ChoiceField {
+                objectName: "projectProfileField"
+                width: parent.width; labelWidth: 110
+                visible: Document.profiles.length > 0
+                label: qsTr("Profile")
+                choices: Document.profiles.map(p => p.id)
+                choiceLabels: Document.profiles.reduce((all, p) => { all[p.id] = p.name; return all; }, {})
+                value: dialog.profile
+                onCommitted: newValue => dialog.profile = newValue
             }
 
             Text {

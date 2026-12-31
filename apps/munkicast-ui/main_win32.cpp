@@ -62,9 +62,8 @@ int main(int argc, char** argv) {
         return munkicast::ui::run_delivery(argc, argv);
     bool check = false, native_check = false;
     for (int i = 1; i < argc; ++i) {
-        check |= std::string_view(argv[i]) == "--check" ||
-                 std::string_view(argv[i]) == "--check-telemetry" ||
-                 std::string_view(argv[i]) == "--check-gpu-telemetry";
+        // A part of the check named on its own is still the check, not the program on a real project.
+        check |= std::string_view(argv[i]).starts_with("--check");
         native_check |= std::string_view(argv[i]) == "--check-native";
     }
     check |= native_check;
@@ -174,7 +173,7 @@ int main(int argc, char** argv) {
     munkicast::ui::Document::configure(
         parser.isSet(project_opt)
             ? std::filesystem::path(parser.value(project_opt).toStdWString())
-            : (check ? std::filesystem::path{} : munkicast::ui::Document::lastCollection()));
+            : std::filesystem::path{});
     QTemporaryDir checkPresets;
     const auto preset_path =
         (check ? std::filesystem::path(checkPresets.path().toStdWString()) : config_dir()) /
@@ -231,15 +230,10 @@ int main(int argc, char** argv) {
     QObject::connect(&document, &munkicast::ui::Document::notice, &app, say);
     QObject::connect(&preview, &munkicast::ui::Preview::notice, &app, say);
 
-    // Reopen the project that was open at close, as the Linux shell does.
-    if (!check && !parser.isSet(project_opt) &&
-        munkicast::ui::preference("reopenProject").toBool()) {
-        const QVariantList recent = document.recentProjects();
-        const QString last =
-            recent.isEmpty() ? QString{}
-                             : recent.front().toMap().value(QStringLiteral("path")).toString();
-        if (!last.isEmpty() && QFileInfo::exists(last))
-            document.openProject(last);
+    // Everything is done in a project, as on Linux.
+    if (!check && !parser.isSet(project_opt)) {
+        document.requireProject(true);
+        document.reopenLastProject();
     }
     auto* websocket =
         engine.singletonInstance<munkicast::ui::WebsocketServer*>("MunkiCast", "WebsocketServer");
