@@ -1,0 +1,94 @@
+# SPDX-FileCopyrightText: MunkiCast contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: macOS signed build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # macOS 27 with Xcode 27, matching the toolchain the port was validated on.
+    runs-on: xcode-27
+    timeout-minutes: 240
+    env:
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          brew install cmake ninja pkgconf jsoncpp tomlplusplus qt ffmpeg libpng jpeg-turbo webp \
+            speexdsp libsoup msgpack-c autoconf automake libtool
+          echo "/opt/homebrew/opt/qt/bin" >> "$GITHUB_PATH"
+
+      - name: Build RNNoise
+        run: |
+          git clone https://github.com/xiph/rnnoise.git build/deps/rnnoise
+          cd build/deps/rnnoise
+          git checkout 372f7b4b76cde4ca1ec4605353dd17898a99de38
+          curl -fO https://media.xiph.org/rnnoise/models/rnnoise_data-0b50c45.tar.gz
+          echo "4ac81c5c0884ec4bd5907026aaae16209b7b76cd9d7f71af582094a2f98f4b43  rnnoise_data-0b50c45.tar.gz" | shasum -a 256 -c -
+          ./autogen.sh
+          ./configure --prefix="$GITHUB_WORKSPACE/build/deps/prefix" --disable-examples --disable-doc
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+
+      - name: Build and package
+        run: |
+          cmake --preset macos -DMUNKICAST_BUILD_TESTS=OFF -DMUNKICAST_BUILD_TOOLS=OFF
+          cmake --build --preset macos --target package-macos
+
+      - name: Import signing certificate
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          : "${MACOS_CERT_P12:?MACOS_CERT_P12 secret is missing}"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          pass="$(openssl rand -hex 24)"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          curl -fsSL -o "$RUNNER_TEMP/g2.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security import "$RUNNER_TEMP/g2.cer" -k "$keychain" || true
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$keychain" > /dev/null
+          existing=$(security list-keychains -d user | tr -d '"' | xargs)
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$keychain" $existing
+          security find-identity -v -p codesigning "$keychain"
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
+          : "${identity:?No usable Developer ID Application identity in the .p12 (is the private key included?)}"
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Sign and notarize
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: AA84EYZAND
+        run: python3 tools/sign-macos.py build/macos
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MunkiCast-macos-arm64
+          path: build/macos/MunkiCast-arm64.dmg
+          if-no-files-found: error
+
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
