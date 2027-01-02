@@ -6,6 +6,8 @@
 
 #ifdef _WIN32
 #include "credentials_win32.hpp"
+#elif defined(__APPLE__)
+#include "credentials_macos.hpp"
 #endif
 
 #include "assetcache.hpp"
@@ -5808,6 +5810,31 @@ void Document::saveOutputKey(const QString& id, const QString& key) {
     emit outputKeySaveFinished(id, stored);
     return;
 #endif
+    const auto projectId = session_->project().id;
+    const auto service = outputEncoderSettings(id).value("service");
+    // The project or the service may have changed while the key was being saved.
+    const auto finish = [this, id, ref, projectId, service](bool stored, const QString& message) {
+        const bool same = stored && session_->project().id == projectId &&
+                          outputEncoderSettings(id).value("service") == service;
+        if (same)
+            setOutputCredentialRef(id, ref);
+        emit notice(message);
+        emit outputKeySaveFinished(id, same);
+    };
+#ifdef __APPLE__
+    if (!g_key_helper) {
+        QThreadPool::globalInstance()->start([self = QPointer(this), ref, finish, secret = key.toUtf8()]() mutable {
+            QString error;
+            const bool stored = store_stream_key(ref, secret, error);
+            secret.fill('\0');
+            QMetaObject::invokeMethod(qApp, [self, finish, stored, error] {
+                if (self)
+                    finish(stored, stored ? QStringLiteral("Stream key saved in the Mac's keychain.") : error);
+            });
+        });
+        return;
+    }
+#endif
     const auto helper = QStandardPaths::findExecutable(QStringLiteral("secret-tool"));
     if (helper.isEmpty()) {
         emit notice(QStringLiteral("Install secret-tool and unlock a Secret Service keyring to save keys."));
@@ -5817,8 +5844,6 @@ void Document::saveOutputKey(const QString& id, const QString& key) {
     auto* process = new QProcess(this);
     auto* timeout = new QTimer(process);
     timeout->setSingleShot(true);
-    const auto projectId = session_->project().id;
-    const auto service = outputEncoderSettings(id).value("service");
     connect(timeout, &QTimer::timeout, process, [process] { process->kill(); });
     connect(process, &QProcess::errorOccurred, this,
             [this, process, id](QProcess::ProcessError error) {
@@ -5829,19 +5854,11 @@ void Document::saveOutputKey(const QString& id, const QString& key) {
                 }
             });
     connect(process, &QProcess::finished, this,
-            [this, process, timeout, id, ref, projectId, service](int code, QProcess::ExitStatus status) {
+            [process, timeout, finish](int code, QProcess::ExitStatus status) {
         timeout->stop();
-        if (status == QProcess::NormalExit && code == 0) {
-            if (session_->project().id == projectId &&
-                outputEncoderSettings(id).value("service") == service)
-                setOutputCredentialRef(id, ref);
-            emit notice(QStringLiteral("Stream key saved in the system keyring."));
-        } else {
-            emit notice(QStringLiteral("Stream key was not saved. Check that the Secret Service keyring is unlocked."));
-        }
-        emit outputKeySaveFinished(id, status == QProcess::NormalExit && code == 0 &&
-                                           session_->project().id == projectId &&
-                                           outputEncoderSettings(id).value("service") == service);
+        const bool stored = status == QProcess::NormalExit && code == 0;
+        finish(stored, stored ? QStringLiteral("Stream key saved in the system keyring.")
+                              : QStringLiteral("Stream key was not saved. Check that the Secret Service keyring is unlocked."));
         process->deleteLater();
     });
     process->start(helper, {QStringLiteral("store"), QStringLiteral("--label=MunkiCast stream key"),

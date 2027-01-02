@@ -9,6 +9,9 @@
 #include "edit.hpp"
 #include "editcheck.hpp"
 #include "workspace.hpp"
+#ifdef _WIN32
+#include "credentials_win32.hpp"
+#endif
 
 #include <QDir>
 #include <QFile>
@@ -275,7 +278,6 @@ int check_profiles(QQmlEngine& engine, QQuickWindow& window, const QString& shot
     }
     document.openCollection(b);
 
-#ifndef _WIN32
     // ---- the keyring, or something that stands in for it -------------------------------------
     {
         const auto original = [&] {
@@ -284,12 +286,14 @@ int check_profiles(QQmlEngine& engine, QQuickWindow& window, const QString& shot
                     return entry.toMap()["id"].toString();
             return QString{};
         }();
+#ifndef _WIN32 // Windows has no stand-in: the key is saved for real, and removed.
         QFile tool(home.path() + "/secret-tool");
         static_cast<void>(tool.open(QIODevice::WriteOnly) && tool.write("#!/bin/sh\ncat > /dev/null\n"));
         tool.close();
         tool.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
         const auto path = qgetenv("PATH");
         qputenv("PATH", home.path().toUtf8() + ":" + path);
+#endif
         document.switchProfile(original);
         document.createProfile(QStringLiteral("Copy"), true);
         const auto key = [&] { return stream() ? stream()->destination.credential_ref : std::string{}; };
@@ -301,8 +305,16 @@ int check_profiles(QQmlEngine& engine, QQuickWindow& window, const QString& shot
         document.saveOutputKey(str(stream()->id), QStringLiteral("check"));
         hands.until([&] { return saved; });
         QObject::disconnect(wire);
-        qputenv("PATH", path);
         const auto fresh = key();
+#ifdef _WIN32
+        QString error;
+        const auto ref = QString::fromStdString(fresh);
+        report(read_stream_key(ref, error) == "check", "a stream key is read back from Credential Manager");
+        if (fresh != "check-key-one")
+            CredDeleteW(stream_key_target(ref).toStdWString().c_str(), CRED_TYPE_GENERIC, 0);
+#else
+        qputenv("PATH", path);
+#endif
         document.switchProfile(original);
         report(saved && fresh != "check-key-one" && !fresh.empty() && key() == "check-key-one",
                "and a new key in the copy leaves the original's alone");
@@ -311,7 +323,6 @@ int check_profiles(QQmlEngine& engine, QQuickWindow& window, const QString& shot
                 document.switchProfile(entry.toMap()["id"].toString());
         document.removeProfile();
     }
-#endif
     document.switchProfile(tube_profile);
 
     // ---- other projects ---------------------------------------------------------------------

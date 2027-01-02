@@ -27,6 +27,7 @@
 #include "workspace.hpp"
 
 #ifdef __APPLE__
+#include "credentials_macos.hpp"
 #include <CoreFoundation/CoreFoundation.h>
 #undef nil // A macro in there, and the name of ldoc::Id::nil().
 #endif
@@ -180,6 +181,9 @@ int main(int argc, char** argv) {
         offscreen = offscreen && std::string_view{argv[i]} != "--check-menus";
 #endif
     }
+#ifdef __APPLE__
+    munkicast::ui::g_key_helper = check;
+#endif
     insist_on_wayland(check && offscreen);
     // The renderer composites in Vulkan; Qt's Linux default is OpenGL, which the project avoids.
     if (!check)

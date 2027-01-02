@@ -247,6 +247,9 @@ class Preview : public QObject {
     bool program_live_ = false;
     std::chrono::steady_clock::time_point transition_until_{};
     QProcess* key_lookup_ = nullptr;
+#ifdef __APPLE__
+    unsigned key_request_ = 0; ///< An answer from the keychain to an earlier one is dropped.
+#endif
     void syncReplay();
     bool replay_ = false, replay_saving_ = false;
     std::uint64_t replay_bytes_ = 0, replay_duration_ms_ = 0;

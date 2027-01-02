@@ -6,6 +6,8 @@
 #include "onair.hpp"
 #ifdef _WIN32
 #include "credentials_win32.hpp"
+#elif defined(__APPLE__)
+#include "credentials_macos.hpp"
 #endif
 #include <cmath>
 
@@ -21,12 +23,14 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QProcess>
 #include <QQuickImageProvider>
 #include <QSocketNotifier>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
@@ -1525,6 +1529,39 @@ void Preview::startStreaming(const QString& outputId) {
     secret.fill('\0');
     return;
 #endif
+    const auto project = latest_.id;
+    const auto finish = [this, start, project, output](QByteArray secret, const QString& error) {
+        recording_pending_ = false;
+        const auto current = std::ranges::find(latest_.outputs, output.id, &ldoc::Output::id);
+        if (secret.isEmpty() || secret.size() > 16384 ||
+            std::ranges::any_of(secret, [](unsigned char c) { return c <= 32 || c == 127; })) {
+            report(error);
+        } else if (latest_.id != project || current == latest_.outputs.end() ||
+                   *current != output || !link_ || !link_->alive) {
+            report(QStringLiteral("Stream settings changed. Press Go Live again."));
+        } else {
+            start(QString::fromUtf8(secret));
+        }
+        secret.fill('\0');
+        emit recordingChanged();
+    };
+#ifdef __APPLE__
+    if (!g_key_helper) {
+        recording_pending_ = true;
+        emit recordingChanged();
+        QThreadPool::globalInstance()->start(
+            [self = QPointer(this), finish, request = ++key_request_,
+             ref = QString::fromStdString(output.destination.credential_ref)] {
+                QString error = QStringLiteral("The saved stream key is invalid. Save the key again.");
+                const auto secret = read_stream_key(ref, error);
+                QMetaObject::invokeMethod(qApp, [self, finish, request, secret, error] {
+                    if (self && self->key_request_ == request)
+                        finish(secret, error);
+                });
+            });
+        return;
+    }
+#endif
     const QString helper = QStandardPaths::findExecutable(QStringLiteral("secret-tool"));
     if (helper.isEmpty()) {
         report(QStringLiteral("Install secret-tool to read the saved stream key."));
@@ -1546,30 +1583,18 @@ void Preview::startStreaming(const QString& outputId) {
             process->deleteLater();
         }
     });
-    const auto project = latest_.id;
     connect(
         process, &QProcess::finished, this,
-        [this, process, timeout, start, project, output](int code, QProcess::ExitStatus status) {
+        [this, process, timeout, finish](int code, QProcess::ExitStatus status) {
             timeout->stop();
             key_lookup_ = nullptr;
-            recording_pending_ = false;
             QByteArray secret = process->readAllStandardOutput();
             if (secret.endsWith('\n'))
                 secret.chop(1);
-            const auto current = std::ranges::find(latest_.outputs, output.id, &ldoc::Output::id);
-            if (status != QProcess::NormalExit || code != 0 || secret.isEmpty() ||
-                secret.size() > 16384 ||
-                std::ranges::any_of(secret, [](unsigned char c) { return c <= 32 || c == 127; })) {
-                report(QStringLiteral("Could not read a valid stream key. Unlock the keyring or "
-                                      "save the key again."));
-            } else if (latest_.id != project || current == latest_.outputs.end() ||
-                       *current != output || !link_ || !link_->alive) {
-                report(QStringLiteral("Stream settings changed. Press Go Live again."));
-            } else {
-                start(QString::fromUtf8(secret));
-            }
-            secret.fill('\0');
-            emit recordingChanged();
+            if (status != QProcess::NormalExit || code != 0)
+                secret.clear();
+            finish(secret, QStringLiteral("Could not read a valid stream key. Unlock the keyring or "
+                                          "save the key again."));
             process->deleteLater();
         });
     process->start(helper, {QStringLiteral("lookup"), QStringLiteral("application"),
@@ -1710,6 +1735,9 @@ void Preview::lose(const QString& why) {
     if (!link_->alive && link_->child <= 0 && !link_->channel)
 #endif
         return;
+#ifdef __APPLE__
+    ++key_request_;
+#endif
     if (key_lookup_) {
         key_lookup_->disconnect(this);
         key_lookup_->kill();

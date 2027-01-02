@@ -8,7 +8,8 @@ reference and disarms the output. SRT and WHIP transport remain unavailable.
 ## Account authorization
 
 Twitch and YouTube support **Connect account**. Manual stream keys work without OAuth client
-registration. Install `secret-tool` and unlock a Secret Service keyring before saving keys.
+registration. Keys are saved in the Mac's login keychain, in Windows Credential Manager, or on Linux
+in a Secret Service keyring, which needs `secret-tool` installed and the keyring unlocked.
 
 - **Twitch:** register a **public** application at <https://dev.twitch.tv/console/apps>.
   Enter its client ID in the destination's **OAuth client ID** field. MunkiCast uses Twitch's
